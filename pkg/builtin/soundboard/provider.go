@@ -14,6 +14,7 @@ import (
 
 	"github.com/mrpoundsign/PoundControl/pkg/deck"
 	"github.com/mrpoundsign/PoundControl/pkg/plugin"
+	"github.com/mrpoundsign/PoundControl/pkg/tile"
 )
 
 const (
@@ -163,6 +164,7 @@ func buildManifest() plugin.Manifest {
 			Category:     "Soundboard",
 			Tooltip:      "Play an audio file (WAV, MP3, OGG, FLAC) through the Soundboard output device",
 			DefaultTitle: "Sound",
+			DefaultImage: tile.IconSoundwave,
 			DefaultColor: "#A855F7",
 			Controllers:  []deck.ControllerType{deck.ControllerKeypad},
 			Provider:     plugin.ProviderBuiltin,
@@ -221,6 +223,7 @@ func buildManifest() plugin.Manifest {
 			Category:     "Soundboard",
 			Tooltip:      "Immediately stop or fade out all currently playing Soundboard clips",
 			DefaultTitle: "Stop All",
+			DefaultImage: tile.IconStopCircle,
 			DefaultColor: "#EF4444",
 			Controllers:  []deck.ControllerType{deck.ControllerKeypad},
 			Provider:     plugin.ProviderBuiltin,
@@ -242,6 +245,7 @@ func buildManifest() plugin.Manifest {
 			Category:     "Soundboard",
 			Tooltip:      "Adjust Soundboard master volume or mute via keypad button or rotary dial",
 			DefaultTitle: "SB Volume",
+			DefaultImage: tile.IconVolume,
 			DefaultColor: "#38BDF8",
 			Controllers:  []deck.ControllerType{deck.ControllerKeypad, deck.ControllerEncoder},
 			Provider:     plugin.ProviderBuiltin,

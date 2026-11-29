@@ -274,22 +274,22 @@ func showCuratedPluginsDialog(
 			}
 			upd, hasUpdate := updatesByID[lowerID]
 
-			badges := []string{"[" + string(item.Kind) + "]"}
+			var chips []fyne.CanvasObject
+			chips = append(chips, providerKindChip(item.Kind))
 			if item.Featured {
-				badges = append(badges, "[Featured]")
+				chips = append(chips, newTagChip("★ Featured", ColorWarning, ColorWarningTint, rgbaWithAlpha(ColorWarning, 160)))
 			}
 			switch {
 			case isInstalled && !userManaged:
-				badges = append(badges, "[Installed Externally]")
+				chips = append(chips, newTagChip("External", ColorSecondarySlate, ColorSubtleBg, ColorCardBorder))
 			case isInstalled && hasUpdate:
-				badges = append(badges, fmt.Sprintf("[Update: v%s -> v%s]", upd.CurrentVersion, upd.LatestVersion))
+				chips = append(chips, newTagChip(fmt.Sprintf("Update v%s → v%s", upd.CurrentVersion, upd.LatestVersion), ColorSkyBlue, ColorInfoTint, rgbaWithAlpha(ColorSkyBlue, 160)))
 			case isInstalled:
-				badges = append(badges, "[Installed]")
+				chips = append(chips, newTagChip("Installed", ColorSuccess, ColorSuccessTint, rgbaWithAlpha(ColorSuccess, 160)))
 			}
 
-			titleLbl := widget.NewLabel(item.Name + " " + strings.Join(badges, " "))
-			titleLbl.TextStyle = fyne.TextStyle{Bold: true}
-			titleLbl.Wrapping = fyne.TextWrapWord
+			titleLbl := widget.NewLabelWithStyle(item.Name, fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
+			titleRow := container.NewHBox(append([]fyne.CanvasObject{titleLbl}, chips...)...)
 
 			var metaParts []string
 			metaParts = append(metaParts, item.ID)
@@ -388,7 +388,7 @@ func showCuratedPluginsDialog(
 			actionBtns = append(actionBtns, installBtn)
 
 			if isInstalled && userManaged {
-				actionBtns = append(actionBtns, widget.NewButton("Uninstall", func() {
+				uninstBtn := widget.NewButton("Uninstall", func() {
 					if !busy.CompareAndSwap(false, true) {
 						return
 					}
@@ -415,15 +415,35 @@ func showCuratedPluginsDialog(
 						reloadAll(msg)
 					}
 					renderList()
-				}))
+				})
+				uninstBtn.Importance = widget.DangerImportance
+				actionBtns = append(actionBtns, uninstBtn)
 			}
 
-			header := container.NewBorder(nil, nil, nil, container.NewHBox(actionBtns...), titleLbl)
+			header := container.NewBorder(nil, nil, nil, container.NewHBox(actionBtns...), titleRow)
 			bodyCol := container.NewVBox(header, metaLbl)
 			row := container.NewBorder(nil, nil, iconBox, nil, bodyCol)
-			listBox.Add(container.NewVBox(row, widget.NewSeparator()))
+			cardBg := canvas.NewRectangle(ColorCardSurface)
+			cardBg.CornerRadius = 10
+			cardBg.StrokeColor = ColorCardBorder
+			cardBg.StrokeWidth = 1
+			listBox.Add(container.NewStack(cardBg, newInsetBox(12, 10, row)))
 		}
 		listBox.Refresh()
+		if dlg != nil && len(filtered) > 0 && len(filtered) <= 4 {
+			dlgW, maxH := float32(780), float32(600)
+			if win != nil && win.Canvas() != nil {
+				cs := win.Canvas().Size()
+				if cs.Width > 120 {
+					dlgW = min(dlgW, cs.Width-48)
+				}
+				if cs.Height > 120 {
+					maxH = min(maxH, cs.Height-48)
+				}
+			}
+			fitH := min(maxH, max(float32(360), 215+float32(len(filtered))*126))
+			dlg.Resize(fyne.NewSize(dlgW, fitH))
+		}
 	}
 
 	loadCatalog := func(force bool) {

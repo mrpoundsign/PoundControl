@@ -15,6 +15,7 @@ import (
 
 	"github.com/mrpoundsign/PoundControl/pkg/deck"
 	"github.com/mrpoundsign/PoundControl/pkg/plugin"
+	"github.com/mrpoundsign/PoundControl/pkg/tile"
 )
 
 const (
@@ -75,6 +76,7 @@ func buildManifest() plugin.Manifest {
 			Category:     "Core Navigation",
 			Tooltip:      "Advance to the next page in the active profile",
 			DefaultTitle: "Next Page",
+			DefaultImage: tile.IconPageNext,
 			DefaultColor: "#38BDF8",
 			Controllers:  []deck.ControllerType{deck.ControllerKeypad},
 			Provider:     plugin.ProviderBuiltin,
@@ -95,6 +97,7 @@ func buildManifest() plugin.Manifest {
 			Category:     "Core Navigation",
 			Tooltip:      "Return to the previous page in the active profile",
 			DefaultTitle: "Prev Page",
+			DefaultImage: tile.IconPagePrev,
 			DefaultColor: "#38BDF8",
 			Controllers:  []deck.ControllerType{deck.ControllerKeypad},
 			Provider:     plugin.ProviderBuiltin,
@@ -115,6 +118,7 @@ func buildManifest() plugin.Manifest {
 			Category:     "Core Navigation",
 			Tooltip:      "Jump directly to a 1-based page number",
 			DefaultTitle: "Page 1",
+			DefaultImage: tile.IconPageGrid,
 			DefaultColor: "#38BDF8",
 			Controllers:  []deck.ControllerType{deck.ControllerKeypad},
 			Provider:     plugin.ProviderBuiltin,
@@ -136,6 +140,7 @@ func buildManifest() plugin.Manifest {
 			Category:     "Core Navigation",
 			Tooltip:      "Switch the active deck profile by name or ID",
 			DefaultTitle: "Profile",
+			DefaultImage: tile.IconProfile,
 			DefaultColor: "#A855F7",
 			Controllers:  []deck.ControllerType{deck.ControllerKeypad},
 			Provider:     plugin.ProviderBuiltin,
@@ -156,6 +161,7 @@ func buildManifest() plugin.Manifest {
 			Category:     "Core Navigation",
 			Tooltip:      "Open a nested sub-deck folder",
 			DefaultTitle: "Folder",
+			DefaultImage: tile.IconFolder,
 			DefaultColor: "#FBBF24",
 			Controllers:  []deck.ControllerType{deck.ControllerKeypad},
 			Provider:     plugin.ProviderBuiltin,
@@ -183,6 +189,7 @@ func buildManifest() plugin.Manifest {
 			Category:     "Core Navigation",
 			Tooltip:      "Exit the current folder back to its parent page or folder",
 			DefaultTitle: "Back",
+			DefaultImage: tile.IconFolderBack,
 			DefaultColor: "#94A3B8",
 			Controllers:  []deck.ControllerType{deck.ControllerKeypad},
 			Provider:     plugin.ProviderBuiltin,
@@ -194,6 +201,7 @@ func buildManifest() plugin.Manifest {
 			Category:     "Core Actions",
 			Tooltip:      "Run a sequential list of actions and delays",
 			DefaultTitle: "Multi",
+			DefaultImage: tile.IconMultiAction,
 			DefaultColor: "#22C55E",
 			Controllers:  []deck.ControllerType{deck.ControllerKeypad},
 			Provider:     plugin.ProviderBuiltin,
@@ -224,6 +232,7 @@ func buildManifest() plugin.Manifest {
 			Category:     "Core Actions",
 			Tooltip:      "Pause execution for a configurable duration in milliseconds",
 			DefaultTitle: "Delay",
+			DefaultImage: tile.IconClock,
 			DefaultColor: "#64748B",
 			Controllers:  []deck.ControllerType{deck.ControllerKeypad},
 			Provider:     plugin.ProviderBuiltin,
@@ -244,6 +253,7 @@ func buildManifest() plugin.Manifest {
 			Category:     "Core Actions",
 			Tooltip:      "Increment or dial-adjust an on-tile counter",
 			DefaultTitle: "Count",
+			DefaultImage: tile.IconCounter,
 			DefaultColor: "#38BDF8",
 			Controllers:  []deck.ControllerType{deck.ControllerKeypad, deck.ControllerEncoder},
 			Provider:     plugin.ProviderBuiltin,

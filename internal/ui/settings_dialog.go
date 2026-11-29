@@ -14,6 +14,7 @@ import (
 	"fyne.io/fyne/v2/canvas"
 	"fyne.io/fyne/v2/container"
 	"fyne.io/fyne/v2/dialog"
+	"fyne.io/fyne/v2/layout"
 	"fyne.io/fyne/v2/theme"
 	"fyne.io/fyne/v2/widget"
 	"github.com/mrpoundsign/appinstaller/pkg/updater"
@@ -70,21 +71,33 @@ func buildSettingsTabsView(
 
 	// General Tab
 	cfgLbl := widget.NewLabel(cfgPath)
+	cfgLbl.TextStyle = fyne.TextStyle{Monospace: true}
 	cfgLbl.Wrapping = fyne.TextWrapBreak
-	popOutBtn := widget.NewButton("Open Pop-Out Pad", func() {
+	copyCfgBtn := widget.NewButtonWithIcon("Copy", theme.ContentCopyIcon(), func() {
+		if curApp := fyne.CurrentApp(); curApp != nil && curApp.Clipboard() != nil {
+			curApp.Clipboard().SetContent(cfgPath)
+			if onStatus != nil {
+				onStatus("Copied config path to clipboard")
+			}
+		}
+	})
+	copyCfgBtn.Importance = widget.LowImportance
+	cfgRow := container.NewBorder(nil, nil, nil, copyCfgBtn, cfgLbl)
+
+	popOutBtn := widget.NewButtonWithIcon("Open Pop-Out Pad", theme.ViewFullScreenIcon(), func() {
 		if onOpenPopOut != nil {
 			onOpenPopOut()
 		}
 	})
-	popOutBtn.Importance = widget.HighImportance
 
-	updateStatusLbl := widget.NewLabel("Version v" + version.Version)
+	updateStatusLbl := widget.NewLabel("Installed version: v" + version.Version)
 	updateStatusLbl.Wrapping = fyne.TextWrapWord
 
 	var checkUpdatesBtn *widget.Button
 	checkUpdatesBtn = widget.NewButtonWithIcon("Check for Updates", theme.DownloadIcon(), func() {
 		checkForUpdatesManual(win, version.Version, updateStatusLbl, checkUpdatesBtn, onStatus)
 	})
+	checkUpdatesBtn.Importance = widget.HighImportance
 
 	autoUpdateCheck := widget.NewCheck("Check for updates on startup", nil)
 	if a := fyne.CurrentApp(); a != nil {
@@ -110,23 +123,30 @@ func buildSettingsTabsView(
 		}
 	}
 
-	paletteSection, generalCleanup := buildPaletteSettingsSection(win, engine, onStatus)
-	generalTab := container.NewVBox(
+	overviewCard := newCardSection(
+		"Studio Overview",
+		"Runtime configuration, active profile dimensions, and global hotkey bindings.",
 		widget.NewForm(
 			widget.NewFormItem("Application", widget.NewLabel(version.AppName+" v"+version.Version)),
-			widget.NewFormItem("Config File", cfgLbl),
+			widget.NewFormItem("Config File", cfgRow),
 			widget.NewFormItem("Active Profile", widget.NewLabel(fmt.Sprintf("%s (%dx%d, %d dials, %d pages)",
 				snap.ActiveProfileName, snap.Grid.Cols, snap.Grid.Rows, snap.Dials, snap.PageCount))),
 			widget.NewFormItem("Global Hotkeys", widget.NewLabel(fmt.Sprintf("%d active on current page/folder", activeHotkeys))),
 		),
-		widget.NewSeparator(),
-		container.NewHBox(popOutBtn, checkUpdatesBtn),
-		autoUpdateCheck,
-		autoPluginUpdateCheck,
-		updateStatusLbl,
-		widget.NewSeparator(),
-		paletteSection,
+		container.NewHBox(popOutBtn),
 	)
+
+	updatesCard := newCardSection(
+		"Application & Plugin Updates",
+		"Manage automatic update checks and verify releases on GitHub.",
+		container.NewHBox(checkUpdatesBtn),
+		updateStatusLbl,
+		container.NewVBox(autoUpdateCheck, autoPluginUpdateCheck),
+	)
+
+	paletteSection, generalCleanup := buildPaletteSettingsSection(win, engine, onStatus)
+	topOverviewRow := container.NewGridWithColumns(2, overviewCard, updatesCard)
+	generalTab := newSettingsPageContainer(1040, topOverviewRow, paletteSection)
 
 	// OBS Studio Tab (only shown when OBS plugin is enabled)
 	var (
@@ -155,12 +175,12 @@ func buildSettingsTabsView(
 
 	tabItems := make([]*container.TabItem, 0, 3+len(configurable))
 	tabItems = append(tabItems,
-		container.NewTabItem("General", container.NewScroll(container.NewPadded(generalTab))),
+		container.NewTabItem("General", generalTab),
 	)
 	obsTabIdx := -1
 	if obsContent != nil {
 		obsTabIdx = len(tabItems)
-		tabItems = append(tabItems, container.NewTabItem("OBS Studio", container.NewScroll(container.NewPadded(obsContent))))
+		tabItems = append(tabItems, container.NewTabItem("OBS Studio", obsContent))
 	}
 	webTabIdx := len(tabItems)
 	tabItems = append(tabItems, container.NewTabItem("Web Deck", webTab))
@@ -224,6 +244,7 @@ func buildPaletteSettingsSection(
 			emptyLbl.Wrapping = fyne.TextWrapWord
 			listBox.Add(emptyLbl)
 		} else {
+			grid := container.NewGridWithColumns(2)
 			for i, sw := range swatches {
 				idx := i
 				entry := sw
@@ -247,9 +268,15 @@ func buildPaletteSettingsSection(
 						onStatus("Remove swatch failed: " + err.Error())
 					}
 				})
-				row := container.NewBorder(nil, nil, container.NewCenter(chip), container.NewHBox(editBtn, delBtn), lbl)
-				listBox.Add(row)
+				delBtn.Importance = widget.LowImportance
+				rowBg := canvas.NewRectangle(ColorSubtleBg)
+				rowBg.CornerRadius = 6
+				rowBg.StrokeColor = ColorCardBorder
+				rowBg.StrokeWidth = 1
+				rowInner := container.NewBorder(nil, nil, container.NewCenter(chip), container.NewHBox(editBtn, delBtn), lbl)
+				grid.Add(container.NewStack(rowBg, newInsetBox(10, 4, rowInner)))
 			}
+			listBox.Add(grid)
 		}
 		listBox.Refresh()
 	}
@@ -327,15 +354,16 @@ func buildPaletteSettingsSection(
 		})
 	})
 
-	section := container.NewVBox(
-		widget.NewLabelWithStyle("Custom Color Palette", fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
+	section := newCardSection(
+		"Custom Color Palette",
+		"Saved accent and background swatches available across the Action Inspector.",
 		listBox,
 		widget.NewSeparator(),
 		widget.NewForm(
 			widget.NewFormItem("Name", nameEntry),
 			widget.NewFormItem("Hex", hexCtrl.Object()),
 		),
-		container.NewHBox(addBtn, resetBtn),
+		container.NewHBox(addBtn, layout.NewSpacer(), resetBtn),
 	)
 	return section, unsub
 }
@@ -376,12 +404,18 @@ func buildPluginsSettingsTab(
 
 		for _, m := range manifests {
 			curEnabled := engine.IsPluginEnabled(m.UUID)
-			var headerRow fyne.CanvasObject
+			chips := []fyne.CanvasObject{
+				providerKindChip(m.Provider),
+				newTagChip(fmt.Sprintf("%d actions", len(m.Actions)), ColorSecondarySlate, ColorCardSurface, ColorCardBorder),
+			}
+			var leftTitle fyne.CanvasObject
+			var rightCtrl fyne.CanvasObject
 			if m.Required {
-				chk := widget.NewCheck(m.Name+" (Required)", nil)
+				chk := widget.NewCheck(m.Name, nil)
 				chk.SetChecked(true)
 				chk.Disable()
-				headerRow = chk
+				chips = append(chips, newTagChip("Required", ColorSuccess, ColorSuccessTint, rgbaWithAlpha(ColorSuccess, 140)))
+				leftTitle = container.NewHBox(append([]fyne.CanvasObject{chk}, chips...)...)
 			} else {
 				var chk *widget.Check
 				reverting := false
@@ -409,24 +443,28 @@ func buildPluginsSettingsTab(
 					}
 					rebuildProviders()
 				}
+				leftTitle = container.NewHBox(append([]fyne.CanvasObject{chk}, chips...)...)
 
 				if curEnabled && onConfigurePlugin != nil && (m.UUID == obs.PluginUUID || len(m.GlobalSettingsSchema) > 0) {
 					cfgBtn := widget.NewButtonWithIcon("Configure", theme.SettingsIcon(), func() {
 						onConfigurePlugin(pid)
 					})
-					headerRow = container.NewBorder(nil, nil, nil, cfgBtn, chk)
-				} else {
-					headerRow = chk
+					rightCtrl = cfgBtn
 				}
 			}
 
-			meta := fmt.Sprintf("%s • %d actions", m.Provider, len(m.Actions))
+			headerRow := container.NewBorder(nil, nil, nil, rightCtrl, leftTitle)
+			rowItems := []fyne.CanvasObject{headerRow}
 			if desc := strings.TrimSpace(m.Description); desc != "" {
-				meta += " — " + desc
+				descLbl := widget.NewLabel(desc)
+				descLbl.Wrapping = fyne.TextWrapWord
+				rowItems = append(rowItems, descLbl)
 			}
-			metaLbl := widget.NewLabel(meta)
-			metaLbl.Wrapping = fyne.TextWrapWord
-			providersBox.Add(container.NewVBox(headerRow, metaLbl, widget.NewSeparator()))
+			rowBg := canvas.NewRectangle(ColorSubtleBg)
+			rowBg.CornerRadius = 8
+			rowBg.StrokeColor = ColorCardBorder
+			rowBg.StrokeWidth = 1
+			providersBox.Add(container.NewStack(rowBg, newInsetBox(10, 5, container.NewVBox(rowItems...))))
 		}
 		providersBox.Refresh()
 	}
@@ -470,13 +508,13 @@ func buildPluginsSettingsTab(
 	if pluginMgr == nil && sdCtrl == nil && wasmCtrl == nil {
 		msg := widget.NewLabel("External plugin host controllers are not attached in this mode.")
 		msg.Wrapping = fyne.TextWrapWord
-		items := []fyne.CanvasObject{
-			widget.NewLabelWithStyle("Features & Plugins", fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
+		featuresCard := newCardSection(
+			"Features & Plugins",
+			"Enable, disable, or configure built-in capabilities.",
 			providersBox,
-			widget.NewSeparator(),
 			msg,
-		}
-		return container.NewScroll(container.NewPadded(container.NewVBox(items...))), nil
+		)
+		return newSettingsPageContainer(1060, featuresCard), nil
 	}
 
 	effectiveCatalogueClient := catalogueClient
@@ -487,16 +525,16 @@ func buildPluginsSettingsTab(
 		pluginMgr = pluginmgr.NewManager(nil, effectiveCatalogueClient, wasmCtrl, sdCtrl)
 	}
 
-	var items []fyne.CanvasObject
+	var sections []fyne.CanvasObject
 	catObj, catRefresh, catCleanup := buildPluginCatalogsAndUpdatesSection(
 		win, pluginMgr, sdCtrl, wasmCtrl, effectiveCatalogueClient, piViewer, syncAll, onConfigurePlugin, onStatus,
 	)
-	items = append(items,
-		catObj,
-		widget.NewSeparator(),
-		widget.NewLabelWithStyle("Features & Plugins", fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
+	featuresCard := newCardSection(
+		"Features & Plugins",
+		"Toggle built-in capabilities or installed plugins and jump directly to their configuration.",
 		providersBox,
 	)
+	sections = append(sections, catObj, featuresCard)
 	if catRefresh != nil {
 		refreshes = append(refreshes, catRefresh)
 	}
@@ -506,7 +544,7 @@ func buildPluginsSettingsTab(
 
 	if sdCtrl != nil {
 		sdObj, sdRefresh, sdCleanup := buildSDPluginSection(win, sdCtrl, pluginMgr, reloadAll, syncAll, onStatus)
-		items = append(items, widget.NewSeparator(), sdObj)
+		sections = append(sections, sdObj)
 		if sdRefresh != nil {
 			refreshes = append(refreshes, sdRefresh)
 		}
@@ -517,7 +555,7 @@ func buildPluginsSettingsTab(
 
 	if wasmCtrl != nil {
 		wasmObj, wasmRefresh, wasmCleanup := buildWasmPluginSection(win, wasmCtrl, pluginMgr, reloadAll, syncAll, onConfigurePlugin, onStatus)
-		items = append(items, widget.NewSeparator(), wasmObj)
+		sections = append(sections, wasmObj)
 		if wasmRefresh != nil {
 			refreshes = append(refreshes, wasmRefresh)
 		}
@@ -531,7 +569,7 @@ func buildPluginsSettingsTab(
 			fn()
 		}
 	}
-	return container.NewScroll(container.NewPadded(container.NewVBox(items...))), cleanup
+	return newSettingsPageContainer(1060, sections...), cleanup
 }
 
 func buildPluginCatalogsAndUpdatesSection(
@@ -555,19 +593,28 @@ func buildPluginCatalogsAndUpdatesSection(
 	updatesStatusLbl.Wrapping = fyne.TextWrapWord
 
 	updatesBox := container.NewVBox()
+	var nodePill *statusPillController
+	if sdCtrl != nil {
+		nodePill = newStatusPill("", ColorSecondarySlate, ColorCardSurface, ColorCardBorder)
+	}
 	var updateAllBtn *widget.Button
 	var checkUpdatesBtn *widget.Button
 
-	curatedBtn := widget.NewButtonWithIcon("Browse Curated Plugins...", theme.SearchIcon(), func() {
+	curatedBtn := widget.NewButtonWithIcon("Browse Curated Plugins", theme.SearchIcon(), func() {
 		showCuratedPluginsDialog(win, pluginMgr, sdCtrl, wasmCtrl, piViewer, reloadAll, onConfigurePlugin, onStatus)
 	})
 	curatedBtn.Importance = widget.HighImportance
 
 	btnRow := []fyne.CanvasObject{curatedBtn}
 	if sdCtrl != nil {
-		btnRow = append(btnRow, widget.NewButtonWithIcon("Browse OpenAction Marketplace...", theme.SearchIcon(), func() {
+		btnRow = append(btnRow, widget.NewButtonWithIcon("OpenAction Marketplace", theme.SearchIcon(), func() {
 			showOpenActionMarketplaceDialog(win, sdCtrl, catalogueClient, pluginMgr, piViewer, reloadAll, onStatus)
 		}))
+		var quickInstallBtn *widget.Button
+		quickInstallBtn = widget.NewButtonWithIcon("Install Archive...", theme.FileApplicationIcon(), func() {
+			promptInstallSDArchive(win, sdCtrl, pluginMgr, &closed, quickInstallBtn, reloadAll, onStatus)
+		})
+		btnRow = append(btnRow, quickInstallBtn)
 	}
 
 	runSingleUpdate := func(upd pluginmgr.PluginUpdate) {
@@ -577,6 +624,17 @@ func buildPluginCatalogsAndUpdatesSection(
 	}
 
 	refreshUpdates := func() {
+		if nodePill != nil && sdCtrl != nil {
+			ni := sdCtrl.NodeStatus(0)
+			switch {
+			case ni.Found && ni.Usable:
+				nodePill.update(fmt.Sprintf("Node.js %s ready", ni.Version), ColorSuccess, ColorSuccessTint, rgbaWithAlpha(ColorSuccess, 140))
+			case ni.Found:
+				nodePill.update(fmt.Sprintf("Node.js %s issue", ni.Version), ColorWarning, ColorWarningTint, rgbaWithAlpha(ColorWarning, 140))
+			default:
+				nodePill.update("Node.js 20+ missing", ColorWarning, ColorWarningTint, rgbaWithAlpha(ColorWarning, 140))
+			}
+		}
 		sum := pluginMgr.LatestSummary()
 		updatesBox.Objects = nil
 
@@ -705,10 +763,15 @@ func buildPluginCatalogsAndUpdatesSection(
 
 	refreshUpdates()
 
-	section := container.NewVBox(
-		widget.NewLabelWithStyle("Plugin Catalogs & Updates", fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
+	var statusRow fyne.CanvasObject = updatesStatusLbl
+	if nodePill != nil {
+		statusRow = container.NewBorder(nil, nil, nil, nodePill.root, updatesStatusLbl)
+	}
+	section := newCardSection(
+		"Plugin Catalogs & Updates",
+		"",
 		container.NewHBox(btnRow...),
-		updatesStatusLbl,
+		statusRow,
 		updatesBox,
 	)
 	cleanup := func() {
@@ -717,6 +780,70 @@ func buildPluginCatalogsAndUpdatesSection(
 		cancel()
 	}
 	return section, refreshUpdates, cleanup
+}
+
+func promptInstallSDArchive(
+	win fyne.Window,
+	sdCtrl SDPluginController,
+	pluginMgr *pluginmgr.Manager,
+	closed *atomic.Bool,
+	triggerBtn *widget.Button,
+	onInstalled func(string),
+	onStatus func(string),
+) {
+	openNativeFileDialog(win, fileDialogRequest{
+		Title: "Install Stream Deck Plugin Archive",
+		Filters: []fileDialogFilter{
+			{
+				Name:       "Stream Deck Plugin Archives",
+				Extensions: []string{".streamDeckPlugin", ".streamdeckplugin", ".zip"},
+			},
+		},
+	}, func(archivePath string, err error) {
+		if closed != nil && closed.Load() {
+			return
+		}
+		if err != nil {
+			if onStatus != nil {
+				onStatus(fmt.Sprintf("Plugin archive select failed: %v", err))
+			}
+			dialog.ShowError(err, win)
+			return
+		}
+		if archivePath == "" {
+			return
+		}
+		if triggerBtn != nil {
+			triggerBtn.Disable()
+		}
+		if onStatus != nil {
+			onStatus("Installing plugin archive...")
+		}
+		go func() {
+			bundle, instErr := sdCtrl.InstallArchive(archivePath)
+			dispatchUI(func() {
+				if closed != nil && closed.Load() {
+					return
+				}
+				if triggerBtn != nil {
+					triggerBtn.Enable()
+				}
+				if instErr != nil {
+					if onStatus != nil {
+						onStatus(fmt.Sprintf("Plugin archive install failed: %v", instErr))
+					}
+					dialog.ShowError(instErr, win)
+					return
+				}
+				if pluginMgr != nil {
+					pluginMgr.NotifyPluginInstalled(bundle.UUID, bundle.Manifest.Version)
+				}
+				if onInstalled != nil {
+					onInstalled(fmt.Sprintf("Installed plugin %s (%s)", bundle.Manifest.Name, bundle.UUID))
+				}
+			})
+		}()
+	})
 }
 
 func pendingUpdatesByID(mgr *pluginmgr.Manager) map[string]pluginmgr.PluginUpdate {
@@ -957,53 +1084,7 @@ func buildSDPluginSection(
 
 	var installArchiveBtn *widget.Button
 	installArchiveBtn = widget.NewButtonWithIcon("Install Archive (.streamDeckPlugin / .zip)...", theme.FileApplicationIcon(), func() {
-		openNativeFileDialog(win, fileDialogRequest{
-			Title: "Install Stream Deck Plugin Archive",
-			Filters: []fileDialogFilter{
-				{
-					Name:       "Stream Deck Plugin Archives",
-					Extensions: []string{".streamDeckPlugin", ".streamdeckplugin", ".zip"},
-				},
-			},
-		}, func(archivePath string, err error) {
-			if closed.Load() {
-				return
-			}
-			if err != nil {
-				if onStatus != nil {
-					onStatus(fmt.Sprintf("Plugin archive select failed: %v", err))
-				}
-				dialog.ShowError(err, win)
-				return
-			}
-			if archivePath == "" {
-				return
-			}
-			installArchiveBtn.Disable()
-			if onStatus != nil {
-				onStatus("Installing plugin archive...")
-			}
-			go func() {
-				bundle, instErr := sdCtrl.InstallArchive(archivePath)
-				dispatchUI(func() {
-					if closed.Load() {
-						return
-					}
-					installArchiveBtn.Enable()
-					if instErr != nil {
-						if onStatus != nil {
-							onStatus(fmt.Sprintf("Plugin archive install failed: %v", instErr))
-						}
-						dialog.ShowError(instErr, win)
-						return
-					}
-					if pluginMgr != nil {
-						pluginMgr.NotifyPluginInstalled(bundle.UUID, bundle.Manifest.Version)
-					}
-					syncAll(fmt.Sprintf("Installed plugin %s (%s)", bundle.Manifest.Name, bundle.UUID))
-				})
-			}()
-		})
+		promptInstallSDArchive(win, sdCtrl, pluginMgr, &closed, installArchiveBtn, syncAll, onStatus)
 	})
 
 	addPathEnt := widget.NewEntry()
@@ -1167,11 +1248,12 @@ func buildSDPluginSection(
 
 	refreshState()
 
-	content := container.NewVBox(
-		widget.NewLabelWithStyle("Local .sdPlugin Archives & Node.js Runtime", fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
-		container.NewHBox(installArchiveBtn),
+	content := newCardSection(
+		"Stream Deck (.sdPlugin) Archives & Node.js Runtime",
+		"Install local .streamDeckPlugin / .zip bundles, configure Node.js runtime, and manage external plugin paths.",
+		container.NewHBox(installArchiveBtn, reloadBtn),
 		widget.NewSeparator(),
-		widget.NewLabelWithStyle("Node.js Runtime (for .sdPlugin bundles)", fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
+		widget.NewLabelWithStyle("Node.js Runtime", fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
 		nodeStatus,
 		container.NewHBox(dlBtn, cancelDlBtn),
 		dlProgress,
@@ -1186,7 +1268,6 @@ func buildSDPluginSection(
 		widget.NewLabel("Extra Plugin Paths"),
 		extraContainer,
 		addPathRow,
-		container.NewHBox(reloadBtn),
 		widget.NewSeparator(),
 		widget.NewLabelWithStyle("Discovered .sdPlugin Bundles", fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
 		pluginsContainer,
@@ -1693,14 +1774,14 @@ func buildWasmPluginSection(
 
 	refreshState()
 
-	content := container.NewVBox(
-		widget.NewLabelWithStyle("WebAssembly (.wasm) Plugins (wazero)", fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
-		container.NewHBox(installWasmBtn),
+	content := newCardSection(
+		"WebAssembly (.wasm) Plugins (wazero)",
+		"Install sandboxed .wasm plugin modules and manage custom search paths.",
+		container.NewHBox(installWasmBtn, reloadBtn),
 		widget.NewForm(widget.NewFormItem("Default Folder", defaultDirLbl)),
 		widget.NewLabel("Extra WebAssembly Paths"),
 		extraContainer,
 		addPathRow,
-		container.NewHBox(reloadBtn),
 		widget.NewSeparator(),
 		widget.NewLabelWithStyle("Discovered .wasm Modules", fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
 		pluginsContainer,

@@ -1,5 +1,21 @@
 # Changelog
 
+## v0.1.5 — 2026-11-29
+
+### Added
+- **Built-In SVG Action Iconography (`pkg/tile/icons.go`)**:
+  - Added 29 crisp vector SVG action icons wired across **OBS Studio**, **App & System Control**, **Core Navigation & Actions**, and **Soundboard**, rendered across the Action Catalog, Virtual Deck keypad, Pop-Out Pad, Multi-Action Sequence Editor, and LAN Web / Android Touch Deck.
+- **Automated Documentation Screenshot Generators (`//go:build docshots`)**:
+  - Added isolated headless desktop and mobile/companion screenshot test suites (`build.sh screenshots`, `build.ps1 -Target screenshots`) and refreshed all documentation screenshots in `docs/screenshots/`.
+
+### Changed
+- **Obsidian Slate Desktop Studio UI Polish (`internal/ui`)**:
+  - Elevated card surfaces and subtle slate borders across Settings, Plugins, Curated Plugins catalog, Multi-Action Sequence Editor, OBS Studio, and Web Deck pairing views, with clickable live OBS and Web Deck header status pills and accessible high-contrast labels.
+  - Reorganized **Settings → General** with side-by-side **Studio Overview** and **Application & Plugin Updates** cards and a compact 2-column **Custom Color Palette** grid, and surfaced **Install Archive...** plus live **Node.js runtime readiness** in **Plugins**.
+  - Pinned the Action Inspector bottom action bar (`Move...`/`Copy` + `Save`/`Trigger`/`Clear`) with inline swatch `Presets` strips and clean scroll clearance.
+- **Pop-Out Pad ↔ LAN Web / Android Touch Deck Visual Parity (`internal/ui`, `internal/webdeck`)**:
+  - Unified Pop-Out Pad and LAN Web / Android Touch Deck around matching `1:1` square glowing keypad tiles, rounded Obsidian stage & encoder dial cards, semantic dial push labels (`Mute`, `100%`, `Reset`, `Push`), and crisp SVG tile rendering.
+
 ## v0.1.4 — 2026-11-27
 
 ### Changed
