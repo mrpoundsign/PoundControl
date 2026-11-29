@@ -13,6 +13,9 @@ var (
 	ColorObsidianDeep   = color.RGBA{R: 2, G: 2, B: 3, A: 255}
 	ColorObsidianSlate  = color.RGBA{R: 10, G: 10, B: 12, A: 255}
 	ColorDarkCharcoal   = color.RGBA{R: 20, G: 20, B: 22, A: 255}
+	ColorCardSurface    = color.RGBA{R: 18, G: 21, B: 27, A: 255}
+	ColorCardBorder     = color.RGBA{R: 45, G: 55, B: 72, A: 255}
+	ColorSubtleBg       = color.RGBA{R: 24, G: 28, B: 36, A: 255}
 	ColorHeaderSurface  = color.RGBA{R: 15, G: 17, B: 21, A: 255}
 	ColorElevatedSlate  = color.RGBA{R: 30, G: 41, B: 59, A: 255}
 	ColorSlateBorder    = color.RGBA{R: 71, G: 85, B: 105, A: 255}
@@ -25,6 +28,10 @@ var (
 	ColorSuccess        = color.RGBA{R: 34, G: 197, B: 94, A: 255}
 	ColorWarning        = color.RGBA{R: 251, G: 191, B: 36, A: 255}
 	ColorError          = color.RGBA{R: 239, G: 68, B: 68, A: 255}
+	ColorSuccessTint    = color.RGBA{R: 17, G: 44, B: 30, A: 255}
+	ColorInfoTint       = color.RGBA{R: 16, G: 36, B: 54, A: 255}
+	ColorWarningTint    = color.RGBA{R: 48, G: 36, B: 14, A: 255}
+	ColorDangerTint     = color.RGBA{R: 54, G: 20, B: 24, A: 255}
 )
 
 // StudioTheme implements PoundControl's dark Obsidian Slate, Chrome White, and Electric Sky Blue theme.
@@ -51,14 +58,18 @@ func (m *StudioTheme) Color(name fyne.ThemeColorName, _ fyne.ThemeVariant) color
 		return color.RGBA{R: 255, G: 255, B: 255, A: 25}
 	case theme.ColorNameForeground:
 		return ColorChromeWhite
+	case theme.ColorNameForegroundOnPrimary:
+		return ColorObsidianSlate
 	case theme.ColorNameDisabled:
 		return ColorSecondarySlate
 	case theme.ColorNameHyperlink:
 		return ColorSkyBlue
 	case theme.ColorNameOverlayBackground:
 		return ColorDarkCharcoal
+	case theme.ColorNameInputBorder:
+		return ColorCardBorder
 	case theme.ColorNamePlaceHolder:
-		return ColorMutedText
+		return ColorSecondarySlate
 	case theme.ColorNameScrollBar:
 		return color.RGBA{R: 71, G: 85, B: 105, A: 180}
 	case theme.ColorNameSeparator:

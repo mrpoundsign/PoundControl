@@ -9,6 +9,8 @@ import (
 
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/container"
+	"fyne.io/fyne/v2/layout"
+	"fyne.io/fyne/v2/theme"
 	"fyne.io/fyne/v2/widget"
 
 	"github.com/mrpoundsign/PoundControl/pkg/builtin/obs"
@@ -92,16 +94,36 @@ func buildOBSConnectionContent(obsCtrl OBSController, onStatus func(string)) (fy
 	autoCheck := widget.NewCheck("Connect automatically on startup", nil)
 	autoCheck.SetChecked(cfg.AutoConnect)
 
-	statusLbl := widget.NewLabel(obsStatusDescription(obsCtrl.Status()))
+	statusPill := newStatusPill("Disconnected", ColorSecondarySlate, ColorSubtleBg, ColorCardBorder)
+	statusLbl := widget.NewLabel("")
 	statusLbl.Wrapping = fyne.TextWrapWord
+
+	syncStatusUI := func(st obs.ClientStatus) {
+		statusLbl.SetText(obsStatusDescription(st))
+		switch st.State {
+		case obs.StateConnected:
+			pillTxt := "Connected"
+			if st.OBSVersion != "" {
+				pillTxt = "Connected • OBS " + st.OBSVersion
+			}
+			statusPill.update(pillTxt, ColorSuccess, ColorSuccessTint, rgbaWithAlpha(ColorSuccess, 160))
+		case obs.StateConnecting:
+			statusPill.update("Connecting…", ColorWarning, ColorWarningTint, rgbaWithAlpha(ColorWarning, 160))
+		case obs.StateError:
+			statusPill.update("Connection Error", ColorError, ColorDangerTint, rgbaWithAlpha(ColorError, 160))
+		default:
+			statusPill.update("Disconnected", ColorSecondarySlate, ColorSubtleBg, ColorCardBorder)
+		}
+	}
+	syncStatusUI(obsCtrl.Status())
 
 	unsub := obsCtrl.SubscribeStatus(func(st obs.ClientStatus) {
 		dispatchUI(func() {
-			statusLbl.SetText(obsStatusDescription(st))
+			syncStatusUI(st)
 		})
 	})
 
-	connectBtn := widget.NewButton("Save & Connect", func() {
+	connectBtn := widget.NewButtonWithIcon("Save & Connect", theme.ConfirmIcon(), func() {
 		hostStr := strings.TrimSpace(hostEntry.Text)
 		if hostStr == "" {
 			hostStr = obs.DefaultHost
@@ -109,6 +131,7 @@ func buildOBSConnectionContent(obsCtrl OBSController, onStatus func(string)) (fy
 		port, err := strconv.Atoi(strings.TrimSpace(portEntry.Text))
 		if err != nil || port <= 0 || port > 65535 {
 			statusLbl.SetText("Status: Port must be a number between 1 and 65535")
+			statusPill.update("Invalid Port", ColorError, ColorDangerTint, rgbaWithAlpha(ColorError, 160))
 			return
 		}
 
@@ -140,6 +163,7 @@ func buildOBSConnectionContent(obsCtrl OBSController, onStatus func(string)) (fy
 		}
 
 		statusLbl.SetText("Status: Connecting…")
+		statusPill.update("Connecting…", ColorWarning, ColorWarningTint, rgbaWithAlpha(ColorWarning, 160))
 		go func() {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
@@ -147,12 +171,13 @@ func buildOBSConnectionContent(obsCtrl OBSController, onStatus func(string)) (fy
 			dispatchUI(func() {
 				if connErr != nil {
 					statusLbl.SetText("Status: Connection failed — " + connErr.Error())
+					statusPill.update("Connection Failed", ColorError, ColorDangerTint, rgbaWithAlpha(ColorError, 160))
 					if onStatus != nil {
 						onStatus("OBS connection failed: " + connErr.Error())
 					}
 					return
 				}
-				statusLbl.SetText(obsStatusDescription(obsCtrl.Status()))
+				syncStatusUI(obsCtrl.Status())
 				if onStatus != nil {
 					onStatus("Connected to OBS Studio")
 				}
@@ -161,25 +186,42 @@ func buildOBSConnectionContent(obsCtrl OBSController, onStatus func(string)) (fy
 	})
 	connectBtn.Importance = widget.HighImportance
 
-	disconnectBtn := widget.NewButton("Disconnect", func() {
+	disconnectBtn := widget.NewButtonWithIcon("Disconnect", theme.CancelIcon(), func() {
 		obsCtrl.Disconnect()
-		statusLbl.SetText("Status: Disconnected")
+		syncStatusUI(obs.ClientStatus{State: obs.StateDisconnected})
 		if onStatus != nil {
 			onStatus("Disconnected from OBS Studio")
 		}
 	})
 
-	content := container.NewVBox(
+	hostPortRow := container.NewBorder(
+		nil, nil, nil,
+		container.NewHBox(widget.NewLabel("Port"), newMinWidthBox(110, portEntry)),
+		hostEntry,
+	)
+
+	statusBanner := container.NewHBox(statusPill.root, newInsetBox(8, 0, statusLbl))
+	connCard := newCardSection(
+		"OBS WebSocket v5 Connection",
+		"Connect directly to OBS Studio for live scene switching, source toggles, audio meters, and replay buffer control.",
+		statusBanner,
+		widget.NewSeparator(),
 		widget.NewForm(
-			widget.NewFormItem("Host", hostEntry),
-			widget.NewFormItem("Port", portEntry),
+			widget.NewFormItem("Host / Port", hostPortRow),
 			widget.NewFormItem("Password", pwEntry),
 		),
-		clearPwCheck,
-		autoCheck,
+		container.NewHBox(autoCheck, layout.NewSpacer(), clearPwCheck),
 		widget.NewSeparator(),
-		statusLbl,
-		container.NewGridWithColumns(2, connectBtn, disconnectBtn),
+		container.NewHBox(layout.NewSpacer(), disconnectBtn, connectBtn),
 	)
-	return content, unsub
+
+	guideCard := newCardSection(
+		"Quick Setup in OBS Studio",
+		"",
+		widget.NewLabel("1. In OBS Studio, open Tools → WebSocket Server Settings."),
+		widget.NewLabel("2. Check Enable WebSocket server (default port 4455) and optionally set a password."),
+		widget.NewLabel("3. Enter the matching Host, Port, and Password above — your password is stored in your OS keyring."),
+	)
+
+	return newSettingsPageContainer(760, connCard, guideCard), unsub
 }

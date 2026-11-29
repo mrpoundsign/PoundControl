@@ -793,7 +793,7 @@ func (ed *MultiActionEditor) refreshHeaderAndSummary() {
 		ed.titleLbl.SetText("Sequence: " + ed.slotTitle)
 	}
 	if ed.metaLbl != nil {
-		ed.metaLbl.SetText(fmt.Sprintf("Slot (%d, %d) · %s", ed.coords.Row, ed.coords.Col, summary))
+		ed.metaLbl.SetText(fmt.Sprintf("Slot (%d, %d)", ed.coords.Row, ed.coords.Col))
 	}
 	if ed.hatWidget != nil {
 		ed.hatWidget.SetSummary(summary, ed.selectedIdx == -1)
@@ -871,13 +871,9 @@ func (ed *MultiActionEditor) rebuildStack() {
 		}
 	}
 
-	waitQuickBtn := widget.NewButtonWithIcon("+ Wait (250ms)", theme.ContentAddIcon(), func() {
-		ed.AppendWait(250)
-	})
-	tipLbl := widget.NewLabel("Click any action in the Action Catalog on the left to append a block.")
+	tipLbl := widget.NewLabel("Click any action in the Action Catalog on the left to append a block, or use + Wait above.")
 	tipLbl.Wrapping = fyne.TextWrapWord
-	footer := container.NewBorder(nil, nil, waitQuickBtn, nil, tipLbl)
-	objs = append(objs, widget.NewSeparator(), footer)
+	objs = append(objs, widget.NewSeparator(), tipLbl, newVerticalSpacer(12))
 
 	ed.stackBox.Objects = objs
 	ed.stackBox.Refresh()
@@ -1329,6 +1325,7 @@ type multiActionBlockWidget struct {
 	iconImg     *widget.Icon
 	titleTxt    *canvas.Text
 	summaryTxt  *canvas.Text
+	waitTitleLbl *widget.Label
 	waitEntry   *focusLossEntry
 	waitUnitLbl *widget.Label
 	presetBtns  []*widget.Button
@@ -1455,8 +1452,9 @@ func (b *multiActionBlockWidget) ensureWaitControls(ms int) {
 		presetObjs = append(presetObjs, btn)
 	}
 
+	b.waitTitleLbl = widget.NewLabelWithStyle("Wait", fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
 	waitRow := container.NewHBox(
-		widget.NewLabel("Wait"),
+		b.waitTitleLbl,
 		b.waitEntry,
 		b.waitUnitLbl,
 	)
@@ -1520,6 +1518,9 @@ func (b *multiActionBlockWidget) ApplyStep(index, total int, step core.MultiActi
 	if b.isWaitBlock() {
 		ms := core.StepDelayMs(step)
 		b.ensureWaitControls(ms)
+		if b.waitTitleLbl != nil {
+			b.waitTitleLbl.SetText(fmt.Sprintf("%d. Wait", b.index+1))
+		}
 		if b.lastWaitMs != ms || b.waitEntry.Text == "" {
 			b.lastWaitMs = ms
 			b.waitEntry.SetText(strconv.Itoa(ms))
@@ -1842,7 +1843,7 @@ func summarizeMultiActionStep(desc *plugin.ActionDescriptor, step core.MultiActi
 		}
 	}
 	if step.Disabled {
-		return "[Muted] " + text
+		return "Muted • " + text
 	}
 	return text
 }

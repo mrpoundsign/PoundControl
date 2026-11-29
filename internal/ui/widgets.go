@@ -81,6 +81,7 @@ type deckTileWidget struct {
 	hovered      bool
 	dropTarget   bool
 	moveSource   bool
+	showCoords   bool
 	renderer     *deckTileRenderer
 
 	dragAccumX  float32
@@ -104,9 +105,10 @@ var (
 
 func newDeckTileWidget(coords deck.Coordinates, onTapped func(deck.Coordinates)) *deckTileWidget {
 	t := &deckTileWidget{
-		coords:   coords,
-		title:    "Empty",
-		onTapped: onTapped,
+		coords:     coords,
+		title:      "Empty",
+		showCoords: true,
+		onTapped:   onTapped,
 	}
 	t.ExtendBaseWidget(t)
 	return t
@@ -301,7 +303,7 @@ func (t *deckTileWidget) CreateRenderer() fyne.WidgetRenderer {
 	subTxt.TextStyle = fyne.TextStyle{Bold: true}
 	subTxt.Alignment = fyne.TextAlignCenter
 
-	coordTxt := canvas.NewText(fmt.Sprintf("(%d, %d)", t.coords.Row, t.coords.Col), ColorMutedText)
+	coordTxt := canvas.NewText(fmt.Sprintf("(%d, %d)", t.coords.Row, t.coords.Col), ColorSecondarySlate)
 	coordTxt.TextSize = 10
 	coordTxt.Alignment = fyne.TextAlignCenter
 
@@ -424,9 +426,12 @@ func (r *deckTileRenderer) Layout(size fyne.Size) {
 	textMaxW := max(float32(16), bodySz.Width-10)
 	textX := bodyPos.X + 5
 
-	coordText := fmt.Sprintf("(%d, %d)", r.tile.coords.Row, r.tile.coords.Col)
-	if r.tile.hotkey != "" {
-		coordText += " • " + r.tile.hotkey
+	coordText := ""
+	if r.tile.showCoords {
+		coordText = fmt.Sprintf("(%d, %d)", r.tile.coords.Row, r.tile.coords.Col)
+		if r.tile.hotkey != "" {
+			coordText += " • " + r.tile.hotkey
+		}
 	}
 	r.coordTxt.Text = truncateCanvasText(coordText, textMaxW, 10, fyne.TextStyle{})
 	r.subTxt.Text = truncateCanvasText(r.tile.subtitle, textMaxW, 12, fyne.TextStyle{Bold: true})
@@ -434,7 +439,10 @@ func (r *deckTileRenderer) Layout(size fyne.Size) {
 	lineH := fyne.MeasureText("Ag", 12, fyne.TextStyle{Bold: true}).Height
 	lineGap := float32(1)
 	subSize := r.subTxt.MinSize()
-	coordSize := r.coordTxt.MinSize()
+	coordSize := fyne.Size{}
+	if r.tile.showCoords {
+		coordSize = r.coordTxt.MinSize()
+	}
 
 	topY := bodyPos.Y + 12
 	if hasArt {
@@ -452,7 +460,10 @@ func (r *deckTileRenderer) Layout(size fyne.Size) {
 	}
 
 	bottomY := bodyPos.Y + bodySz.Height - 4
-	belowTitleH := float32(3) + coordSize.Height
+	belowTitleH := float32(0)
+	if r.tile.showCoords {
+		belowTitleH += float32(3) + coordSize.Height
+	}
 	if r.tile.subtitle != "" {
 		belowTitleH += subSize.Height + 2
 	}
@@ -469,13 +480,16 @@ func (r *deckTileRenderer) Layout(size fyne.Size) {
 		titleBlockH = float32(len(wrapped))*lineH + float32(len(wrapped)-1)*lineGap
 	}
 
-	totalH := titleBlockH + coordSize.Height
+	totalH := titleBlockH
+	if r.tile.showCoords {
+		totalH += coordSize.Height
+	}
 	if r.tile.subtitle != "" {
 		totalH += subSize.Height + 3
 		if titleBlockH > 0 {
 			totalH += 3
 		}
-	} else if titleBlockH > 0 {
+	} else if titleBlockH > 0 && r.tile.showCoords {
 		totalH += 4
 	}
 
@@ -501,7 +515,6 @@ func (r *deckTileRenderer) Layout(size fyne.Size) {
 		y -= lineGap
 	}
 
-	r.coordTxt.Show()
 	if r.tile.subtitle != "" {
 		if len(wrapped) > 0 {
 			y += 3
@@ -516,8 +529,13 @@ func (r *deckTileRenderer) Layout(size fyne.Size) {
 			y += 4
 		}
 	}
-	r.coordTxt.Resize(fyne.NewSize(textMaxW, coordSize.Height))
-	r.coordTxt.Move(fyne.NewPos(textX, y))
+	if r.tile.showCoords {
+		r.coordTxt.Resize(fyne.NewSize(textMaxW, coordSize.Height))
+		r.coordTxt.Move(fyne.NewPos(textX, y))
+		r.coordTxt.Show()
+	} else {
+		r.coordTxt.Hide()
+	}
 }
 
 func (r *deckTileRenderer) MinSize() fyne.Size {
@@ -1166,6 +1184,7 @@ type deckSurfaceView struct {
 
 	shimmerAnim    *fyne.Animation
 	shimmerRunning bool
+	showCoords     bool
 	closed         bool
 }
 
@@ -1188,10 +1207,22 @@ func newDeckSurfaceView(
 		dialTitle:   dialTitle,
 		dialsHost:   dialsHost,
 		tiles:       make(map[string]*deckTileWidget),
+		showCoords:  true,
 		onKeyTap:    onKeyTap,
 		onDialTap:   onDialTap,
 		onDialDelta: onDialDelta,
 		onDialPress: onDialPress,
+	}
+}
+
+// SetShowCoords toggles Edit Mode coordinate/hotkey captions on all tiles in the deck surface.
+func (v *deckSurfaceView) SetShowCoords(show bool) {
+	v.showCoords = show
+	for _, t := range v.tiles {
+		if t != nil && t.showCoords != show {
+			t.showCoords = show
+			t.Refresh()
+		}
 	}
 }
 
@@ -1422,6 +1453,7 @@ func (v *deckSurfaceView) rebuildGeometry(grid deck.GridSize, dials int) {
 		for col := range grid.Cols {
 			c := deck.Coordinates{Row: row, Col: col}
 			tile := newDeckTileWidget(c, v.onKeyTap)
+			tile.showCoords = v.showCoords
 			v.bindTileEdit(tile)
 			v.tiles[c.SlotKey()] = tile
 			gridBox.Add(tile)

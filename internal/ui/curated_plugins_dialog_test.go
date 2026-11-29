@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"fyne.io/fyne/v2"
+	"fyne.io/fyne/v2/canvas"
 	"fyne.io/fyne/v2/container"
 	"fyne.io/fyne/v2/test"
 	"fyne.io/fyne/v2/widget"
@@ -137,8 +138,15 @@ func findUIEntry(root fyne.CanvasObject, placeholderSubstr string) *widget.Entry
 func countUILabelsContaining(root fyne.CanvasObject, substr string) int {
 	cnt := 0
 	walkUIObjects(root, func(obj fyne.CanvasObject) {
-		if l, ok := obj.(*widget.Label); ok && strings.Contains(l.Text, substr) {
-			cnt++
+		switch v := obj.(type) {
+		case *widget.Label:
+			if strings.Contains(v.Text, substr) {
+				cnt++
+			}
+		case *canvas.Text:
+			if strings.Contains(v.Text, substr) {
+				cnt++
+			}
 		}
 	})
 	return cnt
@@ -466,8 +474,11 @@ func TestCuratedPluginsDialogSearchInstallAndUpdate(t *testing.T) {
 	})
 
 	waitForUIConditionLong(t, 6*time.Second, "curated plugins list load", topOverlay, func() bool {
-		return countUILabelsContaining(topOverlay, "Twitch [wasm] [Featured]") == 1 &&
-			countUILabelsContaining(topOverlay, "Audio Helper [sdplugin]") == 1
+		return countUILabelsContaining(topOverlay, "Twitch") >= 1 &&
+			countUILabelsContaining(topOverlay, "WASM") == 1 &&
+			countUILabelsContaining(topOverlay, "★ Featured") == 1 &&
+			countUILabelsContaining(topOverlay, "Audio Helper") >= 1 &&
+			countUILabelsContaining(topOverlay, ".sdPlugin") == 1
 	})
 
 	// Search filters list down to Twitch only.
@@ -488,7 +499,8 @@ func TestCuratedPluginsDialogSearchInstallAndUpdate(t *testing.T) {
 	}
 	test.Tap(installBtn)
 	waitForUIConditionLong(t, 12*time.Second, "Twitch v0.1.0 install", topOverlay, func() bool {
-		return countUILabelsContaining(topOverlay, "[Installed]") == 1 &&
+		return findUIButton(topOverlay, "Reinstall") != nil &&
+			countUILabelsContaining(topOverlay, "Installed") >= 1 &&
 			mw.catalogButtons[twitchUUID+".action"] != nil
 	})
 

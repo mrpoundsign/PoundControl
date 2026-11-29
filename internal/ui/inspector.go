@@ -140,6 +140,7 @@ func NewActionInspector(win fyne.Window, engine *app.Engine, onStatus func(strin
 	ins.saveBtn.Importance = widget.HighImportance
 	ins.triggerBtn = widget.NewButtonWithIcon("Trigger", theme.MediaPlayIcon(), ins.handleTrigger)
 	ins.clearBtn = widget.NewButtonWithIcon("Clear", theme.DeleteIcon(), ins.handleClear)
+	ins.clearBtn.Importance = widget.DangerImportance
 	ins.moveBtn = widget.NewButton("Move...", func() {
 		if ins.onMoveSelected != nil {
 			ins.onMoveSelected()
@@ -167,10 +168,24 @@ func NewActionInspector(win fyne.Window, engine *app.Engine, onStatus func(strin
 		widget.NewSeparator(),
 	)
 
+	footerSep := canvas.NewRectangle(ColorCardBorder)
+	footerSep.SetMinSize(fyne.NewSize(0, 1))
+	footerBg := canvas.NewRectangle(ColorHeaderSurface)
+	footer := container.NewBorder(
+		footerSep,
+		nil, nil, nil,
+		container.NewStack(footerBg, newInsetBox(10, 8, ins.actionsRow)),
+	)
+
 	panelBg := canvas.NewRectangle(ColorDarkCharcoal)
 	ins.root = container.NewStack(
 		panelBg,
-		container.NewPadded(container.NewBorder(top, ins.actionsRow, nil, nil, ins.formScroll)),
+		container.NewBorder(
+			newInsetBox(10, 8, top),
+			footer,
+			nil, nil,
+			newInsetBox(10, 4, ins.formScroll),
+		),
 	)
 
 	return ins
@@ -422,7 +437,7 @@ func (ins *ActionInspector) rebuildForm(rendered *app.RenderedSlot) {
 	ins.titleEntry.SetPlaceHolder("Tile label")
 	ins.titleEntry.SetText(cfg.Title)
 
-	paletteBtn := widget.NewButton("Palette...", func() {
+	paletteBtn := widget.NewButton("Palette", func() {
 		if ins.onOpenPaletteSettings != nil {
 			ins.onOpenPaletteSettings()
 		}
@@ -598,6 +613,7 @@ func (ins *ActionInspector) rebuildForm(rendered *app.RenderedSlot) {
 		items = append(items, widget.NewSeparator(), ins.openPIBtn)
 	}
 
+	items = append(items, newVerticalSpacer(12))
 	ins.formBox.Objects = items
 	ins.formBox.Refresh()
 	ins.formScroll.ScrollToTop()
@@ -1004,7 +1020,7 @@ func (ins *ActionInspector) SetStepSelection(
 		}
 	}
 	if step.Disabled {
-		meta = "[Muted] " + meta
+		meta = "Muted • " + meta
 	}
 	ins.actionLbl.SetText(name)
 	ins.metaLbl.SetText(meta)
@@ -1066,6 +1082,8 @@ func (ins *ActionInspector) SetStepSelection(
 		items = append(items, noCfg)
 	}
 
+	items = append(items, newVerticalSpacer(12))
+	items = append(items, newVerticalSpacer(12))
 	ins.formBox.Objects = items
 	ins.formBox.Refresh()
 	ins.formScroll.ScrollToTop()

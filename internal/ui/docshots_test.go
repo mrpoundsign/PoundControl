@@ -934,7 +934,7 @@ func TestGenerateDocShots(t *testing.T) {
 	webCtrl := newDocShotsWebDeckController(liveProfID, audioProfID)
 
 	mw := NewMainWindow(appObj, eng)
-	mw.SetConfigPath(filepath.Join(tmpDir, "config.json"))
+	mw.SetConfigPath(`%APPDATA%\PoundControl\config.json`)
 	mw.SetHotkeyCountProvider(func() int { return 6 })
 	mw.SetOBSController(obsProv)
 	mw.SetWebDeckController(webCtrl)
@@ -980,7 +980,7 @@ func TestGenerateDocShots(t *testing.T) {
 	if pad == nil || pad.Window() == nil {
 		t.Fatal("OpenPopOutPad returned nil")
 	}
-	pad.Window().Resize(fyne.NewSize(640, 520))
+	pad.Window().Resize(fyne.NewSize(640, 580))
 	pad.Show()
 	captureWindowPNG(t, pad.Window(), filepath.Join(outDir, "popout-pad.png"))
 	pad.Close()

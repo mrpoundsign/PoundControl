@@ -106,8 +106,12 @@ type MainWindow struct {
 	undoBtn        *widget.Button
 	redoBtn        *widget.Button
 	obsBtn         *widget.Button
+	obsPill        *fyne.Container
+	obsPillStyle   func(dotCol, bgCol, borderCol color.RGBA)
 	webBtn         *widget.Button
-	runModeCheck        *widget.Check
+	webPill        *fyne.Container
+	webPillStyle   func(dotCol, bgCol, borderCol color.RGBA)
+	runModeCheck   *widget.Check
 	mainTabs             *container.AppTabs
 	pluginsTabItem       *container.TabItem
 	settingsTabItem      *container.TabItem
@@ -253,10 +257,10 @@ func NewMainWindow(a fyne.App, engine *app.Engine) *MainWindow {
 	statusBar := mw.buildStatusBar()
 
 	splitRight := container.NewHSplit(center, mw.inspector.Object())
-	splitRight.SetOffset(0.67)
+	splitRight.SetOffset(0.64)
 
 	splitMain := container.NewHSplit(catalog, splitRight)
-	splitMain.SetOffset(0.23)
+	splitMain.SetOffset(0.22)
 
 	mw.pluginsTabItem = container.NewTabItemWithIcon("Plugins", theme.FileApplicationIcon(), container.NewVBox())
 	mw.settingsTabItem = container.NewTabItemWithIcon("Settings", theme.SettingsIcon(), container.NewVBox())
@@ -433,6 +437,9 @@ func (mw *MainWindow) SelectDial(dial int) {
 // SetRunMode toggles between Edit Mode (false) and Run Mode (true).
 func (mw *MainWindow) SetRunMode(run bool) {
 	mw.runMode = run
+	if mw.surface != nil {
+		mw.surface.SetShowCoords(!run)
+	}
 	if mw.runModeCheck != nil && mw.runModeCheck.Checked != run {
 		mw.syncing = true
 		mw.runModeCheck.SetChecked(run)
@@ -826,9 +833,15 @@ func (mw *MainWindow) syncOBSBadgeVisibility() {
 	}
 	if mw.obsCtrl != nil && mw.engine.IsPluginEnabled(obs.PluginUUID) {
 		mw.obsBtn.Show()
+		if mw.obsPill != nil {
+			mw.obsPill.Show()
+		}
 		mw.applyOBSStatus(mw.obsCtrl.Status())
 	} else {
 		mw.obsBtn.Hide()
+		if mw.obsPill != nil {
+			mw.obsPill.Hide()
+		}
 	}
 }
 
@@ -837,11 +850,21 @@ func (mw *MainWindow) applyOBSStatus(st obs.ClientStatus) {
 		return
 	}
 	mw.obsBtn.SetText(obsBadgeLabel(st))
+	mw.obsBtn.Importance = widget.LowImportance
+	if mw.obsPillStyle != nil {
+		switch st.State {
+		case obs.StateConnected:
+			mw.obsPillStyle(ColorSuccess, ColorSuccessTint, rgbaWithAlpha(ColorSuccess, 160))
+		case obs.StateConnecting:
+			mw.obsPillStyle(ColorWarning, ColorWarningTint, rgbaWithAlpha(ColorWarning, 160))
+		case obs.StateError:
+			mw.obsPillStyle(ColorError, ColorDangerTint, rgbaWithAlpha(ColorError, 160))
+		default:
+			mw.obsPillStyle(ColorSecondarySlate, ColorSubtleBg, ColorCardBorder)
+		}
+	}
 	if st.State == obs.StateConnected {
-		mw.obsBtn.Importance = widget.HighImportance
 		mw.inspector.RefreshDynamicOptions()
-	} else {
-		mw.obsBtn.Importance = widget.MediumImportance
 	}
 	mw.obsBtn.Refresh()
 }
@@ -856,10 +879,17 @@ func (mw *MainWindow) SetWebDeckController(ctrl WebDeckController) {
 	mw.webCtrl = ctrl
 	if ctrl == nil {
 		mw.webBtn.Hide()
+		if mw.webPill != nil {
+			mw.webPill.Hide()
+		}
+		mw.refreshStatusBar(mw.lastSnap)
 		return
 	}
 
 	mw.webBtn.Show()
+	if mw.webPill != nil {
+		mw.webPill.Show()
+	}
 	mw.applyWebDeckStatus(ctrl.Status())
 	mw.webUnsub = ctrl.SubscribeStatus(func(st webdeck.Status) {
 		dispatchUI(func() {
@@ -873,12 +903,21 @@ func (mw *MainWindow) applyWebDeckStatus(st webdeck.Status) {
 		return
 	}
 	mw.webBtn.SetText(webDeckBadgeLabel(st))
-	if st.Running {
-		mw.webBtn.Importance = widget.HighImportance
-	} else {
-		mw.webBtn.Importance = widget.MediumImportance
+	mw.webBtn.Importance = widget.LowImportance
+	if mw.webPillStyle != nil {
+		switch {
+		case st.Running && st.ConnectedClients > 0:
+			mw.webPillStyle(ColorSuccess, ColorSuccessTint, rgbaWithAlpha(ColorSuccess, 160))
+		case st.Running:
+			mw.webPillStyle(ColorSkyBlue, ColorInfoTint, rgbaWithAlpha(ColorSkyBlue, 160))
+		case st.LastError != "":
+			mw.webPillStyle(ColorError, ColorDangerTint, rgbaWithAlpha(ColorError, 160))
+		default:
+			mw.webPillStyle(ColorSecondarySlate, ColorSubtleBg, ColorCardBorder)
+		}
 	}
 	mw.webBtn.Refresh()
+	mw.refreshStatusBar(mw.lastSnap)
 	mw.syncPendingPairDialog(st)
 	mw.lastPairedCount = st.PairedDevices
 }
@@ -1320,13 +1359,18 @@ func (mw *MainWindow) refreshStatusBar(snap app.Snapshot) {
 	if note == "" {
 		note = "Ready"
 	}
+	webDesc := "Web Deck: Off"
+	if mw.webCtrl != nil {
+		webDesc = webDeckBadgeLabel(mw.webCtrl.Status())
+	}
 	mw.statusBarLbl.SetText(fmt.Sprintf(
-		"%s | Selected: %s | Grid: %dx%d | Plugins: %d | Web Deck: Off",
+		"%s | Selected: %s | Grid: %dx%d | Plugins: %d | %s",
 		note,
 		selDesc,
 		snap.Grid.Cols,
 		snap.Grid.Rows,
 		snap.PluginCount,
+		webDesc,
 	))
 }
 
@@ -1403,17 +1447,21 @@ func (mw *MainWindow) buildHeader() fyne.CanvasObject {
 	mw.obsBtn = widget.NewButton("OBS: Off", func() {
 		mw.ShowSettingsTab(settingsTabOBS)
 	})
+	mw.obsPill, mw.obsPillStyle = newHeaderStatusPill(mw.obsBtn)
 	mw.obsBtn.Hide()
+	mw.obsPill.Hide()
 
 	mw.webBtn = widget.NewButton("Web Deck: Off", func() {
 		mw.ShowSettingsTab(settingsTabWeb)
 	})
+	mw.webPill, mw.webPillStyle = newHeaderStatusPill(mw.webBtn)
 	mw.webBtn.Hide()
+	mw.webPill.Hide()
 
-	popOutBtn := widget.NewButton("Pop-Out Pad", func() {
+	popOutBtn := widget.NewButtonWithIcon("Pop-Out Pad", theme.ViewFullScreenIcon(), func() {
 		mw.OpenPopOutPad()
 	})
-	popOutBtn.Importance = widget.HighImportance
+	popOutBtn.Importance = widget.MediumImportance
 
 	row := container.NewHBox(
 		title,
@@ -1426,8 +1474,8 @@ func (mw *MainWindow) buildHeader() fyne.CanvasObject {
 		layout.NewSpacer(),
 		mw.undoBtn,
 		mw.redoBtn,
-		mw.obsBtn,
-		mw.webBtn,
+		mw.obsPill,
+		mw.webPill,
 		mw.runModeCheck,
 		popOutBtn,
 	)
@@ -1664,6 +1712,7 @@ func (mw *MainWindow) RefreshActionCatalog() {
 		emptyLbl.Wrapping = fyne.TextWrapWord
 		items = append(items, emptyLbl)
 	}
+	items = append(items, newVerticalSpacer(12))
 
 	mw.catalogList.Objects = items
 	mw.catalogList.Refresh()
@@ -1709,12 +1758,16 @@ func (mw *MainWindow) resolveCategoryIcon(category, iconURI string, actions []pl
 	switch {
 	case strings.Contains(lower, "obs"):
 		return theme.MediaVideoIcon()
+	case strings.Contains(lower, "sound"):
+		return theme.MediaMusicIcon()
 	case strings.Contains(lower, "app") || strings.Contains(lower, "system"):
 		return theme.ComputerIcon()
-	case strings.Contains(lower, "media") || strings.Contains(lower, "audio"):
-		return theme.VolumeUpIcon()
+	case strings.Contains(lower, "core action"):
+		return theme.ListIcon()
 	case strings.Contains(lower, "nav") || strings.Contains(lower, "core"):
 		return theme.GridIcon()
+	case strings.Contains(lower, "media") || strings.Contains(lower, "audio"):
+		return theme.VolumeUpIcon()
 	case strings.Contains(lower, "web") || strings.Contains(lower, "http"):
 		return theme.MailSendIcon()
 	default:
@@ -1732,30 +1785,52 @@ func (mw *MainWindow) resolveActionIcon(act plugin.ActionDescriptor) fyne.Resour
 	lowerUUID := strings.ToLower(act.UUID)
 	lowerName := strings.ToLower(act.Name)
 	switch {
+	case strings.Contains(lowerUUID, "folder.back") || strings.Contains(lowerName, "folder back"):
+		return theme.NavigateBackIcon()
 	case strings.Contains(lowerUUID, "folder") || strings.Contains(lowerName, "folder"):
 		return theme.FolderIcon()
-	case strings.Contains(lowerUUID, "next") || strings.Contains(lowerName, "next"):
-		return theme.NavigateNextIcon()
-	case strings.Contains(lowerUUID, "prev") || strings.Contains(lowerName, "previous"):
+	case strings.Contains(lowerUUID, "page.prev") || strings.Contains(lowerUUID, "prev") || strings.Contains(lowerName, "previous"):
 		return theme.NavigateBackIcon()
+	case strings.Contains(lowerUUID, "page.next") || strings.Contains(lowerUUID, "next") || strings.Contains(lowerName, "next"):
+		return theme.NavigateNextIcon()
+	case strings.Contains(lowerUUID, "page") || strings.Contains(lowerName, "page"):
+		return theme.DocumentIcon()
 	case strings.Contains(lowerUUID, "profile") || strings.Contains(lowerName, "profile"):
 		return theme.AccountIcon()
 	case strings.Contains(lowerUUID, "multi") || strings.Contains(lowerName, "multi"):
 		return theme.ListIcon()
+	case strings.Contains(lowerUUID, "counter") || strings.Contains(lowerName, "counter"):
+		return theme.ContentAddIcon()
+	case strings.Contains(lowerUUID, "delay") || strings.Contains(lowerName, "delay") || strings.Contains(lowerName, "wait"):
+		return theme.HistoryIcon()
+	case strings.Contains(lowerUUID, "soundboard.stop") || strings.Contains(lowerName, "stop sound"):
+		return theme.MediaStopIcon()
+	case strings.Contains(lowerUUID, "sound") || strings.Contains(lowerName, "sound"):
+		return theme.MediaMusicIcon()
+	case strings.Contains(lowerUUID, "replay") || strings.Contains(lowerName, "replay"):
+		return theme.MediaReplayIcon()
 	case strings.Contains(lowerUUID, "record") || strings.Contains(lowerUUID, "stream"):
 		return theme.MediaRecordIcon()
 	case strings.Contains(lowerUUID, "mute") || strings.Contains(lowerUUID, "volume") || strings.Contains(lowerUUID, "audio"):
 		return theme.VolumeUpIcon()
 	case strings.Contains(lowerUUID, "scene") || strings.Contains(lowerUUID, "source"):
 		return theme.VisibilityIcon()
+	case strings.Contains(lowerUUID, "exec") || strings.Contains(lowerName, "launch"):
+		return theme.FileApplicationIcon()
+	case strings.Contains(lowerUUID, "open_url") || strings.Contains(lowerName, "open url"):
+		return theme.FolderOpenIcon()
+	case strings.Contains(lowerUUID, "websocket"):
+		return theme.ViewRefreshIcon()
 	case strings.Contains(lowerUUID, "url") || strings.Contains(lowerUUID, "webhook") || strings.Contains(lowerUUID, "http"):
 		return theme.MailSendIcon()
+	case strings.Contains(lowerUUID, "type_text") || strings.Contains(lowerName, "type text"):
+		return theme.DocumentCreateIcon()
 	case strings.Contains(lowerUUID, "media") || strings.Contains(lowerUUID, "play"):
 		return theme.MediaPlayIcon()
 	case strings.Contains(lowerUUID, "hotkey") || strings.Contains(lowerUUID, "macro"):
 		return theme.ComputerIcon()
 	default:
-		return theme.ConfirmIcon()
+		return theme.InfoIcon()
 	}
 }
 

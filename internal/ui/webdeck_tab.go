@@ -11,6 +11,7 @@ import (
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/canvas"
 	"fyne.io/fyne/v2/container"
+	"fyne.io/fyne/v2/layout"
 	"fyne.io/fyne/v2/theme"
 	"fyne.io/fyne/v2/widget"
 
@@ -64,6 +65,7 @@ func buildWebDeckSettingsTab(engine *app.Engine, ctrl WebDeckController, onStatu
 	cfg := ctrl.Config()
 	initSt := ctrl.Status()
 
+	statusPill := newStatusPill("Stopped", ColorSecondarySlate, ColorSubtleBg, ColorCardBorder)
 	statusLbl := widget.NewLabel("")
 	statusLbl.Wrapping = fyne.TextWrapWord
 
@@ -148,9 +150,10 @@ func buildWebDeckSettingsTab(engine *app.Engine, ctrl WebDeckController, onStatu
 	applyBtn.Importance = widget.HighImportance
 
 	hostFpLbl := widget.NewLabel(initSt.HostFingerprint)
-	hostFpLbl.TextStyle = fyne.TextStyle{Bold: true}
+	hostFpLbl.TextStyle = fyne.TextStyle{Bold: true, Monospace: true}
 
 	urlLbl := widget.NewLabel("")
+	urlLbl.TextStyle = fyne.TextStyle{Monospace: true}
 	urlLbl.Wrapping = fyne.TextWrapBreak
 
 	var curAccessURL string
@@ -164,15 +167,20 @@ func buildWebDeckSettingsTab(engine *app.Engine, ctrl WebDeckController, onStatu
 		}
 	})
 
-	pinLbl := widget.NewLabel("")
-	pinLbl.TextStyle = fyne.TextStyle{Bold: true}
+	pinLbl := canvas.NewText("", ColorChromeWhite)
+	pinLbl.TextSize = 22
+	pinLbl.TextStyle = fyne.TextStyle{Bold: true, Monospace: true}
 
 	expiryLbl := widget.NewLabel("")
 
 	qrImg := canvas.NewImageFromImage(nil)
 	qrImg.ScaleMode = canvas.ImageScalePixels
 	qrImg.FillMode = canvas.ImageFillContain
-	qrImg.SetMinSize(fyne.NewSize(180, 180))
+	qrImg.SetMinSize(fyne.NewSize(168, 168))
+
+	qrBg := canvas.NewRectangle(ColorChromeWhite)
+	qrBg.CornerRadius = 8
+	qrFrame := container.NewStack(qrBg, newInsetBox(8, 8, qrImg))
 
 	copyPairBtn := widget.NewButtonWithIcon("Copy Pair Link", theme.ContentCopyIcon(), func() {
 		if curApp := fyne.CurrentApp(); curApp != nil && curApp.Clipboard() != nil && curPairURL != "" {
@@ -214,13 +222,17 @@ func buildWebDeckSettingsTab(engine *app.Engine, ctrl WebDeckController, onStatu
 			onStatus("Closed Web Deck pairing window")
 		}
 	})
+	closePairBtn.Importance = widget.DangerImportance
 
-	activePairBox := container.NewVBox(
+	pinHeader := newMutedLabel("ONE-TIME PAIRING PIN")
+	pinBox := container.NewVBox(
+		pinHeader,
 		pinLbl,
 		expiryLbl,
+		newVerticalSpacer(4),
 		container.NewHBox(copyPairBtn, regenBtn, closePairBtn),
-		container.NewCenter(qrImg),
 	)
+	activePairBox := container.NewBorder(nil, nil, nil, qrFrame, pinBox)
 	closedPairLbl := widget.NewLabel("Pairing window is closed. Click Pair New Device to generate a temporary 6-digit PIN & QR code.")
 	closedPairLbl.Wrapping = fyne.TextWrapWord
 
@@ -236,6 +248,7 @@ func buildWebDeckSettingsTab(engine *app.Engine, ctrl WebDeckController, onStatu
 			onStatus("Revoked all paired Web Deck devices")
 		}
 	})
+	revokeAllBtn.Importance = widget.DangerImportance
 
 	var (
 		lastPairURL     string
@@ -283,12 +296,19 @@ func buildWebDeckSettingsTab(engine *app.Engine, ctrl WebDeckController, onStatu
 		pairExpAt = st.PairingExpiresAt
 
 		switch {
+		case st.Running && st.ConnectedClients > 0:
+			statusPill.update(fmt.Sprintf("Live • %d connected", st.ConnectedClients), ColorSuccess, ColorSuccessTint, rgbaWithAlpha(ColorSuccess, 160))
+			statusLbl.SetText(fmt.Sprintf("Running on %s (%d connected / %d paired devices)",
+				st.AccessURL, st.ConnectedClients, st.PairedDevices))
 		case st.Running:
+			statusPill.update("Listening", ColorSkyBlue, ColorInfoTint, rgbaWithAlpha(ColorSkyBlue, 160))
 			statusLbl.SetText(fmt.Sprintf("Running on %s (%d connected / %d paired devices)",
 				st.AccessURL, st.ConnectedClients, st.PairedDevices))
 		case st.LastError != "":
+			statusPill.update("Error", ColorError, ColorDangerTint, rgbaWithAlpha(ColorError, 160))
 			statusLbl.SetText("Stopped — Error: " + st.LastError)
 		default:
+			statusPill.update("Stopped", ColorSecondarySlate, ColorSubtleBg, ColorCardBorder)
 			statusLbl.SetText(fmt.Sprintf("Stopped (%d paired devices)", st.PairedDevices))
 		}
 
@@ -296,13 +316,18 @@ func buildWebDeckSettingsTab(engine *app.Engine, ctrl WebDeckController, onStatu
 		urlLbl.SetText(st.AccessURL)
 
 		if st.PairingOpen && st.PIN != "" {
-			pinLbl.SetText("Pairing PIN: " + st.PIN)
+			formattedPIN := st.PIN
+			if len(formattedPIN) == 6 {
+				formattedPIN = formattedPIN[:3] + " " + formattedPIN[3:]
+			}
+			pinLbl.Text = formattedPIN
+			pinLbl.Refresh()
 			updateCountdown()
 			activePairBox.Show()
 			closedPairLbl.Hide()
 			openPairBtn.Hide()
 			if st.PairURL != lastPairURL && st.PairURL != "" {
-				if img, err := ctrl.QRImage(180); err == nil {
+				if img, err := ctrl.QRImage(168); err == nil {
 					qrImg.Image = img
 					qrImg.Refresh()
 					lastPairURL = st.PairURL
@@ -331,12 +356,14 @@ func buildWebDeckSettingsTab(engine *app.Engine, ctrl WebDeckController, onStatu
 			for _, dev := range st.Devices {
 				devID := dev.ID
 				devName := dev.Name
-				title := dev.Name
+				titleLbl := widget.NewLabelWithStyle(dev.Name, fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
+				var statePill *statusPillController
 				if dev.Connected {
-					title += " (Connected)"
+					statePill = newStatusPill("Connected", ColorSuccess, ColorSuccessTint, rgbaWithAlpha(ColorSuccess, 150))
+				} else {
+					statePill = newStatusPill("Offline", ColorSecondarySlate, ColorSubtleBg, ColorCardBorder)
 				}
-				titleLbl := widget.NewLabel(title)
-				titleLbl.TextStyle = fyne.TextStyle{Bold: true}
+				titleRow := container.NewHBox(titleLbl, statePill.root)
 
 				meta := "Key: " + dev.Fingerprint
 				if dev.LastSeen != "" {
@@ -348,6 +375,7 @@ func buildWebDeckSettingsTab(engine *app.Engine, ctrl WebDeckController, onStatu
 					meta += " • Profile: " + dev.ProfileName
 				}
 				metaLbl := widget.NewLabel(meta)
+				metaLbl.TextStyle = fyne.TextStyle{Monospace: true}
 				metaLbl.Wrapping = fyne.TextWrapBreak
 
 				var profCtrl fyne.CanvasObject
@@ -405,7 +433,7 @@ func buildWebDeckSettingsTab(engine *app.Engine, ctrl WebDeckController, onStatu
 						sel.SetSelectedIndex(selectedIdx)
 					}
 					localSync = false
-					profCtrl = sel
+					profCtrl = newMinWidthBox(180, sel)
 				}
 
 				revBtn := widget.NewButtonWithIcon("Revoke", theme.DeleteIcon(), func() {
@@ -419,12 +447,17 @@ func buildWebDeckSettingsTab(engine *app.Engine, ctrl WebDeckController, onStatu
 						onStatus("Revoked device: " + devName)
 					}
 				})
-				var rightControls fyne.CanvasObject = revBtn
+				revBtn.Importance = widget.DangerImportance
+				var rightControls fyne.CanvasObject = container.NewCenter(revBtn)
 				if profCtrl != nil {
-					rightControls = container.NewHBox(profCtrl, revBtn)
+					rightControls = container.NewCenter(container.NewHBox(profCtrl, revBtn))
 				}
-				row := container.NewBorder(nil, nil, nil, rightControls, container.NewVBox(titleLbl, metaLbl))
-				devicesBox.Add(row)
+				devBg := canvas.NewRectangle(ColorSubtleBg)
+				devBg.CornerRadius = 8
+				devBg.StrokeColor = ColorCardBorder
+				devBg.StrokeWidth = 1
+				row := container.NewBorder(nil, nil, nil, rightControls, container.NewVBox(titleRow, metaLbl))
+				devicesBox.Add(container.NewStack(devBg, newInsetBox(12, 8, row)))
 			}
 		}
 		devicesBox.Refresh()
@@ -484,30 +517,39 @@ func buildWebDeckSettingsTab(engine *app.Engine, ctrl WebDeckController, onStatu
 		}
 	}
 
-	content := container.NewVBox(
-		widget.NewLabelWithStyle("LAN Touch Deck Server", fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
-		statusLbl,
+	netGrid := container.NewGridWithColumns(2,
+		container.NewVBox(newFormLabel("Bind Mode"), bindSelect),
+		container.NewVBox(newFormLabel("LAN Interface"), ifaceSelect),
+	)
+	portRow := container.NewBorder(nil, nil, container.NewVBox(newFormLabel("Port"), newMinWidthBox(120, portEntry)), nil, netGrid)
+	serverCard := newCardSection(
+		"LAN Touch Deck Server",
+		"Serve a secure touch deck over HTTPS/WSS to phones, tablets, and Wear OS watches on your LAN.",
+		container.NewHBox(statusPill.root, newInsetBox(8, 0, statusLbl)),
 		enabledCheck,
-		widget.NewForm(
-			widget.NewFormItem("Port", portEntry),
-			widget.NewFormItem("Bind Mode", bindSelect),
-			widget.NewFormItem("LAN Interface", ifaceSelect),
-		),
-		container.NewHBox(applyBtn),
-		widget.NewSeparator(),
-		widget.NewLabelWithStyle("Host Identity & Mutual Pairing", fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
-		widget.NewForm(
-			widget.NewFormItem("Host Key", hostFpLbl),
-			widget.NewFormItem("Deck URL", urlLbl),
-		),
-		container.NewHBox(copyURLBtn, openPairBtn),
-		closedPairLbl,
-		activePairBox,
-		widget.NewSeparator(),
-		widget.NewLabelWithStyle("Paired Devices", fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
-		devicesBox,
-		container.NewHBox(revokeAllBtn),
+		portRow,
+		container.NewHBox(layout.NewSpacer(), applyBtn),
 	)
 
-	return container.NewScroll(container.NewPadded(content)), cleanup
+	urlRow := container.NewBorder(nil, nil, nil, container.NewHBox(copyURLBtn, openPairBtn), urlLbl)
+	pairingCard := newCardSection(
+		"Host Identity & Mutual Pairing",
+		"Verify the Host Key fingerprint and scan the QR code or enter the 6-digit PIN from your mobile device.",
+		widget.NewForm(
+			widget.NewFormItem("Host Key", hostFpLbl),
+			widget.NewFormItem("Deck URL", urlRow),
+		),
+		widget.NewSeparator(),
+		closedPairLbl,
+		activePairBox,
+	)
+
+	devicesCard := newCardSection(
+		"Paired Devices",
+		"Each paired client maintains an independent active profile or follows Studio.",
+		devicesBox,
+		container.NewHBox(layout.NewSpacer(), revokeAllBtn),
+	)
+
+	return newSettingsPageContainer(900, serverCard, pairingCard, devicesCard), cleanup
 }

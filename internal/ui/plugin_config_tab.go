@@ -8,6 +8,7 @@ import (
 
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/container"
+	"fyne.io/fyne/v2/layout"
 	"fyne.io/fyne/v2/theme"
 	"fyne.io/fyne/v2/widget"
 
@@ -125,22 +126,24 @@ func buildPluginConfigTab(
 		titleText += " v" + strings.TrimSpace(manifest.Version)
 	}
 	titleLbl := widget.NewLabelWithStyle(titleText, fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
+	providerChip := providerKindChip(manifest.Provider)
+	titleRow := container.NewHBox(titleLbl, providerChip)
 
 	metaParts := []string{manifest.UUID}
 	if strings.TrimSpace(manifest.Author) != "" {
 		metaParts = append(metaParts, "by "+strings.TrimSpace(manifest.Author))
 	}
-	metaParts = append(metaParts, string(manifest.Provider))
 	metaLbl := widget.NewLabel(strings.Join(metaParts, " • "))
+	metaLbl.TextStyle = fyne.TextStyle{Monospace: true}
 	metaLbl.Wrapping = fyne.TextWrapWord
 
-	headerItems := []fyne.CanvasObject{titleLbl, metaLbl}
+	headerItems := []fyne.CanvasObject{titleRow, metaLbl}
 	if strings.TrimSpace(manifest.Description) != "" {
 		descLbl := widget.NewLabel(strings.TrimSpace(manifest.Description))
 		descLbl.Wrapping = fyne.TextWrapWord
 		headerItems = append(headerItems, descLbl)
 	}
-	headerItems = append(headerItems, widget.NewSeparator())
+	headerCard := newCardSection("", "", headerItems...)
 
 	schemaTypes := make(map[string]plugin.FieldType, len(manifest.GlobalSettingsSchema))
 	for _, f := range manifest.GlobalSettingsSchema {
@@ -197,14 +200,14 @@ func buildPluginConfigTab(
 		reportStatus("Reset " + manifest.Name + " settings to defaults")
 	})
 
-	body := container.NewVBox(
-		append(headerItems,
-			view.formHost,
-			widget.NewSeparator(),
-			container.NewHBox(view.saveBtn, view.resetBtn),
-		)...,
+	formCard := newCardSection(
+		"",
+		"",
+		view.formHost,
+		widget.NewSeparator(),
+		container.NewHBox(view.resetBtn, layout.NewSpacer(), view.saveBtn),
 	)
-	view.root = container.NewScroll(container.NewPadded(body))
+	view.root = newSettingsPageContainer(860, headerCard, formCard)
 
 	unsub := engine.Subscribe(func(snap app.Snapshot) {
 		dispatchUI(func() {

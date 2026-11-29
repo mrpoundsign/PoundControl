@@ -189,7 +189,7 @@ func newColorFieldControl(
 	c.preview.SetMinSize(fyne.NewSize(28, 28))
 
 	c.entry = widget.NewEntry()
-	c.entry.SetPlaceHolder("#RRGGBB (default)")
+	c.entry.SetPlaceHolder("Default (none)")
 	c.entry.OnChanged = func(_ string) {
 		if c.syncing {
 			return

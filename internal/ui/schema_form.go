@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"fyne.io/fyne/v2"
+	"fyne.io/fyne/v2/canvas"
 	"fyne.io/fyne/v2/container"
 	"fyne.io/fyne/v2/theme"
 	"fyne.io/fyne/v2/widget"
@@ -312,7 +313,7 @@ func (s *schemaFormState) buildField(field plugin.SettingField, settings map[str
 }
 
 func (s *schemaFormState) buildInfoField(field plugin.SettingField, val any) fyne.CanvasObject {
-	fieldLbl := widget.NewLabel(field.Label)
+	fieldLbl := widget.NewLabelWithStyle(field.Label, fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
 	valLbl := widget.NewLabel("")
 	valLbl.Wrapping = fyne.TextWrapWord
 
@@ -338,7 +339,17 @@ func (s *schemaFormState) buildInfoField(field plugin.SettingField, val any) fyn
 		helpLbl.Wrapping = fyne.TextWrapWord
 		rowItems = append(rowItems, helpLbl)
 	}
-	rowBox := container.NewVBox(rowItems...)
+	bg := canvas.NewRectangle(ColorInfoTint)
+	bg.CornerRadius = 8
+	bg.StrokeColor = rgbaWithAlpha(ColorSkyBlue, 110)
+	bg.StrokeWidth = 1
+
+	bar := canvas.NewRectangle(ColorSkyBlue)
+	bar.CornerRadius = 2
+	bar.SetMinSize(fyne.NewSize(4, 16))
+
+	inner := container.NewBorder(nil, nil, bar, nil, container.NewVBox(rowItems...))
+	rowBox := container.NewStack(bg, newInsetBox(10, 8, inner))
 	_, defaultCopyable := parseInfoFieldValue(field.Default, false)
 
 	applyInfo := func(v any) {
@@ -389,6 +400,11 @@ func (s *schemaFormState) buildLinkField(field plugin.SettingField, val any) fyn
 		} else {
 			hl.SetText(label)
 			hl.SetURL(parsed)
+			if strings.EqualFold(strings.TrimSpace(label), strings.TrimSpace(field.Label)) || strings.TrimSpace(field.Label) == "" {
+				fieldLbl.Hide()
+			} else {
+				fieldLbl.Show()
+			}
 			rowBox.Show()
 		}
 		rowBox.Refresh()
@@ -466,7 +482,7 @@ func (s *schemaFormState) buildButtonField(field plugin.SettingField, val any) f
 		}()
 	})
 
-	rowItems := []fyne.CanvasObject{btn}
+	rowItems := []fyne.CanvasObject{container.NewHBox(btn)}
 	if field.Help != "" {
 		helpLbl := widget.NewLabel(field.Help)
 		helpLbl.Wrapping = fyne.TextWrapWord

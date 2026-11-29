@@ -398,6 +398,31 @@ func (p *Provider) Dispatch(ctx context.Context, ev plugin.ActionEvent) error {
 	return nil
 }
 
+func mediaCommandLabel(cmd MediaCommand) string {
+	switch cmd {
+	case MediaPlayPause:
+		return "Play / Pause"
+	case MediaNext:
+		return "Next Track"
+	case MediaPrev:
+		return "Prev Track"
+	case MediaStop:
+		return "Stop"
+	case MediaVolumeUp:
+		return "Vol +"
+	case MediaVolumeDown:
+		return "Vol −"
+	case MediaVolumeMute:
+		return "Mute"
+	default:
+		s := strings.TrimSpace(string(cmd))
+		if s == "" {
+			return ""
+		}
+		return strings.ReplaceAll(s, "_", " ")
+	}
+}
+
 func (p *Provider) updateInitialSubtitle(ev plugin.ActionEvent) {
 	var sub string
 	switch ev.ActionUUID {
@@ -406,7 +431,17 @@ func (p *Provider) updateInitialSubtitle(ev plugin.ActionEvent) {
 	case ActionHotkey:
 		sub = stringSetting(ev.Settings, "chord", "")
 	case ActionMedia:
-		sub = stringSetting(ev.Settings, "command", string(MediaPlayPause))
+		if ev.Controller == deck.ControllerEncoder {
+			pushCmd := MediaCommand(stringSetting(ev.Settings, "pushAction", string(MediaVolumeMute)))
+			if lbl := mediaCommandLabel(pushCmd); lbl != "" {
+				sub = "Push: " + lbl
+			} else {
+				sub = "System Audio"
+			}
+		} else {
+			cmd := MediaCommand(stringSetting(ev.Settings, "command", string(MediaPlayPause)))
+			sub = mediaCommandLabel(cmd)
+		}
 	}
 	if sub == "" {
 		return
