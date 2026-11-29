@@ -8,6 +8,22 @@
 
 **PoundControl** is an open-source, local-first macro and stream deck for **Windows**, **macOS**, **Linux**, **LAN phones/tablets**, **Android**, and **Wear OS** watches. It pairs a clickable **Virtual Desktop Deck** (with pop-out pad and global hotkeys) and encrypted **LAN / Mobile / Watch Touch Decks** with built-in plugins (**Core**, **OBS Studio**, **Multi-Format Soundboard**, **Apps/Hotkeys/Webhooks**), **Elgato Stream Deck (`.sdPlugin`)** compatibility, and sandboxed **WebAssembly (`wazero`)** plugins.
 
+<p align="center">
+  <img src="docs/screenshots/studio-deck.png" alt="PoundControl Desktop Studio showing Action Catalog, 5x3 Virtual Deck with encoder dials, and Action Inspector" width="900" />
+</p>
+
+| Visual Multi-Action Editor | Floating Pop-Out Pad |
+| :---: | :---: |
+| <img src="docs/screenshots/multi-action-editor.png" alt="PoundControl Visual Multi-Action Editor" width="440" /> | <img src="docs/screenshots/popout-pad.png" alt="PoundControl Pop-Out Pad" width="320" /> |
+
+| LAN Web Deck Pairing &amp; Devices | Curated Plugins Catalog |
+| :---: | :---: |
+| <img src="docs/screenshots/settings-webdeck.png" alt="PoundControl Settings Web Deck QR Pairing" width="440" /> | <img src="docs/screenshots/curated-plugins-dialog.png" alt="PoundControl Curated Plugins Catalog" width="440" /> |
+
+| Android / LAN Landscape Deck | Wear OS Keys &amp; Rotary Dials |
+| :---: | :---: |
+| <img src="docs/screenshots/android-deck.png" alt="PoundControl Android Landscape Touch Deck" width="440" /> | <img src="docs/screenshots/wear-keys.png" alt="PoundControl Wear OS Keys" width="210" /> <img src="docs/screenshots/wear-dials.png" alt="PoundControl Wear OS Dials" width="210" /> |
+
 ---
 
 ## Download & Install
@@ -92,6 +108,8 @@ gh attestation verify <downloaded-file> --repo mrpoundsign/PoundControl
 .\build.ps1 -Target installer # Build Windows installer -> build\bin\PoundControl-Setup.exe
 .\build.ps1 -Target android   # Test & build both Android and Wear OS APKs -> build\bin\
 .\build.ps1 -Target test   # Run all unit & headless UI tests
+.\build.ps1 -Target screenshots # Generate isolated desktop documentation screenshots -> docs\screenshots\
+.\build.ps1 -Target screenshots-mobile # Generate isolated Android & Wear OS screenshots -> docs\screenshots\
 .\build.ps1 -Target lint   # Run go fix -diff and golangci-lint-v2
 .\build.ps1 -Target clean  # Clean build artifacts
 ```
@@ -104,6 +122,8 @@ gh attestation verify <downloaded-file> --repo mrpoundsign/PoundControl
 ./build.sh gui-win         # Cross-compile Windows GUI via MinGW -> build/bin/poundcontrol.exe
 ./build.sh installer       # Cross-compile Windows installer -> build/bin/PoundControl-Setup.exe
 ./build.sh test            # Run all Go tests
+./build.sh screenshots     # Generate isolated desktop documentation screenshots -> docs/screenshots/
+./build.sh screenshots-mobile # Generate isolated Android & Wear OS screenshots -> docs/screenshots/
 ./build.sh lint            # Run go fix -diff and golangci-lint-v2
 ./build.sh clean           # Clean build artifacts
 ```

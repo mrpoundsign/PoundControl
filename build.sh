@@ -8,8 +8,10 @@ set -euo pipefail
 #   ./build.sh gui-win   # Cross-compile Windows Desktop Studio GUI via MinGW into build/bin/poundcontrol.exe
 #   ./build.sh installer # Cross-compile Windows Guided Setup Installer via MinGW into build/bin/PoundControl-Setup.exe
 #   ./build.sh wasm      # Build example WebAssembly plugins (WASI reactor) into build/bin/*.wasm
-#   ./build.sh test      # Run unit & headless UI tests
-#   ./build.sh lint      # Run go fix -diff & golangci-lint-v2
+#   ./build.sh test        # Run unit & headless UI tests
+#   ./build.sh screenshots # Generate isolated desktop documentation screenshots -> docs/screenshots/
+#   ./build.sh screenshots-mobile # Generate isolated Android & Wear OS screenshots -> docs/screenshots/
+#   ./build.sh lint        # Run go fix -diff & golangci-lint-v2
 #   ./build.sh clean     # Clean build outputs
 
 TARGET="${1:-all}"
@@ -164,6 +166,24 @@ run_tests() {
     echo "✓ All tests passed!"
 }
 
+run_screenshots() {
+    echo "==> Generating isolated documentation screenshots into docs/screenshots/..."
+    mkdir -p "$ROOT_DIR/docs/screenshots"
+    go test -tags docshots -count=1 -run '^TestGenerateDocShots$' ./internal/ui
+    local COUNT
+    COUNT=$(find "$ROOT_DIR/docs/screenshots" -maxdepth 1 -name '*.png' | wc -l)
+    echo "✓ Generated $COUNT documentation screenshot(s) in $ROOT_DIR/docs/screenshots/"
+}
+
+run_mobile_screenshots() {
+    echo "==> Generating isolated Android & Wear OS screenshots into docs/screenshots/..."
+    local SHOTS_DIR="$ROOT_DIR/docs/screenshots"
+    mkdir -p "$SHOTS_DIR"
+    go test -tags docshots -count=1 -run '^TestGenerateWebDeckDocShots$' ./internal/webdeck
+    (cd "$ROOT_DIR/mobile/android" && ./gradlew :wear:testDebugUnitTest -Ddocshots=true "-Ddocshots.outDir=$SHOTS_DIR" --tests '*WearDocShotsTest' --rerun-tasks --no-daemon)
+    echo "✓ Generated Android & Wear OS screenshots in $SHOTS_DIR/"
+}
+
 clean_artifacts() {
     echo "==> Cleaning build artifacts..."
     rm -rf "$BUILD_DIR" poundcontrol poundcontrol.exe dist/
@@ -192,6 +212,12 @@ case "$TARGET" in
     test)
         run_tests
         ;;
+    screenshots)
+        run_screenshots
+        ;;
+    screenshots-mobile)
+        run_mobile_screenshots
+        ;;
     lint)
         run_lint
         ;;
@@ -199,7 +225,7 @@ case "$TARGET" in
         clean_artifacts
         ;;
     *)
-        echo "Unknown target: $TARGET. Available: all, gui, gui-win, installer, wasm, test, lint, clean"
+        echo "Unknown target: $TARGET. Available: all, gui, gui-win, installer, wasm, test, screenshots, screenshots-mobile, lint, clean"
         exit 1
         ;;
 esac
