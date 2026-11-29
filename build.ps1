@@ -6,11 +6,13 @@
 #   .\build.ps1 -Target wasm     # Build example WebAssembly plugins (WASI reactor) -> build\bin\*.wasm
 #   .\build.ps1 -Target android  # Test & build Android Companion APK -> build\bin\poundcontrol-android.apk
 #   .\build.ps1 -Target test     # Run all unit & headless UI tests
+#   .\build.ps1 -Target screenshots # Generate isolated desktop documentation screenshots -> docs\screenshots\
+#   .\build.ps1 -Target screenshots-mobile # Generate isolated Android & Wear OS screenshots -> docs\screenshots\
 #   .\build.ps1 -Target lint     # Run go fix -diff & golangci-lint-v2
 #   .\build.ps1 -Target clean    # Clean build artifacts
 
 param(
-    [ValidateSet("all", "gui", "installer", "wasm", "android", "test", "lint", "clean")]
+    [ValidateSet("all", "gui", "installer", "wasm", "android", "test", "screenshots", "screenshots-mobile", "lint", "clean")]
     [string]$Target = "all"
 )
 
@@ -205,6 +207,19 @@ function Run-Tests {
     }
 }
 
+function Generate-Screenshots {
+    Write-Host "`n==> Generating isolated documentation screenshots into docs\screenshots\..." -ForegroundColor Cyan
+    Enable-CGoToolchain
+    $shotsDir = Join-Path $PSScriptRoot "docs\screenshots"
+    if (-not (Test-Path $shotsDir)) { New-Item -ItemType Directory -Path $shotsDir -Force | Out-Null }
+    & $GoExe test -tags docshots -count=1 -run '^TestGenerateDocShots$' ./internal/ui
+    if ($LASTEXITCODE -ne 0) {
+        Write-Error "Screenshot generation failed."
+    }
+    $count = (Get-ChildItem -Path $shotsDir -Filter "*.png" -File | Measure-Object).Count
+    Write-Host "[OK] Generated $count documentation screenshot(s) in $shotsDir" -ForegroundColor Green
+}
+
 function Run-Lint {
     Write-Host "`n==> Verifying code modernizations (go fix -diff)..." -ForegroundColor Cyan
     Enable-CGoToolchain
@@ -242,8 +257,8 @@ function Clean-Artifacts {
     Write-Host "[OK] Cleaned." -ForegroundColor Green
 }
 
-function Build-Android {
-    Write-Host "`n==> Testing & Building PoundControl Android Companion APK..." -ForegroundColor Cyan
+function Invoke-GradleAndroid {
+    param([string[]]$GradleArgs)
     $androidDir = Join-Path $PSScriptRoot "mobile\android"
     $gradlew = Join-Path $androidDir "gradlew.bat"
     if (-not (Test-Path $gradlew)) {
@@ -289,9 +304,9 @@ function Build-Android {
         $env:ANDROID_SDK_ROOT = $sdkHome
         Push-Location $androidDir
         try {
-            & $gradlew :protocol:testDebugUnitTest :app:testDebugUnitTest :wear:testDebugUnitTest :app:assembleDebug :wear:assembleDebug --no-daemon
+            & $gradlew @GradleArgs
             if ($LASTEXITCODE -ne 0) {
-                Write-Error "Android unit tests or APK build failed."
+                Write-Error "Gradle task failed ($($GradleArgs -join ' '))."
             }
         } finally {
             Pop-Location
@@ -301,6 +316,27 @@ function Build-Android {
         $env:ANDROID_HOME = $prevAndroid
         $env:ANDROID_SDK_ROOT = $prevSdkRoot
     }
+}
+
+function Generate-MobileScreenshots {
+    Write-Host "`n==> Generating isolated Android & Wear OS documentation screenshots into docs\screenshots\..." -ForegroundColor Cyan
+    Enable-CGoToolchain
+    $shotsDir = Join-Path $PSScriptRoot "docs\screenshots"
+    if (-not (Test-Path $shotsDir)) { New-Item -ItemType Directory -Path $shotsDir -Force | Out-Null }
+
+    & $GoExe test -tags docshots -count=1 -run '^TestGenerateWebDeckDocShots$' ./internal/webdeck
+    if ($LASTEXITCODE -ne 0) {
+        Write-Error "Android/WebDeck screenshot generation failed."
+    }
+
+    Invoke-GradleAndroid -GradleArgs @(":wear:testDebugUnitTest", "-Ddocshots=true", "-Ddocshots.outDir=$shotsDir", "--tests", "*WearDocShotsTest", "--rerun-tasks", "--no-daemon")
+    Write-Host "[OK] Generated mobile & Wear OS screenshots in $shotsDir" -ForegroundColor Green
+}
+
+function Build-Android {
+    Write-Host "`n==> Testing & Building PoundControl Android Companion APK..." -ForegroundColor Cyan
+    $androidDir = Join-Path $PSScriptRoot "mobile\android"
+    Invoke-GradleAndroid -GradleArgs @(":protocol:testDebugUnitTest", ":app:testDebugUnitTest", ":wear:testDebugUnitTest", ":app:assembleDebug", ":wear:assembleDebug", "--no-daemon")
 
     $apkSrc = Join-Path $androidDir "app\build\outputs\apk\debug\app-debug.apk"
     if (-not (Test-Path $apkSrc)) {
@@ -320,12 +356,14 @@ function Build-Android {
 }
 
 switch ($Target) {
-    "all"       { Run-Lint; Run-Tests; Build-GUI }
-    "gui"       { Build-GUI }
-    "installer" { Build-Installer }
-    "wasm"      { Build-Wasm }
-    "android"   { Build-Android }
-    "test"      { Run-Tests }
-    "lint"      { Run-Lint }
-    "clean"     { Clean-Artifacts }
+    "all"                { Run-Lint; Run-Tests; Build-GUI }
+    "gui"                { Build-GUI }
+    "installer"          { Build-Installer }
+    "wasm"               { Build-Wasm }
+    "android"            { Build-Android }
+    "test"               { Run-Tests }
+    "screenshots"        { Generate-Screenshots }
+    "screenshots-mobile" { Generate-MobileScreenshots }
+    "lint"               { Run-Lint }
+    "clean"              { Clean-Artifacts }
 }

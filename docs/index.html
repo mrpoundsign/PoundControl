@@ -86,6 +86,10 @@
           <p>
             PoundControl Studio is built with Go and Fyne v2 so your full deck editor runs natively on desktop with zero cloud account requirements.
           </p>
+          <figure class="media-card">
+            <img src="screenshots/studio-deck.png" alt="PoundControl Desktop Studio showing the Action Catalog, 5x3 Virtual Deck with 4 encoder dials, live OBS badge, and Action Inspector" width="1280" height="860" fetchpriority="high">
+            <figcaption>Desktop Studio: drag-and-drop 5&times;3 keypad &amp; rotary dials, Action Catalog, and live Action Inspector.</figcaption>
+          </figure>
           <div class="card-grid">
             <article class="card">
               <h3>Flexible Profiles, Pages &amp; Folders</h3>
@@ -104,6 +108,16 @@
               </div>
             </article>
           </div>
+          <div class="media-grid">
+            <figure class="media-card">
+              <img src="screenshots/popout-pad.png" alt="PoundControl Pop-Out Pad floating Run Mode deck with 5x3 buttons and 4 encoder dials" width="640" height="520" loading="lazy">
+              <figcaption>Pop-Out Pad: independent floating Run Mode deck with live profile &amp; page controls.</figcaption>
+            </figure>
+            <figure class="media-card">
+              <img src="screenshots/settings-general.png" alt="PoundControl Settings General tab showing application info, update checks, and Custom Color Palette" width="1280" height="860" loading="lazy">
+              <figcaption>Settings &rarr; General: version checks, Pop-Out Pad launcher, and Custom Color Palette editor.</figcaption>
+            </figure>
+          </div>
         </section>
 
         <section id="multi-action" class="doc-section" tabindex="-1">
@@ -116,6 +130,10 @@
             <li><strong>Inline Editing &amp; Muting:</strong> Adjust individual step settings inline or mute steps temporarily while iterating without deleting them.</li>
             <li><strong>Live Test Runs:</strong> Trigger sequences directly from the editor to verify scene switches, audio cues, webhooks, and hotkeys before going live.</li>
           </ul>
+          <figure class="media-card">
+            <img src="screenshots/multi-action-editor.png" alt="PoundControl Visual Multi-Action Editor showing sequential OBS, Delay, and Twitch steps with inline step inspector" width="1280" height="860" loading="lazy">
+            <figcaption>Visual Multi-Action Editor: sequence blocks, timed waits, mute toggles, live Test Run, and per-step inspector.</figcaption>
+          </figure>
         </section>
 
         <section id="touch-decks" class="doc-section" tabindex="-1">
@@ -140,6 +158,24 @@
           <div class="callout">
             <strong>Cryptographic Pairing:</strong> Device pairing uses mutual Ed25519 + SPAKE2 + HMAC authentication and requires explicit approval inside Desktop Studio.
           </div>
+          <figure class="media-card">
+            <img src="screenshots/settings-webdeck.png" alt="PoundControl Settings Web Deck tab showing active LAN server, 6-digit pairing PIN, QR code, and paired phone, watch, and tablet devices" width="1280" height="1060" loading="lazy">
+            <figcaption>Settings &rarr; Web Deck: one-tap QR &amp; PIN pairing alongside per-device profile/viewport assignments.</figcaption>
+          </figure>
+          <figure class="media-card">
+            <img src="screenshots/android-deck.png" alt="PoundControl Android and LAN Web Touch Deck in landscape mode showing 5x3 keypad tiles and 4 interactive encoder dials" width="1840" height="1120" loading="lazy">
+            <figcaption>Android &amp; LAN Web Touch Deck: live encrypted landscape deck with active tile shimmer and rotary dial faders.</figcaption>
+          </figure>
+          <div class="media-grid">
+            <figure class="media-card media-card-watch">
+              <img src="screenshots/wear-keys.png" alt="PoundControl Wear OS smartwatch app showing round 3x2 keypad grid with page controls and Dials toggle" width="480" height="480" loading="lazy">
+              <figcaption>Wear OS Watch (Keys): compact round grid with page navigation and glowing active tiles.</figcaption>
+            </figure>
+            <figure class="media-card media-card-watch">
+              <img src="screenshots/wear-dials.png" alt="PoundControl Wear OS smartwatch app showing rotary encoder dial arc meter for Mic Gain at 90 percent" width="480" height="480" loading="lazy">
+              <figcaption>Wear OS Watch (Dials): bezel/crown rotary dial control with live arc meter and tap-to-press.</figcaption>
+            </figure>
+          </div>
         </section>
 
         <section id="built-in" class="doc-section" tabindex="-1">
@@ -147,7 +183,7 @@
           <p>PoundControl ships with four native plugins ready out of the box:</p>
           <ul>
             <li><strong>Core:</strong> Page navigation, folder entry/exit, profile switching, and Visual Multi-Action sequences.</li>
-            <li><strong>OBS Studio (WebSocket v5):</strong> Switch scenes, toggle sources and filters, adjust 0&ndash;100% cubic perceptual audio faders (`0.5%` steps, dial push mute toggle or reset-to-100%), and start/stop streaming or recording.</li>
+            <li><strong>OBS Studio (WebSocket v5):</strong> Switch scenes, toggle sources and filters, adjust 0&ndash;100% cubic perceptual audio faders (<code>0.5%</code> steps, dial push mute toggle or reset-to-100%), and start/stop streaming or recording.</li>
             <li><strong>Soundboard:</strong> Polyphonic playback for WAV, MP3, OGG Vorbis, and FLAC clips with per-slot trigger modes, master volume, and output device selection.</li>
             <li><strong>Apps &amp; System Control:</strong> Launch applications or scripts, open URLs, send HTTP or WebSocket webhooks, fire keyboard macros/hotkeys, and send media keys.</li>
           </ul>
@@ -160,8 +196,18 @@
           </p>
           <ul>
             <li><strong>Elgato Stream Deck (<code>.sdPlugin</code>) Host:</strong> Loads standard SDK v2/v3 bundles with an optional 1-click Node.js setup, WebView2/browser Property Inspector bridge, and <strong>OpenAction Marketplace</strong> browsing.</li>
-            <li><strong>Sandboxed WebAssembly (<code>wazero</code>) Runtime:</strong> Executes single-file <code>.wasm</code> WASI Preview 1 reactor plugins compiled from Go, TinyGo, Rust, Zig, or C/C++ with full-bleed borderless SVG tiles (`hideTitle`), startup action discovery (`pc_on_start` + `pc_register_actions`), and a <strong>Curated Catalog</strong> featuring <strong>Twitch</strong> and <strong>TownCrier &amp; Plugins</strong> with SHA-256 verified updates. See the full <a href="wasm-abi.html">Wasm Plugin ABI Reference</a>.</li>
+            <li><strong>Sandboxed WebAssembly (<code>wazero</code>) Runtime:</strong> Executes single-file <code>.wasm</code> WASI Preview 1 reactor plugins compiled from Go, TinyGo, Rust, Zig, or C/C++ with full-bleed borderless SVG tiles (<code>hideTitle</code>), startup action discovery (<code>pc_on_start</code> + <code>pc_register_actions</code>), and a <strong>Curated Catalog</strong> featuring <strong>Twitch</strong> and <strong>TownCrier &amp; Plugins</strong> with SHA-256 verified updates. See the full <a href="wasm-abi.html">Wasm Plugin ABI Reference</a>.</li>
           </ul>
+          <div class="media-grid">
+            <figure class="media-card">
+              <img src="screenshots/plugins-overview.png" alt="PoundControl Plugins tab showing built-in plugins, installed Wasm plugins, and catalog/update buttons" width="1280" height="860" loading="lazy">
+              <figcaption>Plugins Tab: manage built-in, <code>.sdPlugin</code>, and WebAssembly plugins from one screen.</figcaption>
+            </figure>
+            <figure class="media-card">
+              <img src="screenshots/curated-plugins-dialog.png" alt="PoundControl Curated Plugins modal showing Twitch, TownCrier and Plugins, and OBS Scene Notes with install buttons" width="1280" height="860" loading="lazy">
+              <figcaption>Curated Plugins Catalog: 1-click SHA-256 verified installs with declared HTTP host allowlists.</figcaption>
+            </figure>
+          </div>
         </section>
 
         <section id="configuration" class="doc-section" tabindex="-1">
@@ -173,12 +219,20 @@
             <li>In PoundControl, open <strong>Settings &rarr; OBS Studio</strong>, verify Host (<code>127.0.0.1</code>) and Port (<code>4455</code>), enter your password (stored encrypted in your OS keyring), and check <strong>Auto-Connect</strong>.</li>
             <li>Drag <strong>Audio Volume</strong> onto any keypad slot or rotary dial to use the 0&ndash;100% perceptual fader scale (matching OBS Studio's fader slider), with configurable step % and dial push behavior (<em>Toggle Mute</em>, <em>Reset to 100%</em>, or <em>Step Delta</em>).</li>
           </ol>
+          <figure class="media-card">
+            <img src="screenshots/settings-obs.png" alt="PoundControl Settings OBS Studio tab showing live connection status and keyring-protected password field" width="1280" height="860" loading="lazy">
+            <figcaption>Settings &rarr; OBS Studio: live WebSocket v5 status, auto-connect, and OS keyring password storage.</figcaption>
+          </figure>
           <h3>2. Installing Curated Wasm Plugins &amp; Pairing TownCrier</h3>
           <ol>
             <li>Open <strong>Settings &rarr; Plugins &rarr; Curated Catalog</strong> and click <strong>Install</strong> next to <strong>TownCrier &amp; Plugins</strong> (and/or <strong>Twitch</strong>). PoundControl downloads the verified <code>.wasm</code> plugin from GitHub Releases and checks its SHA-256 checksum.</li>
             <li>Open <strong>Settings &rarr; TownCrier</strong>, keep Host (<code>127.0.0.1</code>) and Port (<code>8765</code>) matched to your TownCrier Control API settings, enter your <strong>Auth Token</strong> if one is set in TownCrier, and click <strong>Save</strong>.</li>
             <li>Once TownCrier is running (with <strong>Settings &rarr; OBS &amp; Overlays &rarr; Enable External Control API</strong> checked), the plugin dynamically registers all active TownCrier Bot Automation actions and native plugins (such as <strong>CrowdDJ</strong>) directly into the PoundControl Action Catalog under the <strong>TownCrier</strong> category.</li>
           </ol>
+          <figure class="media-card">
+            <img src="screenshots/settings-plugin-config.png" alt="PoundControl Settings TownCrier plugin configuration rendered from declarative Wasm schema with info banner, keyring token, button, and link" width="1280" height="860" loading="lazy">
+            <figcaption>Settings &rarr; TownCrier &amp; Plugins: native Obsidian Slate form generated from declarative Wasm schema.</figcaption>
+          </figure>
         </section>
 
         <section id="security" class="doc-section" tabindex="-1">

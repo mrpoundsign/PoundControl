@@ -125,4 +125,140 @@
       }
     });
   }
+
+  /* Screenshot Lightbox (<dialog closedby="any"> with top-layer transitions) */
+  const images = document.querySelectorAll('.media-card img');
+  if (images.length > 0) {
+    const dialog = document.createElement('dialog');
+    dialog.className = 'lightbox-dialog';
+    dialog.setAttribute('closedby', 'any');
+    dialog.setAttribute('aria-labelledby', 'lightbox-caption');
+
+    const header = document.createElement('div');
+    header.className = 'lightbox-header';
+
+    const caption = document.createElement('div');
+    caption.id = 'lightbox-caption';
+    caption.className = 'lightbox-caption';
+
+    const closeBtn = document.createElement('button');
+    closeBtn.type = 'button';
+    closeBtn.className = 'lightbox-close';
+    closeBtn.textContent = 'Close (Esc)';
+
+    header.appendChild(caption);
+    header.appendChild(closeBtn);
+
+    const body = document.createElement('div');
+    body.className = 'lightbox-body';
+
+    const fullImg = document.createElement('img');
+    fullImg.className = 'lightbox-img';
+    fullImg.alt = '';
+    fullImg.setAttribute('fetchpriority', 'low');
+    body.appendChild(fullImg);
+
+    dialog.appendChild(header);
+    dialog.appendChild(body);
+    document.body.appendChild(dialog);
+
+    let supportsDisplayTransition;
+    const canTransitionDisplay = () => {
+      if (supportsDisplayTransition !== undefined) {
+        return supportsDisplayTransition;
+      }
+      if (!window.CSS?.supports?.('transition-behavior', 'allow-discrete') || !document.body) {
+        supportsDisplayTransition = false;
+        return false;
+      }
+      const probe = document.createElement('div');
+      probe.style.cssText = 'transition: display 1s allow-discrete !important; display: block;';
+      document.body.appendChild(probe);
+      getComputedStyle(probe).display;
+      probe.style.display = 'none';
+      supportsDisplayTransition = getComputedStyle(probe).display === 'block';
+      probe.remove();
+      return supportsDisplayTransition;
+    };
+
+    const supportsTopLayerExit = () =>
+      Boolean(window.CSS?.supports?.('overlay', 'auto') && canTransitionDisplay());
+
+    const closeTopLayer = async (targetDialog) => {
+      if (!targetDialog.open) return;
+      if (!supportsTopLayerExit()) {
+        targetDialog.setAttribute('data-closing', '');
+        const animations = targetDialog.getAnimations({ subtree: true });
+        if (animations.length > 0) {
+          await Promise.race([
+            Promise.allSettled(animations.map((a) => a.finished)),
+            new Promise((resolve) => setTimeout(resolve, 2000)),
+          ]);
+        }
+        if (!targetDialog.hasAttribute('data-closing')) return;
+        targetDialog.removeAttribute('data-closing');
+      }
+      targetDialog.close();
+    };
+
+    closeBtn.addEventListener('click', () => {
+      closeTopLayer(dialog);
+    });
+
+    dialog.addEventListener('cancel', (event) => {
+      if (!supportsTopLayerExit()) {
+        event.preventDefault();
+        closeTopLayer(dialog);
+      }
+    });
+
+    if (!('closedBy' in HTMLDialogElement.prototype)) {
+      dialog.addEventListener('click', (event) => {
+        if (event.target !== dialog) return;
+        const rect = dialog.getBoundingClientRect();
+        const isDialogContent =
+          rect.top <= event.clientY &&
+          event.clientY <= rect.top + rect.height &&
+          rect.left <= event.clientX &&
+          event.clientX <= rect.left + rect.width;
+        if (!isDialogContent) {
+          closeTopLayer(dialog);
+        }
+      });
+    }
+
+    const openLightbox = (img, captionText) => {
+      dialog.removeAttribute('data-closing');
+      fullImg.src = img.currentSrc || img.src;
+      fullImg.alt = img.alt || '';
+      caption.textContent = captionText || img.alt || 'Screenshot preview';
+      dialog.showModal();
+    };
+
+    for (const img of images) {
+      const parent = img.parentElement;
+      if (!parent) continue;
+      const figcaption = parent.querySelector('figcaption');
+      const captionText = figcaption ? figcaption.textContent.trim() : img.alt;
+
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'media-zoom-btn';
+      btn.setAttribute('aria-label', 'Enlarge screenshot: ' + (img.alt || 'PoundControl UI'));
+
+      parent.insertBefore(btn, img);
+      btn.appendChild(img);
+
+      if (figcaption) {
+        const hint = document.createElement('span');
+        hint.className = 'media-zoom-hint';
+        hint.textContent = 'Click to enlarge';
+        figcaption.appendChild(hint);
+      }
+
+      btn.addEventListener('click', () => {
+        openLightbox(img, captionText);
+      });
+    }
+  }
 })();

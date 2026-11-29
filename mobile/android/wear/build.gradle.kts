@@ -56,7 +56,13 @@ android {
 
     testOptions {
         unitTests.isReturnDefaultValues = true
+        unitTests.isIncludeAndroidResources = true
     }
+}
+
+tasks.withType<Test>().configureEach {
+    systemProperty("docshots", System.getProperty("docshots") ?: "")
+    systemProperty("docshots.outDir", System.getProperty("docshots.outDir") ?: "")
 }
 
 dependencies {
@@ -72,4 +78,9 @@ dependencies {
 
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.json:json:20240303")
+    testImplementation("org.robolectric:robolectric:4.16")
+    testImplementation("org.ow2.asm:asm:9.9.1")
+    testImplementation("org.ow2.asm:asm-commons:9.9.1")
+    testImplementation("org.ow2.asm:asm-tree:9.9.1")
+    testImplementation("org.ow2.asm:asm-util:9.9.1")
 }

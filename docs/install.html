@@ -183,6 +183,10 @@ cd poundcontrol
             <li>Click <strong>Pair New Device</strong> to display a temporary <strong>6-digit PIN</strong> and <strong>QR code</strong>.</li>
             <li>Scan the QR code with your phone/tablet camera (or open the shown URL and enter the PIN), then approve the pairing prompt in Desktop Studio.</li>
           </ol>
+          <figure class="media-card">
+            <img src="screenshots/settings-webdeck.png" alt="PoundControl Settings Web Deck tab showing pairing PIN, QR code, and paired devices" width="1280" height="1060" loading="lazy">
+            <figcaption>Settings &rarr; Web Deck: scan the QR code or enter the 6-digit PIN from any LAN browser, Android phone, or watch.</figcaption>
+          </figure>
         </section>
 
         <section id="android" class="doc-section" tabindex="-1">
@@ -192,6 +196,10 @@ cd poundcontrol
             <li>Tap the downloaded APK and allow <strong>Install unknown apps</strong> when prompted by Android.</li>
             <li>Launch <strong>PoundControl</strong>, open <strong>Settings &rarr; Web Deck &rarr; Pair New Device</strong> on your desktop, and scan the QR code to connect.</li>
           </ol>
+          <figure class="media-card">
+            <img src="screenshots/android-deck.png" alt="PoundControl Android Companion landscape touch deck showing 5x3 buttons and 4 dials" width="1840" height="1120" loading="lazy">
+            <figcaption>Android Companion Touch Deck: landscape grid with live OBS/Soundboard states and encoder dials.</figcaption>
+          </figure>
         </section>
 
         <section id="wear-os" class="doc-section" tabindex="-1">
@@ -220,6 +228,16 @@ cd poundcontrol
           </figure>
 
           <p>Launch <strong>PoundControl</strong> on your watch to tap deck buttons, navigate pages/folders, adjust rotary dials (bezel/crown), or add the <strong>PoundControl</strong> watch face complication. Your active page/folder viewport is remembered cleanly across reconnects.</p>
+          <div class="media-grid">
+            <figure class="media-card media-card-watch">
+              <img src="screenshots/wear-keys.png" alt="PoundControl Wear OS Keys view on a round smartwatch" width="480" height="480" loading="lazy">
+              <figcaption>Wear OS Keys: round-screen grid with page controls and quick toggle to Dials.</figcaption>
+            </figure>
+            <figure class="media-card media-card-watch">
+              <img src="screenshots/wear-dials.png" alt="PoundControl Wear OS Dials view controlling Mic Gain via rotary crown" width="480" height="480" loading="lazy">
+              <figcaption>Wear OS Dials: rotary crown &amp; bezel volume control with tap-to-press action.</figcaption>
+            </figure>
+          </div>
         </section>
 
         <section id="first-run" class="doc-section" tabindex="-1">
@@ -227,9 +245,19 @@ cd poundcontrol
           <p>After launching PoundControl Studio on your desktop:</p>
           <ul>
             <li><strong>OBS Studio (WebSocket v5):</strong> Open <strong>Settings &rarr; OBS Studio</strong> to pair with OBS on port <code>4455</code>.</li>
-            <li><strong>Curated WebAssembly Plugins:</strong> Open <strong>Settings &rarr; Plugins &rarr; Curated Catalog</strong> for 1-click installs of official integrations such as <strong>Twitch</strong> and <strong>TownCrier &amp; Plugins</strong>.</li>
+            <li><strong>Curated WebAssembly Plugins:</strong> Open <strong>Plugins &rarr; Browse Curated Plugins...</strong> for 1-click installs of official integrations such as <strong>Twitch</strong> and <strong>TownCrier &amp; Plugins</strong>.</li>
           </ul>
           <p>See the <a href="index.html#configuration">step-by-step configuration guide</a> for full details.</p>
+          <div class="media-grid">
+            <figure class="media-card">
+              <img src="screenshots/settings-obs.png" alt="PoundControl Settings OBS Studio connection tab" width="1280" height="860" loading="lazy">
+              <figcaption>Settings &rarr; OBS Studio: connect over WebSocket v5 on port <code>4455</code>.</figcaption>
+            </figure>
+            <figure class="media-card">
+              <img src="screenshots/curated-plugins-dialog.png" alt="PoundControl Curated Plugins catalog dialog" width="1280" height="860" loading="lazy">
+              <figcaption>Curated Plugins Catalog: install Twitch and TownCrier integrations with SHA-256 verification.</figcaption>
+            </figure>
+          </div>
         </section>
 
         <section id="verify" class="doc-section" tabindex="-1">
@@ -270,6 +298,8 @@ gh attestation verify &lt;downloaded-file&gt; --repo mrpoundsign/PoundControl</c
 .\build.ps1 -Target installer # Build Windows installer -&gt; build\bin\PoundControl-Setup.exe
 .\build.ps1 -Target android   # Test &amp; build both Android and Wear OS APKs -&gt; build\bin\
 .\build.ps1 -Target test      # Run all unit &amp; headless UI tests
+.\build.ps1 -Target screenshots # Generate isolated desktop documentation screenshots -&gt; docs\screenshots\
+.\build.ps1 -Target screenshots-mobile # Generate isolated Android &amp; Wear OS screenshots -&gt; docs\screenshots\
 .\build.ps1 -Target lint      # Run go fix -diff and golangci-lint-v2</code></pre>
               <button type="button" class="copy-button" command="--copy" commandfor="code-build-ps1" aria-label="Copy code snippet">
                 <svg class="icon-copy" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
@@ -291,6 +321,8 @@ gh attestation verify &lt;downloaded-file&gt; --repo mrpoundsign/PoundControl</c
 ./build.sh gui-win    # Cross-compile Windows GUI -&gt; build/bin/poundcontrol.exe
 ./build.sh android    # Build Android and Wear OS APKs -&gt; build/bin/
 ./build.sh test       # Run all unit &amp; headless UI tests
+./build.sh screenshots # Generate isolated desktop documentation screenshots -&gt; docs/screenshots/
+./build.sh screenshots-mobile # Generate isolated Android &amp; Wear OS screenshots -&gt; docs/screenshots/
 ./build.sh lint       # Run go fix -diff and golangci-lint-v2</code></pre>
               <button type="button" class="copy-button" command="--copy" commandfor="code-build-sh" aria-label="Copy code snippet">
                 <svg class="icon-copy" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
