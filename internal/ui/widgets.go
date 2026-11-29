@@ -430,7 +430,7 @@ func (r *deckTileRenderer) Layout(size fyne.Size) {
 	if r.tile.showCoords {
 		coordText = fmt.Sprintf("(%d, %d)", r.tile.coords.Row, r.tile.coords.Col)
 		if r.tile.hotkey != "" {
-			coordText += " • " + r.tile.hotkey
+			coordText += " • " + formatCompactHotkey(r.tile.hotkey)
 		}
 	}
 	r.coordTxt.Text = truncateCanvasText(coordText, textMaxW, 10, fyne.TextStyle{})
@@ -444,19 +444,16 @@ func (r *deckTileRenderer) Layout(size fyne.Size) {
 		coordSize = r.coordTxt.MinSize()
 	}
 
-	topY := bodyPos.Y + 12
+	topY := bodyPos.Y + 8
+	var iconSize, artBlockH float32
 	if hasArt {
-		iconRatio := float32(0.34)
+		iconRatio := float32(0.36)
 		if r.tile.subtitle != "" {
-			iconRatio = 0.26
+			iconRatio = 0.28
 		}
-		iconSize := min(float32(32), max(float32(18), bodySz.Height*iconRatio))
-		r.artImg.Move(fyne.NewPos(bodyPos.X+(bodySz.Width-iconSize)/2, bodyPos.Y+11))
-		r.artImg.Resize(fyne.NewSize(iconSize, iconSize))
-		r.artImg.Show()
-		topY = bodyPos.Y + 11 + iconSize + 3
-	} else {
-		r.artImg.Hide()
+		iconSize = min(float32(36), max(float32(22), bodySz.Height*iconRatio))
+		artBlockH = iconSize + 4
+		topY += artBlockH
 	}
 
 	bottomY := bodyPos.Y + bodySz.Height - 4
@@ -493,8 +490,16 @@ func (r *deckTileRenderer) Layout(size fyne.Size) {
 		totalH += 4
 	}
 
-	startY := topY
-	if !hasArt {
+	var startY float32
+	if hasArt {
+		availH := bottomY - (bodyPos.Y + 8)
+		blockTop := bodyPos.Y + 8 + max(float32(0), (availH-(artBlockH+totalH))/2)
+		r.artImg.Move(fyne.NewPos(bodyPos.X+(bodySz.Width-iconSize)/2, blockTop))
+		r.artImg.Resize(fyne.NewSize(iconSize, iconSize))
+		r.artImg.Show()
+		startY = blockTop + artBlockH
+	} else {
+		r.artImg.Hide()
 		startY = max(topY, topY+(bottomY-topY-totalH)/2)
 	}
 
@@ -539,7 +544,23 @@ func (r *deckTileRenderer) Layout(size fyne.Size) {
 }
 
 func (r *deckTileRenderer) MinSize() fyne.Size {
-	return fyne.NewSize(100, 96)
+	return fyne.NewSize(114, 114)
+}
+
+func formatCompactHotkey(hotkey string) string {
+	s := strings.TrimSpace(hotkey)
+	if s == "" {
+		return ""
+	}
+	replacer := strings.NewReplacer(
+		"Ctrl+", "C+",
+		"Control+", "C+",
+		"Shift+", "S+",
+		"Alt+", "A+",
+		"Cmd+", "M+",
+		"Win+", "W+",
+	)
+	return replacer.Replace(s)
 }
 
 func (r *deckTileRenderer) applyShimmer() {
@@ -730,9 +751,9 @@ func (r *deckTileRenderer) Refresh() {
 		case r.tile.moveSource:
 			r.coordTxt.Color = ColorWarning
 		case r.tile.assigned || r.tile.autoBack || r.tile.flash != "" || r.tile.hovered:
-			r.coordTxt.Color = ColorSecondarySlate
+			r.coordTxt.Color = color.RGBA{R: 180, G: 194, B: 212, A: 255}
 		default:
-			r.coordTxt.Color = ColorMutedText
+			r.coordTxt.Color = ColorSecondarySlate
 		}
 		r.subTxt.Color = accentCol
 	}
@@ -1016,8 +1037,9 @@ type dialFaceRenderer struct {
 }
 
 func (r *dialFaceRenderer) Layout(size fyne.Size) {
-	r.bg.Move(fyne.NewPos(0, 0))
-	r.bg.Resize(size)
+	pad := float32(2)
+	r.bg.Move(fyne.NewPos(pad, pad))
+	r.bg.Resize(fyne.NewSize(max(float32(0), size.Width-pad*2), max(float32(0), size.Height-pad*2)))
 
 	ringSize := float32(30)
 	ringY := float32(6)
@@ -1440,6 +1462,26 @@ func (v *deckSurfaceView) ApplySnapshot(
 		}
 		selected := hasSelection && selCtrl == deck.ControllerEncoder && selDial == i
 		dc.face.ApplySlot(rPtr, selected)
+		if label := resolveDialPushLabel(rPtr); dc.pressBtn != nil && dc.pressBtn.Text != label {
+			dc.pressBtn.SetText(label)
+		}
+	}
+}
+
+func resolveDialPushLabel(r *app.RenderedSlot) string {
+	if r == nil || r.Config == nil {
+		return "Push"
+	}
+	raw, _ := r.Config.Settings["pushAction"].(string)
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "toggle_mute", "volume_mute", "mute":
+		return "Mute"
+	case "reset_100":
+		return "100%"
+	case "reset":
+		return "Reset"
+	default:
+		return "Push"
 	}
 }
 
@@ -1485,7 +1527,7 @@ func (v *deckSurfaceView) rebuildGeometry(grid deck.GridSize, dials int) {
 				v.onDialDelta(idx, -1)
 			}
 		})
-		pressBtn := widget.NewButton("●", func() {
+		pressBtn := widget.NewButton("Push", func() {
 			if v.onDialPress != nil {
 				v.onDialPress(idx)
 			}
@@ -1496,7 +1538,11 @@ func (v *deckSurfaceView) rebuildGeometry(grid deck.GridSize, dials int) {
 			}
 		})
 		btnRow := container.NewGridWithColumns(3, minusBtn, pressBtn, plusBtn)
-		card := container.NewVBox(face, btnRow)
+		cardBg := canvas.NewRectangle(ColorHeaderSurface)
+		cardBg.CornerRadius = 10
+		cardBg.StrokeColor = ColorCardBorder
+		cardBg.StrokeWidth = 1
+		card := container.NewStack(cardBg, newInsetBox(6, 6, container.NewVBox(face, btnRow)))
 		v.dials = append(v.dials, &dialControl{
 			root:     card,
 			face:     face,

@@ -61,7 +61,7 @@ func (m *StudioTheme) Color(name fyne.ThemeColorName, _ fyne.ThemeVariant) color
 	case theme.ColorNameForegroundOnPrimary:
 		return ColorObsidianSlate
 	case theme.ColorNameDisabled:
-		return ColorSecondarySlate
+		return color.RGBA{R: 170, G: 184, B: 202, A: 255}
 	case theme.ColorNameHyperlink:
 		return ColorSkyBlue
 	case theme.ColorNameOverlayBackground:

@@ -21,6 +21,7 @@ import (
 
 	"github.com/mrpoundsign/PoundControl/pkg/deck"
 	"github.com/mrpoundsign/PoundControl/pkg/plugin"
+	"github.com/mrpoundsign/PoundControl/pkg/tile"
 )
 
 const (
@@ -66,6 +67,7 @@ func buildManifest() plugin.Manifest {
 			Category:     "App & System Control",
 			Tooltip:      "Run an executable, batch file, or shell script",
 			DefaultTitle: "Run App",
+			DefaultImage: tile.IconPlayApp,
 			DefaultColor: "#38BDF8",
 			Controllers:  []deck.ControllerType{deck.ControllerKeypad},
 			Provider:     plugin.ProviderBuiltin,
@@ -113,6 +115,7 @@ func buildManifest() plugin.Manifest {
 			Category:     "App & System Control",
 			Tooltip:      "Open a website URL or local document with the default OS handler",
 			DefaultTitle: "Open URL",
+			DefaultImage: tile.IconExternalLink,
 			DefaultColor: "#38BDF8",
 			Controllers:  []deck.ControllerType{deck.ControllerKeypad},
 			Provider:     plugin.ProviderBuiltin,
@@ -133,6 +136,7 @@ func buildManifest() plugin.Manifest {
 			Category:     "App & System Control",
 			Tooltip:      "Call a local or remote REST endpoint / webhook",
 			DefaultTitle: "HTTP",
+			DefaultImage: tile.IconWebhook,
 			DefaultColor: "#22C55E",
 			Controllers:  []deck.ControllerType{deck.ControllerKeypad},
 			Provider:     plugin.ProviderBuiltin,
@@ -188,6 +192,7 @@ func buildManifest() plugin.Manifest {
 			Category:     "App & System Control",
 			Tooltip:      "Connect to a WebSocket endpoint, send a message, and close",
 			DefaultTitle: "WS Send",
+			DefaultImage: tile.IconWebSocket,
 			DefaultColor: "#A855F7",
 			Controllers:  []deck.ControllerType{deck.ControllerKeypad},
 			Provider:     plugin.ProviderBuiltin,
@@ -223,6 +228,7 @@ func buildManifest() plugin.Manifest {
 			Category:     "App & System Control",
 			Tooltip:      "Synthesize a keyboard shortcut chord to the active window",
 			DefaultTitle: "Hotkey",
+			DefaultImage: tile.IconKeyboard,
 			DefaultColor: "#FBBF24",
 			Controllers:  []deck.ControllerType{deck.ControllerKeypad},
 			Provider:     plugin.ProviderBuiltin,
@@ -244,6 +250,7 @@ func buildManifest() plugin.Manifest {
 			Category:     "App & System Control",
 			Tooltip:      "Type a canned text snippet into the focused application",
 			DefaultTitle: "Text",
+			DefaultImage: tile.IconTypeText,
 			DefaultColor: "#FBBF24",
 			Controllers:  []deck.ControllerType{deck.ControllerKeypad},
 			Provider:     plugin.ProviderBuiltin,
@@ -264,6 +271,7 @@ func buildManifest() plugin.Manifest {
 			Category:     "App & System Control",
 			Tooltip:      "Send OS media keys or adjust system volume via keypad or dial",
 			DefaultTitle: "Media",
+			DefaultImage: tile.IconMediaPlay,
 			DefaultColor: "#38BDF8",
 			Controllers:  []deck.ControllerType{deck.ControllerKeypad, deck.ControllerEncoder},
 			Provider:     plugin.ProviderBuiltin,

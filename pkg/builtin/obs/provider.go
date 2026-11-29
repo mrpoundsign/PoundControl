@@ -16,6 +16,7 @@ import (
 	"github.com/mrpoundsign/PoundControl/pkg/deck"
 	"github.com/mrpoundsign/PoundControl/pkg/plugin"
 	"github.com/mrpoundsign/PoundControl/pkg/secrets"
+	"github.com/mrpoundsign/PoundControl/pkg/tile"
 )
 
 const (
@@ -129,6 +130,7 @@ func buildManifest() plugin.Manifest {
 			Tooltip:      "Switch the OBS program or preview scene",
 			DefaultTitle: "Scene",
 			DefaultColor: "#38BDF8",
+			DefaultImage: tile.IconScene,
 			Controllers:  []deck.ControllerType{deck.ControllerKeypad},
 			Provider:     plugin.ProviderBuiltin,
 			SettingsSchema: []plugin.SettingField{
@@ -160,6 +162,7 @@ func buildManifest() plugin.Manifest {
 			Tooltip:      "Show, hide, or toggle an OBS source inside a scene",
 			DefaultTitle: "Source",
 			DefaultColor: "#38BDF8",
+			DefaultImage: tile.IconWebcam,
 			Controllers:  []deck.ControllerType{deck.ControllerKeypad},
 			Provider:     plugin.ProviderBuiltin,
 			SettingsSchema: []plugin.SettingField{
@@ -199,6 +202,7 @@ func buildManifest() plugin.Manifest {
 			Tooltip:      "Mute, unmute, or toggle an OBS audio input",
 			DefaultTitle: "Mic Mute",
 			DefaultColor: "#22C55E",
+			DefaultImage: tile.IconMic,
 			Controllers:  []deck.ControllerType{deck.ControllerKeypad},
 			Provider:     plugin.ProviderBuiltin,
 			SettingsSchema: []plugin.SettingField{
@@ -231,6 +235,7 @@ func buildManifest() plugin.Manifest {
 			Tooltip:      "Adjust OBS audio input volume (0–100%) via keypad or rotary dial",
 			DefaultTitle: "Volume",
 			DefaultColor: "#38BDF8",
+			DefaultImage: tile.IconVolume,
 			Controllers:  []deck.ControllerType{deck.ControllerKeypad, deck.ControllerEncoder},
 			Provider:     plugin.ProviderBuiltin,
 			SettingsSchema: []plugin.SettingField{
@@ -289,6 +294,7 @@ func buildManifest() plugin.Manifest {
 			Tooltip:      "Start, stop, or toggle OBS live streaming",
 			DefaultTitle: "Stream",
 			DefaultColor: "#EF4444",
+			DefaultImage: tile.IconBroadcast,
 			Controllers:  []deck.ControllerType{deck.ControllerKeypad},
 			Provider:     plugin.ProviderBuiltin,
 			SettingsSchema: []plugin.SettingField{
@@ -313,6 +319,7 @@ func buildManifest() plugin.Manifest {
 			Tooltip:      "Start, stop, toggle, or pause OBS recording",
 			DefaultTitle: "Record",
 			DefaultColor: "#EF4444",
+			DefaultImage: tile.IconRecord,
 			Controllers:  []deck.ControllerType{deck.ControllerKeypad},
 			Provider:     plugin.ProviderBuiltin,
 			SettingsSchema: []plugin.SettingField{
@@ -338,6 +345,7 @@ func buildManifest() plugin.Manifest {
 			Tooltip:      "Save, start, stop, or toggle the OBS Replay Buffer",
 			DefaultTitle: "Replay",
 			DefaultColor: "#22C55E",
+			DefaultImage: tile.IconReplay,
 			Controllers:  []deck.ControllerType{deck.ControllerKeypad},
 			Provider:     plugin.ProviderBuiltin,
 			SettingsSchema: []plugin.SettingField{
@@ -363,6 +371,7 @@ func buildManifest() plugin.Manifest {
 			Tooltip:      "Trigger Studio Mode transition or toggle Studio Mode",
 			DefaultTitle: "Studio",
 			DefaultColor: "#38BDF8",
+			DefaultImage: tile.IconStudioMode,
 			Controllers:  []deck.ControllerType{deck.ControllerKeypad},
 			Provider:     plugin.ProviderBuiltin,
 			SettingsSchema: []plugin.SettingField{
@@ -388,6 +397,7 @@ func buildManifest() plugin.Manifest {
 			Tooltip:      "Invoke any OBS WebSocket v5 requestType with JSON requestData",
 			DefaultTitle: "OBS Req",
 			DefaultColor: "#A855F7",
+			DefaultImage: tile.IconCustomOBS,
 			Controllers:  []deck.ControllerType{deck.ControllerKeypad},
 			Provider:     plugin.ProviderBuiltin,
 			SettingsSchema: []plugin.SettingField{

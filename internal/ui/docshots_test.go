@@ -35,6 +35,7 @@ import (
 	"github.com/mrpoundsign/PoundControl/pkg/pluginmgr"
 	"github.com/mrpoundsign/PoundControl/pkg/sdplugin"
 	"github.com/mrpoundsign/PoundControl/pkg/secrets"
+	"github.com/mrpoundsign/PoundControl/pkg/tile"
 	"github.com/mrpoundsign/PoundControl/pkg/wasmplugin"
 )
 
@@ -326,6 +327,7 @@ func newDocShotsWasmDemoProvider() *docShotsWasmDemoProvider {
 						Category:     "TownCrier",
 						Tooltip:      "Immediately silence active and queued TownCrier TTS speech",
 						DefaultTitle: "Panic Mute",
+						DefaultImage: tile.IconMicOff,
 						DefaultColor: "#EF4444",
 						Controllers:  []deck.ControllerType{deck.ControllerKeypad},
 						Provider:     plugin.ProviderWasm,
@@ -337,6 +339,7 @@ func newDocShotsWasmDemoProvider() *docShotsWasmDemoProvider {
 						Category:     "TownCrier",
 						Tooltip:      "Skip the currently speaking TownCrier utterance",
 						DefaultTitle: "Skip TTS",
+						DefaultImage: tile.IconPageNext,
 						DefaultColor: "#F59E0B",
 						Controllers:  []deck.ControllerType{deck.ControllerKeypad},
 						Provider:     plugin.ProviderWasm,
@@ -348,6 +351,7 @@ func newDocShotsWasmDemoProvider() *docShotsWasmDemoProvider {
 						Category:     "TownCrier",
 						Tooltip:      "Pause or resume incoming TownCrier chat-to-speech",
 						DefaultTitle: "Pause TTS",
+						DefaultImage: tile.IconClock,
 						DefaultColor: "#38BDF8",
 						Controllers:  []deck.ControllerType{deck.ControllerKeypad},
 						Provider:     plugin.ProviderWasm,
@@ -395,6 +399,7 @@ func newDocShotsWasmDemoProvider() *docShotsWasmDemoProvider {
 						Category:     "Twitch",
 						Tooltip:      "Create a Twitch clip from your live stream",
 						DefaultTitle: "Twitch Clip",
+						DefaultImage: tile.IconClip,
 						DefaultColor: "#A855F7",
 						Controllers:  []deck.ControllerType{deck.ControllerKeypad},
 						Provider:     plugin.ProviderWasm,
@@ -406,6 +411,7 @@ func newDocShotsWasmDemoProvider() *docShotsWasmDemoProvider {
 						Category:     "Twitch",
 						Tooltip:      "Toggle Twitch Shield Mode",
 						DefaultTitle: "Shield",
+						DefaultImage: tile.IconBroadcast,
 						DefaultColor: "#8B5CF6",
 						Controllers:  []deck.ControllerType{deck.ControllerKeypad},
 						Provider:     plugin.ProviderWasm,
@@ -736,10 +742,10 @@ func seedDocShotsDeck(t *testing.T, eng *app.Engine, mediaAudioPath string) (liv
 	assignKey(2, 2, soundboard.ActionStopAll, "Stop SFX", "#64748B", "", map[string]any{
 		"fadeOutMs": 150,
 	})
-	assignKey(2, 3, apps.ActionMedia, "Play / Pause", "#14B8A6", "", map[string]any{
+	assignKey(2, 3, apps.ActionMedia, "Media", "#14B8A6", "", map[string]any{
 		"command": string(apps.MediaPlayPause),
 	})
-	assignKey(2, 4, core.ActionPageNext, "Page 2 ->", "#475569", "", map[string]any{
+	assignKey(2, 4, core.ActionPageNext, "Page 2", "#475569", "", map[string]any{
 		"wrap": true,
 	})
 
@@ -980,7 +986,7 @@ func TestGenerateDocShots(t *testing.T) {
 	if pad == nil || pad.Window() == nil {
 		t.Fatal("OpenPopOutPad returned nil")
 	}
-	pad.Window().Resize(fyne.NewSize(640, 580))
+	pad.Window().Resize(fyne.NewSize(700, 680))
 	pad.Show()
 	captureWindowPNG(t, pad.Window(), filepath.Join(outDir, "popout-pad.png"))
 	pad.Close()

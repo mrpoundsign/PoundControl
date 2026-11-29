@@ -870,8 +870,8 @@
     const pressBtn = document.createElement('button');
     pressBtn.type = 'button';
     pressBtn.className = 'dial-step-btn';
-    pressBtn.textContent = 'Press';
-    pressBtn.setAttribute('aria-label', (dial.title || 'Dial ' + (dial.index + 1)) + ' press');
+    pressBtn.textContent = dial.pushLabel || 'Push';
+    pressBtn.setAttribute('aria-label', (dial.title || 'Dial ' + (dial.index + 1)) + ' ' + (dial.pushLabel || 'push'));
     pressBtn.addEventListener('click', () => sendCmd({ type: 'dialPress', dial: dial.index }));
 
     const plusBtn = document.createElement('button');

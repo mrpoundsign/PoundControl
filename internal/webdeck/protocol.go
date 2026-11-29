@@ -47,6 +47,7 @@ type ClientDial struct {
 	BackgroundColor string  `json:"bgColor,omitempty"`
 	HasIndicator    bool    `json:"hasIndicator,omitempty"`
 	IndicatorPct    float64 `json:"indicatorPct,omitempty"`
+	PushLabel       string  `json:"pushLabel,omitempty"`
 }
 
 // ClientSnapshot is the sanitized live deck state broadcast over WebSocket.
@@ -200,6 +201,7 @@ func buildClientSnapshot(snap app.Snapshot, mapImage func(string) string) Client
 				d.HasIndicator = true
 				d.IndicatorPct = pct
 			}
+			d.PushLabel = resolveDialPushLabel(r)
 		}
 		dials[i] = d
 	}
@@ -218,6 +220,23 @@ func buildClientSnapshot(snap app.Snapshot, mapImage func(string) string) Client
 		InFolder:          snap.InFolder,
 		Slots:             slots,
 		DialSlots:         dials,
+	}
+}
+
+func resolveDialPushLabel(r app.RenderedSlot) string {
+	if r.Config == nil {
+		return "Push"
+	}
+	raw, _ := r.Config.Settings["pushAction"].(string)
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "toggle_mute", "volume_mute", "mute":
+		return "Mute"
+	case "reset_100":
+		return "100%"
+	case "reset":
+		return "Reset"
+	default:
+		return "Push"
 	}
 }
 

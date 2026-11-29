@@ -257,10 +257,10 @@ func NewMainWindow(a fyne.App, engine *app.Engine) *MainWindow {
 	statusBar := mw.buildStatusBar()
 
 	splitRight := container.NewHSplit(center, mw.inspector.Object())
-	splitRight.SetOffset(0.64)
+	splitRight.SetOffset(0.65)
 
 	splitMain := container.NewHSplit(catalog, splitRight)
-	splitMain.SetOffset(0.22)
+	splitMain.SetOffset(0.21)
 
 	mw.pluginsTabItem = container.NewTabItemWithIcon("Plugins", theme.FileApplicationIcon(), container.NewVBox())
 	mw.settingsTabItem = container.NewTabItemWithIcon("Settings", theme.SettingsIcon(), container.NewVBox())
@@ -1522,7 +1522,7 @@ func (mw *MainWindow) buildActionCatalog() fyne.CanvasObject {
 		container.NewBorder(
 			container.NewPadded(container.NewVBox(heading, mw.catalogSub, searchRow, widget.NewSeparator())),
 			nil, nil, nil,
-			container.NewVScroll(container.NewPadded(mw.catalogList)),
+			container.NewVScroll(newInsetBox(8, 12, mw.catalogList)),
 		),
 	)
 }

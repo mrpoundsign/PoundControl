@@ -139,12 +139,14 @@ func buildSettingsTabsView(
 	updatesCard := newCardSection(
 		"Application & Plugin Updates",
 		"Manage automatic update checks and verify releases on GitHub.",
-		container.NewHBox(checkUpdatesBtn, layout.NewSpacer(), updateStatusLbl),
-		container.NewHBox(autoUpdateCheck, autoPluginUpdateCheck),
+		container.NewHBox(checkUpdatesBtn),
+		updateStatusLbl,
+		container.NewVBox(autoUpdateCheck, autoPluginUpdateCheck),
 	)
 
 	paletteSection, generalCleanup := buildPaletteSettingsSection(win, engine, onStatus)
-	generalTab := newSettingsPageContainer(840, overviewCard, updatesCard, paletteSection)
+	topOverviewRow := container.NewGridWithColumns(2, overviewCard, updatesCard)
+	generalTab := newSettingsPageContainer(1040, topOverviewRow, paletteSection)
 
 	// OBS Studio Tab (only shown when OBS plugin is enabled)
 	var (
@@ -242,6 +244,7 @@ func buildPaletteSettingsSection(
 			emptyLbl.Wrapping = fyne.TextWrapWord
 			listBox.Add(emptyLbl)
 		} else {
+			grid := container.NewGridWithColumns(2)
 			for i, sw := range swatches {
 				idx := i
 				entry := sw
@@ -265,14 +268,15 @@ func buildPaletteSettingsSection(
 						onStatus("Remove swatch failed: " + err.Error())
 					}
 				})
-				delBtn.Importance = widget.DangerImportance
+				delBtn.Importance = widget.LowImportance
 				rowBg := canvas.NewRectangle(ColorSubtleBg)
 				rowBg.CornerRadius = 6
 				rowBg.StrokeColor = ColorCardBorder
 				rowBg.StrokeWidth = 1
 				rowInner := container.NewBorder(nil, nil, container.NewCenter(chip), container.NewHBox(editBtn, delBtn), lbl)
-				listBox.Add(container.NewStack(rowBg, newInsetBox(10, 6, rowInner)))
+				grid.Add(container.NewStack(rowBg, newInsetBox(10, 4, rowInner)))
 			}
+			listBox.Add(grid)
 		}
 		listBox.Refresh()
 	}
@@ -460,7 +464,7 @@ func buildPluginsSettingsTab(
 			rowBg.CornerRadius = 8
 			rowBg.StrokeColor = ColorCardBorder
 			rowBg.StrokeWidth = 1
-			providersBox.Add(container.NewStack(rowBg, newInsetBox(12, 8, container.NewVBox(rowItems...))))
+			providersBox.Add(container.NewStack(rowBg, newInsetBox(10, 5, container.NewVBox(rowItems...))))
 		}
 		providersBox.Refresh()
 	}
@@ -510,7 +514,7 @@ func buildPluginsSettingsTab(
 			providersBox,
 			msg,
 		)
-		return newSettingsPageContainer(920, featuresCard), nil
+		return newSettingsPageContainer(1060, featuresCard), nil
 	}
 
 	effectiveCatalogueClient := catalogueClient
@@ -565,7 +569,7 @@ func buildPluginsSettingsTab(
 			fn()
 		}
 	}
-	return newSettingsPageContainer(920, sections...), cleanup
+	return newSettingsPageContainer(1060, sections...), cleanup
 }
 
 func buildPluginCatalogsAndUpdatesSection(
@@ -589,6 +593,10 @@ func buildPluginCatalogsAndUpdatesSection(
 	updatesStatusLbl.Wrapping = fyne.TextWrapWord
 
 	updatesBox := container.NewVBox()
+	var nodePill *statusPillController
+	if sdCtrl != nil {
+		nodePill = newStatusPill("", ColorSecondarySlate, ColorCardSurface, ColorCardBorder)
+	}
 	var updateAllBtn *widget.Button
 	var checkUpdatesBtn *widget.Button
 
@@ -602,6 +610,11 @@ func buildPluginCatalogsAndUpdatesSection(
 		btnRow = append(btnRow, widget.NewButtonWithIcon("OpenAction Marketplace", theme.SearchIcon(), func() {
 			showOpenActionMarketplaceDialog(win, sdCtrl, catalogueClient, pluginMgr, piViewer, reloadAll, onStatus)
 		}))
+		var quickInstallBtn *widget.Button
+		quickInstallBtn = widget.NewButtonWithIcon("Install Archive...", theme.FileApplicationIcon(), func() {
+			promptInstallSDArchive(win, sdCtrl, pluginMgr, &closed, quickInstallBtn, reloadAll, onStatus)
+		})
+		btnRow = append(btnRow, quickInstallBtn)
 	}
 
 	runSingleUpdate := func(upd pluginmgr.PluginUpdate) {
@@ -611,6 +624,17 @@ func buildPluginCatalogsAndUpdatesSection(
 	}
 
 	refreshUpdates := func() {
+		if nodePill != nil && sdCtrl != nil {
+			ni := sdCtrl.NodeStatus(0)
+			switch {
+			case ni.Found && ni.Usable:
+				nodePill.update(fmt.Sprintf("Node.js %s ready", ni.Version), ColorSuccess, ColorSuccessTint, rgbaWithAlpha(ColorSuccess, 140))
+			case ni.Found:
+				nodePill.update(fmt.Sprintf("Node.js %s issue", ni.Version), ColorWarning, ColorWarningTint, rgbaWithAlpha(ColorWarning, 140))
+			default:
+				nodePill.update("Node.js 20+ missing", ColorWarning, ColorWarningTint, rgbaWithAlpha(ColorWarning, 140))
+			}
+		}
 		sum := pluginMgr.LatestSummary()
 		updatesBox.Objects = nil
 
@@ -739,11 +763,15 @@ func buildPluginCatalogsAndUpdatesSection(
 
 	refreshUpdates()
 
+	var statusRow fyne.CanvasObject = updatesStatusLbl
+	if nodePill != nil {
+		statusRow = container.NewBorder(nil, nil, nil, nodePill.root, updatesStatusLbl)
+	}
 	section := newCardSection(
 		"Plugin Catalogs & Updates",
 		"",
 		container.NewHBox(btnRow...),
-		updatesStatusLbl,
+		statusRow,
 		updatesBox,
 	)
 	cleanup := func() {
@@ -752,6 +780,70 @@ func buildPluginCatalogsAndUpdatesSection(
 		cancel()
 	}
 	return section, refreshUpdates, cleanup
+}
+
+func promptInstallSDArchive(
+	win fyne.Window,
+	sdCtrl SDPluginController,
+	pluginMgr *pluginmgr.Manager,
+	closed *atomic.Bool,
+	triggerBtn *widget.Button,
+	onInstalled func(string),
+	onStatus func(string),
+) {
+	openNativeFileDialog(win, fileDialogRequest{
+		Title: "Install Stream Deck Plugin Archive",
+		Filters: []fileDialogFilter{
+			{
+				Name:       "Stream Deck Plugin Archives",
+				Extensions: []string{".streamDeckPlugin", ".streamdeckplugin", ".zip"},
+			},
+		},
+	}, func(archivePath string, err error) {
+		if closed != nil && closed.Load() {
+			return
+		}
+		if err != nil {
+			if onStatus != nil {
+				onStatus(fmt.Sprintf("Plugin archive select failed: %v", err))
+			}
+			dialog.ShowError(err, win)
+			return
+		}
+		if archivePath == "" {
+			return
+		}
+		if triggerBtn != nil {
+			triggerBtn.Disable()
+		}
+		if onStatus != nil {
+			onStatus("Installing plugin archive...")
+		}
+		go func() {
+			bundle, instErr := sdCtrl.InstallArchive(archivePath)
+			dispatchUI(func() {
+				if closed != nil && closed.Load() {
+					return
+				}
+				if triggerBtn != nil {
+					triggerBtn.Enable()
+				}
+				if instErr != nil {
+					if onStatus != nil {
+						onStatus(fmt.Sprintf("Plugin archive install failed: %v", instErr))
+					}
+					dialog.ShowError(instErr, win)
+					return
+				}
+				if pluginMgr != nil {
+					pluginMgr.NotifyPluginInstalled(bundle.UUID, bundle.Manifest.Version)
+				}
+				if onInstalled != nil {
+					onInstalled(fmt.Sprintf("Installed plugin %s (%s)", bundle.Manifest.Name, bundle.UUID))
+				}
+			})
+		}()
+	})
 }
 
 func pendingUpdatesByID(mgr *pluginmgr.Manager) map[string]pluginmgr.PluginUpdate {
@@ -992,53 +1084,7 @@ func buildSDPluginSection(
 
 	var installArchiveBtn *widget.Button
 	installArchiveBtn = widget.NewButtonWithIcon("Install Archive (.streamDeckPlugin / .zip)...", theme.FileApplicationIcon(), func() {
-		openNativeFileDialog(win, fileDialogRequest{
-			Title: "Install Stream Deck Plugin Archive",
-			Filters: []fileDialogFilter{
-				{
-					Name:       "Stream Deck Plugin Archives",
-					Extensions: []string{".streamDeckPlugin", ".streamdeckplugin", ".zip"},
-				},
-			},
-		}, func(archivePath string, err error) {
-			if closed.Load() {
-				return
-			}
-			if err != nil {
-				if onStatus != nil {
-					onStatus(fmt.Sprintf("Plugin archive select failed: %v", err))
-				}
-				dialog.ShowError(err, win)
-				return
-			}
-			if archivePath == "" {
-				return
-			}
-			installArchiveBtn.Disable()
-			if onStatus != nil {
-				onStatus("Installing plugin archive...")
-			}
-			go func() {
-				bundle, instErr := sdCtrl.InstallArchive(archivePath)
-				dispatchUI(func() {
-					if closed.Load() {
-						return
-					}
-					installArchiveBtn.Enable()
-					if instErr != nil {
-						if onStatus != nil {
-							onStatus(fmt.Sprintf("Plugin archive install failed: %v", instErr))
-						}
-						dialog.ShowError(instErr, win)
-						return
-					}
-					if pluginMgr != nil {
-						pluginMgr.NotifyPluginInstalled(bundle.UUID, bundle.Manifest.Version)
-					}
-					syncAll(fmt.Sprintf("Installed plugin %s (%s)", bundle.Manifest.Name, bundle.UUID))
-				})
-			}()
-		})
+		promptInstallSDArchive(win, sdCtrl, pluginMgr, &closed, installArchiveBtn, syncAll, onStatus)
 	})
 
 	addPathEnt := widget.NewEntry()

@@ -249,8 +249,8 @@ func seedWebDeckDocShotsEngine(t *testing.T, eng *app.Engine, stubSoundPath stri
 	assignKey(2, 0, soundboard.ActionPlaySound, "Airhorn", "#F97316", map[string]any{"filePath": stubSoundPath, "volume": 100, "mode": "restart"})
 	assignKey(2, 1, obs.ActionRecord, "Record", "#EF4444", map[string]any{"mode": "toggle"})
 	assignKey(2, 2, soundboard.ActionStopAll, "Stop SFX", "#64748B", map[string]any{"fadeOutMs": 150})
-	assignKey(2, 3, apps.ActionMedia, "Play / Pause", "#14B8A6", map[string]any{"command": string(apps.MediaPlayPause)})
-	assignKey(2, 4, core.ActionPageNext, "Page 2 ->", "#475569", map[string]any{"wrap": true})
+	assignKey(2, 3, apps.ActionMedia, "Media", "#14B8A6", map[string]any{"command": string(apps.MediaPlayPause)})
+	assignKey(2, 4, core.ActionPageNext, "Page 2", "#475569", map[string]any{"wrap": true})
 
 	assignDial := func(idx int, actionUUID, title, color string, settings map[string]any) {
 		t.Helper()
@@ -465,7 +465,7 @@ func TestGenerateWebDeckDocShots(t *testing.T) {
 		"--user-data-dir="+chromeProfileDir,
 		"--window-size=920,560",
 		"--force-device-scale-factor=2",
-		"--virtual-time-budget=3500",
+		"--virtual-time-budget=6000",
 		"--screenshot="+outPath,
 		ts.URL+"/",
 	)

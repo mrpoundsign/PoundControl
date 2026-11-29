@@ -38,7 +38,7 @@ type PopOutPad struct {
 // NewPopOutPad constructs a floating Run Mode deck pad attached to engine on its own independent viewport.
 func NewPopOutPad(a fyne.App, engine *app.Engine, onClosed func()) *PopOutPad {
 	win := a.NewWindow("PoundControl Pad")
-	win.Resize(fyne.NewSize(640, 580))
+	win.Resize(fyne.NewSize(700, 680))
 
 	initProfileID := engine.Snapshot().ActiveProfileID
 	vpID, unregVP := engine.RegisterViewport(app.Viewport{
@@ -108,9 +108,15 @@ func NewPopOutPad(a fyne.App, engine *app.Engine, onClosed func()) *PopOutPad {
 		)),
 	)
 
+	stageBg := canvas.NewRectangle(ColorHeaderSurface)
+	stageBg.CornerRadius = 14
+	stageBg.StrokeColor = ColorCardBorder
+	stageBg.StrokeWidth = 1.5
+	stage := container.NewStack(stageBg, newInsetBox(14, 14, pad.surface.Object()))
+
 	body := container.NewStack(
 		canvas.NewRectangle(ColorObsidianSlate),
-		container.NewScroll(container.NewCenter(newInsetBox(16, 14, pad.surface.Object()))),
+		container.NewScroll(container.NewCenter(newInsetBox(14, 12, stage))),
 	)
 
 	win.SetContent(container.NewBorder(topBar, nil, nil, nil, body))

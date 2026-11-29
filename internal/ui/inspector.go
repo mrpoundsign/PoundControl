@@ -161,7 +161,6 @@ func NewActionInspector(win fyne.Window, engine *app.Engine, onStatus func(strin
 
 	top := container.NewVBox(
 		heading,
-		widget.NewSeparator(),
 		ins.slotLbl,
 		ins.actionLbl,
 		ins.metaLbl,
@@ -181,7 +180,7 @@ func NewActionInspector(win fyne.Window, engine *app.Engine, onStatus func(strin
 	ins.root = container.NewStack(
 		panelBg,
 		container.NewBorder(
-			newInsetBox(10, 8, top),
+			newInsetBox(10, 6, top),
 			footer,
 			nil, nil,
 			newInsetBox(10, 4, ins.formScroll),

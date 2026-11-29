@@ -157,6 +157,7 @@ type colorFieldControl struct {
 	pickBtn       *widget.Button
 	clearBtn      *widget.Button
 	addPaletteBtn *widget.Button
+	swatchSection fyne.CanvasObject
 	swatchRow     *fyne.Container
 	swatchBtns    []*colorSwatchButton
 	paletteHexes  []string
@@ -213,7 +214,8 @@ func newColorFieldControl(
 
 	topRow := container.NewBorder(nil, nil, c.preview, btnBox, c.entry)
 	c.swatchRow = container.NewGridWrap(fyne.NewSize(24, 24))
-	c.root = container.NewVBox(topRow, c.swatchRow)
+	c.swatchSection = container.NewBorder(nil, nil, container.NewCenter(newMutedLabel("Presets")), nil, c.swatchRow)
+	c.root = container.NewVBox(topRow, c.swatchSection)
 
 	c.RefreshPalette(swatches)
 	c.SetValue(initialHex)
@@ -267,9 +269,9 @@ func (c *colorFieldControl) RefreshPalette(swatches []deck.ColorSwatch) {
 		c.swatchRow.Add(btn)
 	}
 	if len(c.swatchBtns) == 0 {
-		c.swatchRow.Hide()
+		c.swatchSection.Hide()
 	} else {
-		c.swatchRow.Show()
+		c.swatchSection.Show()
 	}
 	c.syncPreviewAndSwatches()
 	c.swatchRow.Refresh()

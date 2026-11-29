@@ -226,3 +226,62 @@ func TestRenderSVGRoundedRectCopiesRxToRy(t *testing.T) {
 		t.Fatalf("expected opaque #0F172A at center (72,72), got rgba=(%d,%d,%d,%d)", r>>8, g>>8, b>>8, a>>8)
 	}
 }
+
+func TestBuiltInIconSVGsDecodeCleanly(t *testing.T) {
+	icons := []struct {
+		name string
+		uri  string
+	}{
+		{"IconScene", IconScene},
+		{"IconWebcam", IconWebcam},
+		{"IconMic", IconMic},
+		{"IconMicOff", IconMicOff},
+		{"IconVolume", IconVolume},
+		{"IconBroadcast", IconBroadcast},
+		{"IconRecord", IconRecord},
+		{"IconReplay", IconReplay},
+		{"IconStudioMode", IconStudioMode},
+		{"IconCustomOBS", IconCustomOBS},
+		{"IconPlayApp", IconPlayApp},
+		{"IconExternalLink", IconExternalLink},
+		{"IconWebhook", IconWebhook},
+		{"IconWebSocket", IconWebSocket},
+		{"IconKeyboard", IconKeyboard},
+		{"IconTypeText", IconTypeText},
+		{"IconMediaPlay", IconMediaPlay},
+		{"IconPageNext", IconPageNext},
+		{"IconPagePrev", IconPagePrev},
+		{"IconPageGrid", IconPageGrid},
+		{"IconProfile", IconProfile},
+		{"IconFolder", IconFolder},
+		{"IconFolderBack", IconFolderBack},
+		{"IconMultiAction", IconMultiAction},
+		{"IconClock", IconClock},
+		{"IconCounter", IconCounter},
+		{"IconSoundwave", IconSoundwave},
+		{"IconStopCircle", IconStopCircle},
+		{"IconClip", IconClip},
+	}
+
+	for _, tc := range icons {
+		img, err := DecodeImage(tc.uri, 64)
+		if err != nil {
+			t.Fatalf("DecodeImage(%s) error = %v", tc.name, err)
+		}
+		b := img.Bounds()
+		if b.Dx() != 64 || b.Dy() != 64 {
+			t.Fatalf("%s bounds = %+v, want 64x64", tc.name, b)
+		}
+		nonTransparent := 0
+		for y := b.Min.Y; y < b.Max.Y; y++ {
+			for x := b.Min.X; x < b.Max.X; x++ {
+				if _, _, _, a := img.At(x, y).RGBA(); a > 0 {
+					nonTransparent++
+				}
+			}
+		}
+		if nonTransparent < 20 {
+			t.Fatalf("%s rendered only %d non-transparent pixels", tc.name, nonTransparent)
+		}
+	}
+}
