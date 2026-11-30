@@ -68,24 +68,26 @@ type obsState struct {
 	replayActive    bool
 	scenes          []string
 	inputs          []string
-	sceneSources    map[string][]string
-	sourceItemID    map[sourceKey]int
-	sourceEnabled   map[sourceKey]bool
-	inputMuted      map[string]bool
-	inputMuteSeq    map[string]uint64
-	inputVolumePct  map[string]float64
-	inputVolumeSeq  map[string]uint64
+	sceneSources     map[string][]string
+	sourceItemID     map[sourceKey]int
+	sourceEnabled    map[sourceKey]bool
+	sourceEnabledSeq map[sourceKey]uint64
+	inputMuted       map[string]bool
+	inputMuteSeq     map[string]uint64
+	inputVolumePct   map[string]float64
+	inputVolumeSeq   map[string]uint64
 }
 
 func newOBSState() obsState {
 	return obsState{
-		sceneSources:   make(map[string][]string),
-		sourceItemID:   make(map[sourceKey]int),
-		sourceEnabled:  make(map[sourceKey]bool),
-		inputMuted:     make(map[string]bool),
-		inputMuteSeq:   make(map[string]uint64),
-		inputVolumePct: make(map[string]float64),
-		inputVolumeSeq: make(map[string]uint64),
+		sceneSources:     make(map[string][]string),
+		sourceItemID:     make(map[sourceKey]int),
+		sourceEnabled:    make(map[sourceKey]bool),
+		sourceEnabledSeq: make(map[sourceKey]uint64),
+		inputMuted:       make(map[string]bool),
+		inputMuteSeq:     make(map[string]uint64),
+		inputVolumePct:   make(map[string]float64),
+		inputVolumeSeq:   make(map[string]uint64),
 	}
 }
 
@@ -795,8 +797,10 @@ func (p *Provider) execToggleSource(ctx context.Context, ev plugin.ActionEvent) 
 		return err
 	}
 
+	key := sourceKey{scene: scene, source: source}
 	p.mu.Lock()
-	p.state.sourceEnabled[sourceKey{scene: scene, source: source}] = desired
+	p.state.sourceEnabled[key] = desired
+	p.state.sourceEnabledSeq[key]++
 	p.mu.Unlock()
 	p.refreshAllSlots()
 	return nil
@@ -1266,6 +1270,16 @@ func (p *Provider) refreshInputs(ctx context.Context) {
 }
 
 func (p *Provider) refreshSceneItems(ctx context.Context, sceneName string) {
+	p.mu.RLock()
+	epoch := p.stateEpoch
+	beforeSeq := make(map[sourceKey]uint64)
+	for k, seq := range p.state.sourceEnabledSeq {
+		if k.scene == sceneName {
+			beforeSeq[k] = seq
+		}
+	}
+	p.mu.RUnlock()
+
 	resp, err := p.client.Call(ctx, "GetSceneItemList", map[string]any{"sceneName": sceneName})
 	if err != nil {
 		return
@@ -1276,6 +1290,10 @@ func (p *Provider) refreshSceneItems(ctx context.Context, sceneName string) {
 	}
 	names := make([]string, 0, len(rawItems))
 	p.mu.Lock()
+	if p.stateEpoch != epoch {
+		p.mu.Unlock()
+		return
+	}
 	for _, entry := range rawItems {
 		item, ok := entry.(map[string]any)
 		if !ok {
@@ -1290,7 +1308,10 @@ func (p *Provider) refreshSceneItems(ctx context.Context, sceneName string) {
 		if id := intMapVal(item, "sceneItemId", 0); id > 0 {
 			p.state.sourceItemID[key] = id
 		}
-		p.state.sourceEnabled[key] = boolMapVal(item, "sceneItemEnabled", true)
+		if p.state.sourceEnabledSeq[key] == beforeSeq[key] {
+			p.state.sourceEnabled[key] = boolMapVal(item, "sceneItemEnabled", true)
+			p.state.sourceEnabledSeq[key]++
+		}
 	}
 	p.state.sceneSources[sceneName] = names
 	p.mu.Unlock()
@@ -1346,6 +1367,7 @@ func (p *Provider) handleOBSEvent(ev Event) {
 		for k, id := range p.state.sourceItemID {
 			if k.scene == scene && id == itemID {
 				p.state.sourceEnabled[k] = enabled
+				p.state.sourceEnabledSeq[k]++
 			}
 		}
 		p.mu.Unlock()

@@ -428,3 +428,69 @@ func TestWarmSlotStateDoesNotOverwriteNewerVolumeMutation(t *testing.T) {
 		t.Fatalf("expected 95%% to remain intact after background warmSlotState, got %q", got)
 	}
 }
+
+func TestWarmSlotStateDoesNotOverwriteNewerSourceVisibilityMutation(t *testing.T) {
+	srv := newMockOBSServer("")
+	defer srv.Close()
+
+	eng, prov, _ := setupOBSTestEngine(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	if err := prov.SaveConnectionConfig(ConnectionConfig{Host: srv.Host, Port: srv.Port}, "", false); err != nil {
+		t.Fatalf("SaveConnectionConfig error = %v", err)
+	}
+	if err := prov.Connect(ctx); err != nil {
+		t.Fatalf("Connect error = %v", err)
+	}
+
+	c00 := deck.Coordinates{Row: 0, Col: 0}
+	if _, err := eng.AssignKeypadAction(c00, ActionToggleSource); err != nil {
+		t.Fatalf("AssignKeypadAction error = %v", err)
+	}
+	if err := eng.UpdateKeypadSlot(c00, "Webcam", "", map[string]any{
+		"sceneName":  "Main",
+		"sourceName": "Webcam",
+		"mode":       "hide",
+	}); err != nil {
+		t.Fatalf("UpdateKeypadSlot error = %v", err)
+	}
+
+	// Race background warmSlotState reads against rapid show -> hide mutations.
+	for range 10 {
+		go prov.warmSlotState(ActionToggleSource, map[string]any{
+			"sceneName":  "Main",
+			"sourceName": "Webcam",
+		})
+		if err := prov.Dispatch(ctx, plugin.ActionEvent{
+			Type:       plugin.EventKeyDown,
+			Context:    "show-ctx",
+			ActionUUID: ActionToggleSource,
+			Settings: map[string]any{
+				"sceneName":  "Main",
+				"sourceName": "Webcam",
+				"mode":       "show",
+			},
+		}); err != nil {
+			t.Fatalf("Dispatch(show) error = %v", err)
+		}
+		if err := prov.Dispatch(ctx, plugin.ActionEvent{
+			Type:       plugin.EventKeyDown,
+			Context:    "hide-ctx",
+			ActionUUID: ActionToggleSource,
+			Settings: map[string]any{
+				"sceneName":  "Main",
+				"sourceName": "Webcam",
+				"mode":       "hide",
+			},
+		}); err != nil {
+			t.Fatalf("Dispatch(hide) error = %v", err)
+		}
+	}
+
+	time.Sleep(80 * time.Millisecond)
+	vis := eng.Snapshot().Slots["0,0"].Visual
+	if vis.Subtitle != "HIDDEN" || vis.State != 0 {
+		t.Fatalf("expected HIDDEN (State 0) to remain intact after background warmSlotState, got (%q, %d)", vis.Subtitle, vis.State)
+	}
+}
