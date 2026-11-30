@@ -16,6 +16,10 @@
 - **Pop-Out Pad ↔ LAN Web / Android Touch Deck Visual Parity (`internal/ui`, `internal/webdeck`)**:
   - Unified Pop-Out Pad and LAN Web / Android Touch Deck around matching `1:1` square glowing keypad tiles, rounded Obsidian stage & encoder dial cards, semantic dial push labels (`Mute`, `100%`, `Reset`, `Push`), and crisp SVG tile rendering.
 
+### Fixed
+- **OBS Studio Source Visibility Hydration Race**:
+  - Guarded asynchronous `refreshSceneItems` (`GetSceneItemList`) updates in `pkg/builtin/obs` with connection epoch tracking and per-source mutation sequence counters so background `warmSlotState` reads cannot overwrite newer `SetSceneItemEnabled` toggles or live `SceneItemEnableStateChanged` events.
+
 ## v0.1.4 — 2026-11-27
 
 ### Changed
