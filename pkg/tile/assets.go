@@ -1,7 +1,9 @@
 package tile
 
 import (
+	"bytes"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -32,11 +34,9 @@ func ImportImageAsset(assetsDir, srcPath string) (string, error) {
 		}
 	}
 	cleaned := filepath.Clean(rawPath)
-	ext := strings.ToLower(filepath.Ext(cleaned))
-	switch ext {
-	case ".png", ".jpg", ".jpeg", ".svg":
-	default:
-		return "", fmt.Errorf("unsupported image format %q (expected .png, .jpg, .jpeg, or .svg)", ext)
+	ext, err := normalizeImageExt(filepath.Ext(cleaned))
+	if err != nil {
+		return "", err
 	}
 
 	info, err := os.Stat(cleaned)
@@ -62,6 +62,51 @@ func ImportImageAsset(assetsDir, srcPath string) (string, error) {
 	if targetDir == "" {
 		return cleaned, nil
 	}
+	return writeHashedAsset(targetDir, ext, raw)
+}
+
+// ImportImageBytes validates in-memory image bytes (.svg, .png, .jpg, .jpeg) and stores them
+// atomically by SHA-256 content hash inside assetsDir. When assetsDir is empty, it returns a base64 data URI.
+func ImportImageBytes(assetsDir, ext string, raw []byte) (string, error) {
+	normExt, err := normalizeImageExt(ext)
+	if err != nil {
+		return "", err
+	}
+	if len(raw) == 0 {
+		return "", errors.New("image payload is empty")
+	}
+	if len(raw) > maxImportedImageBytes {
+		return "", fmt.Errorf("image payload exceeds 10 MiB limit (%d bytes)", len(raw))
+	}
+	if normExt == ".svg" || looksLikeSVG(raw) {
+		if _, err := renderSVG(raw, defaultTileSize); err != nil {
+			return "", fmt.Errorf("decode SVG payload: %w", err)
+		}
+	} else if _, _, err := image.Decode(bytes.NewReader(raw)); err != nil {
+		return "", fmt.Errorf("decode raster payload: %w", err)
+	}
+
+	targetDir := strings.TrimSpace(assetsDir)
+	if targetDir == "" {
+		return "data:" + contentTypeForExt(normExt) + ";base64," + base64.StdEncoding.EncodeToString(raw), nil
+	}
+	return writeHashedAsset(targetDir, normExt, raw)
+}
+
+func normalizeImageExt(raw string) (string, error) {
+	ext := strings.ToLower(strings.TrimSpace(raw))
+	if ext != "" && !strings.HasPrefix(ext, ".") {
+		ext = "." + ext
+	}
+	switch ext {
+	case ".png", ".jpg", ".jpeg", ".svg":
+		return ext, nil
+	default:
+		return "", fmt.Errorf("unsupported image format %q (expected .png, .jpg, .jpeg, or .svg)", ext)
+	}
+}
+
+func writeHashedAsset(targetDir, ext string, raw []byte) (string, error) {
 	if err := os.MkdirAll(targetDir, 0o755); err != nil {
 		return "", fmt.Errorf("create assets directory %q: %w", targetDir, err)
 	}

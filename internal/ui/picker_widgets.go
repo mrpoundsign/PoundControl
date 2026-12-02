@@ -358,8 +358,10 @@ type imageFieldControl struct {
 	thumb     *canvas.Image
 	thumbBg   *canvas.Rectangle
 	entry     *widget.Entry
+	pickBtn   *widget.Button
 	browseBtn *widget.Button
 	clearBtn  *widget.Button
+	onPick    func()
 }
 
 func newImageFieldControl(
@@ -393,15 +395,34 @@ func newImageFieldControl(
 		c.refreshThumbnail()
 	}
 
+	c.pickBtn = widget.NewButton("Pick...", func() {
+		if c.onPick != nil {
+			c.onPick()
+		}
+	})
+	c.pickBtn.Hide()
 	c.browseBtn = widget.NewButton("Browse", c.openFileDialog)
 	c.clearBtn = widget.NewButton("Clear", func() {
 		c.SetValue("")
 	})
 
-	btnBox := container.NewHBox(c.browseBtn, c.clearBtn)
+	btnBox := container.NewHBox(c.pickBtn, c.browseBtn, c.clearBtn)
 	c.root = container.NewBorder(nil, nil, previewBox, btnBox, c.entry)
 	c.SetValue(initialURI)
 	return c
+}
+
+// SetOnPick shows (when fn != nil) or hides the "Pick..." icon library button.
+func (c *imageFieldControl) SetOnPick(fn func()) {
+	c.onPick = fn
+	if c.pickBtn == nil {
+		return
+	}
+	if fn != nil {
+		c.pickBtn.Show()
+	} else {
+		c.pickBtn.Hide()
+	}
 }
 
 func (c *imageFieldControl) Object() fyne.CanvasObject {

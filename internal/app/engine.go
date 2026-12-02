@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"maps"
 	"slices"
 	"strconv"
@@ -25,6 +26,7 @@ type SlotVisual struct {
 	BackgroundColor string         `json:"backgroundColor,omitempty"`
 	BackgroundImage string         `json:"backgroundImage,omitempty"`
 	ImageURI        string         `json:"imageUri,omitempty"`
+	UserIcon        bool           `json:"userIcon,omitempty"`
 	State           int            `json:"state,omitempty"`
 	Feedback        map[string]any `json:"feedback,omitempty"`
 	Flash           string         `json:"flash,omitempty"`
@@ -465,12 +467,16 @@ func (e *Engine) renderSlotLocked(slot *deck.SlotConfig) RenderedSlot {
 			}
 			vis.State = live.vis.State
 		}
+		if cp.Icon != "" && (cp.OverridePluginIcon || vis.ImageURI == "") {
+			vis.ImageURI = cp.Icon
+			vis.UserIcon = true
+		}
 		if vis.ImageURI == "" && descPtr != nil && descPtr.DefaultImage != "" {
 			vis.ImageURI = descPtr.DefaultImage
 		}
 		if cp.HideTitle {
 			vis.Title = ""
-		} else if descPtr != nil && descPtr.HideTitle && (!hasLive || !live.hasTitle) && vis.ImageURI != "" &&
+		} else if descPtr != nil && descPtr.HideTitle && !vis.UserIcon && (!hasLive || !live.hasTitle) && vis.ImageURI != "" &&
 			(cp.Title == descPtr.DefaultTitle || cp.Title == descPtr.Name) {
 			vis.Title = ""
 		}
@@ -1454,13 +1460,15 @@ func (e *Engine) AssignDialAction(dialIndex int, actionUUID string) (*deck.SlotC
 
 // SlotAppearance describes user-editable visual and trigger metadata for a button or dial slot.
 type SlotAppearance struct {
-	Title           string
-	Color           string
-	BackgroundColor string
-	BackgroundImage string
-	HideTitle       bool
-	SetHotkey       bool
-	Hotkey          string
+	Title              string
+	Color              string
+	BackgroundColor    string
+	BackgroundImage    string
+	Icon               string
+	OverridePluginIcon bool
+	HideTitle          bool
+	SetHotkey          bool
+	Hotkey             string
 }
 
 func applySlotAppearance(slot *deck.SlotConfig, app SlotAppearance, allowHotkey bool) error {
@@ -1480,6 +1488,8 @@ func applySlotAppearance(slot *deck.SlotConfig, app SlotAppearance, allowHotkey 
 		return fmt.Errorf("invalid background color %q (expected #RRGGBB)", app.BackgroundColor)
 	}
 	slot.BackgroundImage = strings.TrimSpace(app.BackgroundImage)
+	slot.Icon = strings.TrimSpace(app.Icon)
+	slot.OverridePluginIcon = app.OverridePluginIcon
 	slot.HideTitle = app.HideTitle
 	if allowHotkey && app.SetHotkey {
 		slot.Hotkey = strings.TrimSpace(app.Hotkey)
@@ -1514,13 +1524,15 @@ func (e *Engine) updateKeypadSlotInternal(
 ) error {
 	return e.updateKeypadSlotWith(c, "Edit slot", func(slot *deck.SlotConfig) error {
 		return applySlotAppearance(slot, SlotAppearance{
-			Title:           title,
-			Color:           color,
-			BackgroundColor: slot.BackgroundColor,
-			BackgroundImage: slot.BackgroundImage,
-			HideTitle:       slot.HideTitle,
-			SetHotkey:       setHotkey,
-			Hotkey:          hotkeyStr,
+			Title:              title,
+			Color:              color,
+			BackgroundColor:    slot.BackgroundColor,
+			BackgroundImage:    slot.BackgroundImage,
+			Icon:               slot.Icon,
+			OverridePluginIcon: slot.OverridePluginIcon,
+			HideTitle:          slot.HideTitle,
+			SetHotkey:          setHotkey,
+			Hotkey:             hotkeyStr,
 		}, true)
 	}, settings)
 }
@@ -1582,11 +1594,13 @@ func (e *Engine) updateKeypadSlotWith(
 func (e *Engine) UpdateDialSlot(dialIndex int, title, color string, settings map[string]any) error {
 	return e.updateDialSlotWith(dialIndex, "Edit dial", func(slot *deck.SlotConfig) error {
 		return applySlotAppearance(slot, SlotAppearance{
-			Title:           title,
-			Color:           color,
-			BackgroundColor: slot.BackgroundColor,
-			BackgroundImage: slot.BackgroundImage,
-			HideTitle:       slot.HideTitle,
+			Title:              title,
+			Color:              color,
+			BackgroundColor:    slot.BackgroundColor,
+			BackgroundImage:    slot.BackgroundImage,
+			Icon:               slot.Icon,
+			OverridePluginIcon: slot.OverridePluginIcon,
+			HideTitle:          slot.HideTitle,
 		}, false)
 	}, settings)
 }
@@ -3590,12 +3604,14 @@ func (h *engineHost) SaveGlobalSettings(pluginUUID string, settings map[string]a
 }
 
 func (h *engineHost) Log(pluginUUID, message string) {
+	line := fmt.Sprintf("[%s] %s", pluginUUID, message)
 	h.eng.mu.Lock()
-	h.eng.logs = append(h.eng.logs, fmt.Sprintf("[%s] %s", pluginUUID, message))
+	h.eng.logs = append(h.eng.logs, line)
 	if len(h.eng.logs) > 200 {
 		h.eng.logs = h.eng.logs[len(h.eng.logs)-200:]
 	}
 	h.eng.mu.Unlock()
+	log.Printf("[Plugin:%s] %s", pluginUUID, message)
 }
 
 func (h *engineHost) Deck() plugin.DeckControl {

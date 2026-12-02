@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -283,5 +284,116 @@ func TestBuiltInIconSVGsDecodeCleanly(t *testing.T) {
 		if nonTransparent < 20 {
 			t.Fatalf("%s rendered only %d non-transparent pixels", tc.name, nonTransparent)
 		}
+	}
+}
+
+func TestTintSVGAndImportImageBytes(t *testing.T) {
+	strokeSVG := []byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 12h16"/></svg>`)
+	tintedStroke := TintSVG(strokeSVG, "#38bdf8")
+	if !strings.Contains(string(tintedStroke), `stroke="#38BDF8"`) || !strings.Contains(string(tintedStroke), `fill="none"`) {
+		t.Fatalf("expected stroke=#38BDF8 with fill=none preserved, got %s", tintedStroke)
+	}
+
+	fillSVG := []byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="CURRENTCOLOR"><rect x="4" y="4" width="16" height="16"/></svg>`)
+	tintedFill := TintSVG(fillSVG, "0f0")
+	if !strings.Contains(string(tintedFill), `fill="#00FF00"`) {
+		t.Fatalf("expected 3-digit hex expansion to #00FF00, got %s", tintedFill)
+	}
+
+	noAttrSVG := []byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16"/></svg>`)
+	injected := TintSVG(noAttrSVG, "#EF4444")
+	if !strings.Contains(string(injected), `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="#EF4444">`) {
+		t.Fatalf("expected root fill injection on attr-less svg, got %s", injected)
+	}
+
+	// Untinted currentColor renders visibly in white (#FFFFFF) via DecodeImage.
+	uri := "data:image/svg+xml;base64," + base64.StdEncoding.EncodeToString(fillSVG)
+	img, err := DecodeImage(uri, 48)
+	if err != nil {
+		t.Fatalf("DecodeImage(currentColor) error = %v", err)
+	}
+	r, g, b, a := img.At(24, 24).RGBA()
+	if a == 0 || uint8(r>>8) < 240 || uint8(g>>8) < 240 || uint8(b>>8) < 240 {
+		t.Fatalf("expected white fallback pixel for untinted currentColor SVG, got rgba=(%d,%d,%d,%d)", r>>8, g>>8, b>>8, a>>8)
+	}
+
+	// ImportImageBytes deduplicates on disk and returns data URI when assetsDir is empty.
+	assetsDir := filepath.Join(t.TempDir(), "assets")
+	p1, err := ImportImageBytes(assetsDir, ".svg", tintedFill)
+	if err != nil {
+		t.Fatalf("ImportImageBytes(disk) error = %v", err)
+	}
+	p2, err := ImportImageBytes(assetsDir, "svg", tintedFill)
+	if err != nil {
+		t.Fatalf("ImportImageBytes(disk dup) error = %v", err)
+	}
+	if p1 != p2 {
+		t.Fatalf("expected deduplicated asset path %q == %q", p1, p2)
+	}
+	dataURI, err := ImportImageBytes("", ".svg", tintedFill)
+	if err != nil {
+		t.Fatalf("ImportImageBytes(memory) error = %v", err)
+	}
+	if !strings.HasPrefix(dataURI, "data:image/svg+xml;base64,") {
+		t.Fatalf("expected data:image/svg+xml;base64 URI, got %q", dataURI)
+	}
+}
+
+func TestDecodeCuratedPackSVGPatterns(t *testing.T) {
+	cases := []struct {
+		name string
+		svg  string
+	}{
+		{
+			name: "lucide stroke currentColor",
+			svg:  `<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12h20"/></svg>`,
+		},
+		{
+			name: "tabler leading comment",
+			svg:  "<!--\ntags: [mic, mute]\ncategory: Media\n-->\n<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\"><path d=\"M3 3l18 18\"/></svg>",
+		},
+		{
+			name: "phosphor duotone opacity",
+			svg:  `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" fill="currentColor"><rect x="32" y="32" width="192" height="192" opacity="0.2"/><path d="M40 128h176v16H40z"/></svg>`,
+		},
+		{
+			name: "simple icons fill currentColor",
+			svg:  `<svg role="img" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg" fill="currentColor"><title>Test</title><rect x="2" y="2" width="20" height="20"/></svg>`,
+		},
+		{
+			name: "material symbols negative viewBox",
+			svg:  `<svg xmlns="http://www.w3.org/2000/svg" width="48" height="48" viewBox="0 -960 960 960" fill="currentColor"><path d="M160-640h640v320H160z"/></svg>`,
+		},
+		{
+			name: "game-icons 512x512",
+			svg:  `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><path fill="currentColor" d="M64 64h384v384H64z"/></svg>`,
+		},
+		{
+			name: "fluent emoji multi-color",
+			svg:  `<svg width="32" height="32" viewBox="0 0 32 32" fill="none" xmlns="http://www.w3.org/2000/svg"><circle cx="16" cy="16" r="12" fill="#FFB02E"/><circle cx="16" cy="16" r="6" fill="#FFFFFF"/></svg>`,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			uri := "data:image/svg+xml;base64," + base64.StdEncoding.EncodeToString([]byte(tc.svg))
+			img, err := DecodeImage(uri, 64)
+			if err != nil {
+				t.Fatalf("DecodeImage(%s) error = %v", tc.name, err)
+			}
+			b := img.Bounds()
+			nonZero := 0
+			for y := b.Min.Y; y < b.Max.Y; y++ {
+				for x := b.Min.X; x < b.Max.X; x++ {
+					_, _, _, a := img.At(x, y).RGBA()
+					if a > 0 {
+						nonZero++
+					}
+				}
+			}
+			if nonZero == 0 {
+				t.Fatalf("expected non-transparent pixels for %s", tc.name)
+			}
+		})
 	}
 }

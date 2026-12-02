@@ -161,6 +161,7 @@ func buildClientSnapshot(snap app.Snapshot, mapImage func(string) string) Client
 			Sublabel:           resolveSlotSublabel(r),
 			FullBleedArt: r.Action != nil &&
 				r.Action.Provider == plugin.ProviderStreamDeck &&
+				!r.Visual.UserIcon &&
 				strings.TrimSpace(r.Visual.ImageURI) != "" &&
 				strings.TrimSpace(r.Visual.Title) == "" &&
 				strings.TrimSpace(r.Visual.Subtitle) == "",

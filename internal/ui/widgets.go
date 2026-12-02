@@ -187,6 +187,7 @@ func (t *deckTileWidget) ApplySlot(rendered *app.RenderedSlot, selected bool) {
 		t.autoBack = rendered.AutoBack
 		t.fullBleedArt = rendered.Action != nil &&
 			rendered.Action.Provider == plugin.ProviderStreamDeck &&
+			!rendered.Visual.UserIcon &&
 			uri != "" &&
 			strings.TrimSpace(t.title) == "" &&
 			strings.TrimSpace(t.subtitle) == ""

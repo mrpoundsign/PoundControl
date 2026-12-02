@@ -37,9 +37,14 @@ var (
 	regularFont *opentype.Font
 	boldFont    *opentype.Font
 
-	rectTagRe = regexp.MustCompile(`(?is)<rect\b[^>]*>`)
-	rectRxRe  = regexp.MustCompile(`(?is)\brx\s*=\s*(?:"([^"]*)"|'([^']*)')`)
-	rectRyRe  = regexp.MustCompile(`(?is)\bry\s*=\s*(?:"([^"]*)"|'([^']*)')`)
+	rectTagRe       = regexp.MustCompile(`(?is)<rect\b[^>]*>`)
+	rectRxRe        = regexp.MustCompile(`(?is)\brx\s*=\s*(?:"([^"]*)"|'([^']*)')`)
+	rectRyRe        = regexp.MustCompile(`(?is)\bry\s*=\s*(?:"([^"]*)"|'([^']*)')`)
+	svgOpenTagRe    = regexp.MustCompile(`(?is)<svg\b[^>]*>`)
+	svgViewBoxAttrRe = regexp.MustCompile(`(?is)\bviewBox\s*=\s*(?:"([^"]*)"|'([^']*)')`)
+	svgFillAttrRe   = regexp.MustCompile(`(?is)\bfill\s*=`)
+	svgStrokeAttrRe = regexp.MustCompile(`(?is)\bstroke\s*=`)
+	currentColorRe  = regexp.MustCompile(`(?i)currentColor`)
 )
 
 func initFonts() {
@@ -265,8 +270,64 @@ func looksLikeSVG(data []byte) bool {
 	return false
 }
 
+// TintSVG resolves CSS currentColor (and omitted default black fills on monochrome root SVGs)
+// to hexColor (#RGB or #RRGGBB). Invalid or empty hexColor returns svgData unchanged.
+func TintSVG(svgData []byte, hexColor string) []byte {
+	normHex, ok := normalizeHexColor(hexColor)
+	if !ok || len(svgData) == 0 {
+		return svgData
+	}
+	if currentColorRe.Match(svgData) {
+		return currentColorRe.ReplaceAll(svgData, []byte(normHex))
+	}
+	loc := svgOpenTagRe.FindIndex(svgData)
+	if loc == nil {
+		return svgData
+	}
+	openTag := svgData[loc[0]:loc[1]]
+	if svgFillAttrRe.Match(openTag) || svgStrokeAttrRe.Match(openTag) {
+		return svgData
+	}
+	attr := fmt.Sprintf(` fill="%s"`, normHex)
+	var out bytes.Buffer
+	out.Grow(len(svgData) + len(attr))
+	out.Write(svgData[:loc[0]])
+	if bytes.HasSuffix(openTag, []byte("/>")) {
+		out.Write(openTag[:len(openTag)-2])
+		out.WriteString(attr)
+		out.WriteString("/>")
+	} else {
+		out.Write(openTag[:len(openTag)-1])
+		out.WriteString(attr)
+		out.WriteByte('>')
+	}
+	out.Write(svgData[loc[1]:])
+	return out.Bytes()
+}
+
+func normalizeHexColor(raw string) (string, bool) {
+	s := strings.TrimPrefix(strings.TrimSpace(raw), "#")
+	switch len(s) {
+	case 3:
+		s = string([]byte{s[0], s[0], s[1], s[1], s[2], s[2]})
+	case 6:
+	default:
+		return "", false
+	}
+	for i := range len(s) {
+		c := s[i]
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') && (c < 'A' || c > 'F') {
+			return "", false
+		}
+	}
+	return "#" + strings.ToUpper(s), true
+}
+
 func renderSVG(svgData []byte, size int) (image.Image, error) {
-	stripped := normalizeRectRadii(stripTextElements(svgData))
+	stripped := normalizeViewBoxOrigin(normalizeRectRadii(stripTextElements(svgData)))
+	if currentColorRe.Match(stripped) {
+		stripped = TintSVG(stripped, "#FFFFFF")
+	}
 	icon, err := oksvg.ReadIconStream(bytes.NewReader(stripped), oksvg.WarnErrorMode)
 	if err != nil {
 		return nil, fmt.Errorf("parse SVG shapes: %w", err)
@@ -294,6 +355,65 @@ func renderSVG(svgData []byte, size int) (image.Image, error) {
 
 	drawSVGTextOverlays(dst, svgData, vbX, vbY, scale, offX, offY)
 	return dst, nil
+}
+
+// normalizeViewBoxOrigin shifts non-zero viewBox origins (such as Material Symbols' "0 -960 960 960")
+// to (0, 0) via an inner <g transform="translate(...)"> wrapper because oksvg does not offset non-zero viewBox x/y.
+func normalizeViewBoxOrigin(src []byte) []byte {
+	loc := svgOpenTagRe.FindIndex(src)
+	if loc == nil {
+		return src
+	}
+	openTag := src[loc[0]:loc[1]]
+	if bytes.HasSuffix(openTag, []byte("/>")) {
+		return src
+	}
+	vbSub := svgViewBoxAttrRe.FindSubmatchIndex(openTag)
+	if vbSub == nil {
+		return src
+	}
+	vbRaw := ""
+	if vbSub[2] >= 0 && vbSub[3] >= 0 {
+		vbRaw = string(openTag[vbSub[2]:vbSub[3]])
+	} else if vbSub[4] >= 0 && vbSub[5] >= 0 {
+		vbRaw = string(openTag[vbSub[4]:vbSub[5]])
+	}
+	fields := strings.Fields(strings.ReplaceAll(vbRaw, ",", " "))
+	if len(fields) != 4 {
+		return src
+	}
+	vbX, err1 := strconv.ParseFloat(fields[0], 64)
+	vbY, err2 := strconv.ParseFloat(fields[1], 64)
+	vbW, err3 := strconv.ParseFloat(fields[2], 64)
+	vbH, err4 := strconv.ParseFloat(fields[3], 64)
+	if err1 != nil || err2 != nil || err3 != nil || err4 != nil || (vbX == 0 && vbY == 0) || vbW <= 0 || vbH <= 0 {
+		return src
+	}
+
+	closeIdx := bytes.LastIndex(bytes.ToLower(src), []byte("</svg>"))
+	if closeIdx < loc[1] {
+		return src
+	}
+
+	newVB := fmt.Sprintf(`viewBox="0 0 %s %s"`, strconv.FormatFloat(vbW, 'f', -1, 64), strconv.FormatFloat(vbH, 'f', -1, 64))
+	tx := strconv.FormatFloat(-vbX, 'f', -1, 64)
+	ty := strconv.FormatFloat(-vbY, 'f', -1, 64)
+
+	var out bytes.Buffer
+	out.Grow(len(src) + 64)
+	out.Write(src[:loc[0]])
+	out.Write(openTag[:vbSub[0]])
+	out.WriteString(newVB)
+	out.Write(openTag[vbSub[1]:])
+	out.WriteString(`<g transform="translate(`)
+	out.WriteString(tx)
+	out.WriteByte(',')
+	out.WriteString(ty)
+	out.WriteString(`)">`)
+	out.Write(src[loc[1]:closeIdx])
+	out.WriteString(`</g>`)
+	out.Write(src[closeIdx:])
+	return out.Bytes()
 }
 
 // normalizeRectRadii mirrors rx <-> ry when a <rect> specifies only one corner radius,

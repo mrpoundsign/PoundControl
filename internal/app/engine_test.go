@@ -1508,3 +1508,202 @@ func TestNewEnginePersistsMigratedLegacyOBSVolumeSettings(t *testing.T) {
 		t.Fatalf("expected stepDb removed from persisted config, got %+v", dialSettings)
 	}
 }
+
+type iconTestProvider struct {
+	mu       sync.Mutex
+	host     plugin.HostAPI
+	manifest plugin.Manifest
+}
+
+func (p *iconTestProvider) Kind() plugin.ProviderKind        { return p.manifest.Provider }
+func (p *iconTestProvider) Name() string                     { return p.manifest.Name }
+func (p *iconTestProvider) Manifests() []plugin.Manifest     { return []plugin.Manifest{p.manifest} }
+func (p *iconTestProvider) Actions() []plugin.ActionDescriptor { return p.manifest.Actions }
+func (p *iconTestProvider) BindHost(host plugin.HostAPI) {
+	p.mu.Lock()
+	p.host = host
+	p.mu.Unlock()
+}
+func (p *iconTestProvider) Dispatch(context.Context, plugin.ActionEvent) error { return nil }
+func (p *iconTestProvider) Close() error                                       { return nil }
+
+func TestSlotIconPrecedenceAndPersistence(t *testing.T) {
+	reg := plugin.NewRegistry()
+	const pluginUUID = "com.test.iconprecedence"
+	const actionUUID = pluginUUID + ".action"
+	const defaultImg = "data:image/svg+xml;base64,ZGVmYXVsdA=="
+	const userIcon = "data:image/svg+xml;base64,dXNlcg=="
+	const liveImg = "data:image/svg+xml;base64,bGl2ZQ=="
+
+	prov := &iconTestProvider{
+		manifest: plugin.Manifest{
+			UUID:     pluginUUID,
+			Name:     "Icon Test",
+			Provider: plugin.ProviderBuiltin,
+			Actions: []plugin.ActionDescriptor{
+				{
+					UUID:         actionUUID,
+					PluginUUID:   pluginUUID,
+					Name:         "Icon Action",
+					DefaultImage: defaultImg,
+					Controllers:  []deck.ControllerType{deck.ControllerKeypad},
+					Provider:     plugin.ProviderBuiltin,
+				},
+			},
+		},
+	}
+	if err := reg.RegisterProvider(prov); err != nil {
+		t.Fatalf("RegisterProvider() error = %v", err)
+	}
+
+	store := deck.NewMemoryStore(deck.DefaultConfig())
+	eng, err := NewEngine(store, reg)
+	if err != nil {
+		t.Fatalf("NewEngine() error = %v", err)
+	}
+	defer func() { _ = eng.Close() }()
+
+	c := deck.Coordinates{Row: 0, Col: 0}
+	assigned, err := eng.AssignKeypadAction(c, actionUUID)
+	if err != nil {
+		t.Fatalf("AssignKeypadAction() error = %v", err)
+	}
+
+	// 1. DefaultImage renders initially.
+	if got := eng.Snapshot().Slots[c.SlotKey()].Visual.ImageURI; got != defaultImg {
+		t.Fatalf("initial ImageURI = %q, want %q", got, defaultImg)
+	}
+
+	// 2. User-selected Icon overrides DefaultImage and persists across reload.
+	if err := eng.UpdateKeypadSlotAppearance(c, SlotAppearance{
+		Title: "Custom",
+		Icon:  userIcon,
+	}, nil); err != nil {
+		t.Fatalf("UpdateKeypadSlotAppearance(icon) error = %v", err)
+	}
+	if got := eng.Snapshot().Slots[c.SlotKey()].Visual.ImageURI; got != userIcon {
+		t.Fatalf("ImageURI with custom Icon = %q, want %q", got, userIcon)
+	}
+	reloaded, err := store.Load()
+	if err != nil {
+		t.Fatalf("store.Load() error = %v", err)
+	}
+	savedSlot := reloaded.Profiles[0].Pages[0].Slots[c.SlotKey()]
+	if savedSlot == nil || savedSlot.Icon != userIcon || savedSlot.OverridePluginIcon {
+		t.Fatalf("unexpected persisted slot config: %+v", savedSlot)
+	}
+
+	// 3. Dynamic plugin UpdateVisual wins when OverridePluginIcon is false.
+	prov.mu.Lock()
+	host := prov.host
+	prov.mu.Unlock()
+	liveVal := liveImg
+	host.UpdateVisual(assigned.Context, plugin.VisualPatch{ImageURI: &liveVal})
+	if got := eng.Snapshot().Slots[c.SlotKey()].Visual.ImageURI; got != liveImg {
+		t.Fatalf("expected dynamic liveImg %q to win when OverridePluginIcon=false, got %q", liveImg, got)
+	}
+
+	// 4. User Icon wins over dynamic SetImage when OverridePluginIcon is true.
+	if err := eng.UpdateKeypadSlotAppearance(c, SlotAppearance{
+		Title:              "Custom",
+		Icon:               userIcon,
+		OverridePluginIcon: true,
+	}, nil); err != nil {
+		t.Fatalf("UpdateKeypadSlotAppearance(override) error = %v", err)
+	}
+	if got := eng.Snapshot().Slots[c.SlotKey()].Visual.ImageURI; got != userIcon {
+		t.Fatalf("expected userIcon %q to win when OverridePluginIcon=true, got %q", userIcon, got)
+	}
+}
+
+func TestUserIconPreservesPluginDefaultTitleWhenHideTitleSet(t *testing.T) {
+	reg := plugin.NewRegistry()
+	const pluginUUID = "com.test.hideTitleUserIcon"
+	const actionUUID = pluginUUID + ".action"
+	const defaultImg = "data:image/svg+xml;base64,ZGVmYXVsdA=="
+	const liveImg = "data:image/svg+xml;base64,bGl2ZQ=="
+	const userIcon = "data:image/svg+xml;base64,dXNlcg=="
+
+	prov := &iconTestProvider{
+		manifest: plugin.Manifest{
+			UUID:     pluginUUID,
+			Name:     "Bot Plugin",
+			Provider: plugin.ProviderWasm,
+			Actions: []plugin.ActionDescriptor{
+				{
+					UUID:         actionUUID,
+					PluginUUID:   pluginUUID,
+					Name:         "Bot Action",
+					DefaultTitle: "Bot Trigger",
+					DefaultImage: defaultImg,
+					HideTitle:    true,
+					Controllers:  []deck.ControllerType{deck.ControllerKeypad},
+					Provider:     plugin.ProviderWasm,
+				},
+			},
+		},
+	}
+	if err := reg.RegisterProvider(prov); err != nil {
+		t.Fatalf("RegisterProvider() error = %v", err)
+	}
+
+	eng, err := NewEngine(deck.NewMemoryStore(deck.DefaultConfig()), reg)
+	if err != nil {
+		t.Fatalf("NewEngine() error = %v", err)
+	}
+	defer func() { _ = eng.Close() }()
+
+	c := deck.Coordinates{Row: 0, Col: 0}
+	assigned, err := eng.AssignKeypadAction(c, actionUUID)
+	if err != nil {
+		t.Fatalf("AssignKeypadAction() error = %v", err)
+	}
+
+	prov.mu.Lock()
+	host := prov.host
+	prov.mu.Unlock()
+	liveVal := liveImg
+	host.UpdateVisual(assigned.Context, plugin.VisualPatch{ImageURI: &liveVal})
+
+	// 1. Plugin live artwork + HideTitle=true with default title hides the title and clears UserIcon.
+	vis := eng.Snapshot().Slots[c.SlotKey()].Visual
+	if vis.UserIcon {
+		t.Fatalf("expected Visual.UserIcon=false for plugin live artwork, got true")
+	}
+	if vis.Title != "" {
+		t.Fatalf("expected plugin artwork with HideTitle=true to hide default title, got %q", vis.Title)
+	}
+
+	// 2. Overriding the plugin icon with a custom Icon preserves the default title and sets UserIcon.
+	if err := eng.UpdateKeypadSlotAppearance(c, SlotAppearance{
+		Title:              assigned.Title,
+		Icon:               userIcon,
+		OverridePluginIcon: true,
+	}, nil); err != nil {
+		t.Fatalf("UpdateKeypadSlotAppearance(override) error = %v", err)
+	}
+	vis = eng.Snapshot().Slots[c.SlotKey()].Visual
+	if !vis.UserIcon {
+		t.Fatalf("expected Visual.UserIcon=true when custom Icon overrides live image")
+	}
+	if vis.ImageURI != userIcon {
+		t.Fatalf("expected Visual.ImageURI=%q, got %q", userIcon, vis.ImageURI)
+	}
+	if vis.Title != "Bot Trigger" {
+		t.Fatalf("expected default title %q to remain visible with custom Icon, got %q", "Bot Trigger", vis.Title)
+	}
+
+	// 3. Explicit SlotConfig.HideTitle still hides the title even with custom Icon.
+	if err := eng.UpdateKeypadSlotAppearance(c, SlotAppearance{
+		Title:              assigned.Title,
+		Icon:               userIcon,
+		OverridePluginIcon: true,
+		HideTitle:          true,
+	}, nil); err != nil {
+		t.Fatalf("UpdateKeypadSlotAppearance(hideTitle) error = %v", err)
+	}
+	vis = eng.Snapshot().Slots[c.SlotKey()].Visual
+	if vis.Title != "" {
+		t.Fatalf("expected explicit HideTitle=true to hide title, got %q", vis.Title)
+	}
+}

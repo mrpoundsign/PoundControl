@@ -54,11 +54,14 @@ type HostConfig struct {
 
 // Options configures a WebAssembly plugin Provider.
 type Options struct {
-	DefaultPluginsDir string
-	HTTPClient        *http.Client
-	CallTimeout       time.Duration
-	OnStatusChange    func()
-	OnActionsChanged  func()
+	DefaultPluginsDir   string
+	HTTPClient          *http.Client
+	CallTimeout         time.Duration
+	DisableAutoRestart  bool
+	RestartBackoffs     []time.Duration
+	RestartHealthyReset time.Duration
+	OnStatusChange      func()
+	OnActionsChanged    func()
 }
 
 type timerHandle struct {
@@ -123,6 +126,11 @@ type Provider struct {
 	actionToPlugin map[string]string        // action UUID -> instance key
 	manifests      []plugin.Manifest
 	actions        []plugin.ActionDescriptor
+
+	restartMu       sync.Mutex
+	restartCancels  map[string]context.CancelFunc
+	restartAttempts map[string]int
+	lastStartAt     map[string]time.Time
 }
 
 var (
@@ -142,11 +150,14 @@ func NewProvider(opts Options) *Provider {
 		timeout = defaultCallTimeout
 	}
 	return &Provider{
-		opts:           opts,
-		httpClient:     httpCli,
-		callTimeout:    timeout,
-		instances:      make(map[string]*wasmInstance),
-		actionToPlugin: make(map[string]string),
+		opts:            opts,
+		httpClient:      httpCli,
+		callTimeout:     timeout,
+		instances:       make(map[string]*wasmInstance),
+		actionToPlugin:  make(map[string]string),
+		restartCancels:  make(map[string]context.CancelFunc),
+		restartAttempts: make(map[string]int),
+		lastStartAt:     make(map[string]time.Time),
 	}
 }
 
@@ -329,6 +340,15 @@ func (p *Provider) reloadLocked() error {
 	cb := p.opts.OnStatusChange
 	p.mu.Unlock()
 
+	now := time.Now()
+	p.restartMu.Lock()
+	for key, inst := range newInstances {
+		if st, _ := inst.snapshotState(); st == StatusRunning {
+			p.lastStartAt[key] = now
+		}
+	}
+	p.restartMu.Unlock()
+
 	if cb != nil {
 		cb()
 	}
@@ -437,8 +457,14 @@ func (p *Provider) Dispatch(ctx context.Context, ev plugin.ActionEvent) error {
 		return err
 	}
 
-	_, err = inst.callWithBytesCtx(ctx, inst.eventFn, raw)
-	return err
+	rc, err := inst.callWithBytesCtx(ctx, inst.eventFn, raw)
+	if err != nil {
+		return err
+	}
+	if rc != 0 {
+		return fmt.Errorf("wasmplugin: action %q failed (code %d)", ev.ActionUUID, rc)
+	}
+	return nil
 }
 
 // OnGlobalSettingsChanged implements plugin.GlobalSettingsListener by invoking the optional
@@ -529,6 +555,8 @@ func (p *Provider) Close() error {
 }
 
 func (p *Provider) stopAllInstances() {
+	p.cancelAllRestarts(true)
+
 	p.mu.Lock()
 	old := p.instances
 	p.instances = make(map[string]*wasmInstance)
@@ -540,6 +568,157 @@ func (p *Provider) stopAllInstances() {
 	for _, inst := range old {
 		inst.closeInstance()
 	}
+}
+
+func (p *Provider) cancelAllRestarts(resetAttempts bool) {
+	p.restartMu.Lock()
+	for key, cancel := range p.restartCancels {
+		if cancel != nil {
+			cancel()
+		}
+		delete(p.restartCancels, key)
+	}
+	if resetAttempts {
+		clear(p.restartAttempts)
+		clear(p.lastStartAt)
+	}
+	p.restartMu.Unlock()
+}
+
+func (p *Provider) restartBackoffSchedule() []time.Duration {
+	if len(p.opts.RestartBackoffs) > 0 {
+		return p.opts.RestartBackoffs
+	}
+	return defaultRestartBackoffs
+}
+
+func (p *Provider) healthyResetWindow() time.Duration {
+	if p.opts.RestartHealthyReset > 0 {
+		return p.opts.RestartHealthyReset
+	}
+	return defaultHealthyRestartReset
+}
+
+func (p *Provider) logHost(pluginUUID, msg string) {
+	p.mu.RLock()
+	host := p.host
+	p.mu.RUnlock()
+	if host != nil {
+		host.Log(pluginUUID, msg)
+	}
+}
+
+func (p *Provider) scheduleRestart(key, path string, failedInst *wasmInstance) {
+	if p == nil || p.opts.DisableAutoRestart || key == "" || path == "" || failedInst == nil {
+		return
+	}
+	backoffs := p.restartBackoffSchedule()
+	if len(backoffs) == 0 {
+		return
+	}
+
+	p.mu.RLock()
+	closed := p.closed
+	cur := p.instances[key]
+	p.mu.RUnlock()
+	if closed || cur != failedInst {
+		return
+	}
+
+	healthyReset := p.healthyResetWindow()
+	p.restartMu.Lock()
+	if prev := p.restartCancels[key]; prev != nil {
+		prev()
+		delete(p.restartCancels, key)
+	}
+	if started := p.lastStartAt[key]; !started.IsZero() && time.Since(started) >= healthyReset {
+		p.restartAttempts[key] = 0
+	}
+	attempt := p.restartAttempts[key]
+	if attempt >= len(backoffs) {
+		p.restartMu.Unlock()
+		p.logHost(key, "auto-restart limit reached; reload plugins manually to retry")
+		return
+	}
+	delay := max(backoffs[attempt], 10*time.Millisecond)
+	p.restartAttempts[key] = attempt + 1
+	rCtx, rCancel := context.WithCancel(context.Background())
+	p.restartCancels[key] = rCancel
+	p.restartMu.Unlock()
+
+	p.logHost(key, fmt.Sprintf("scheduling auto-restart in %s (attempt %d/%d)", delay, attempt+1, len(backoffs)))
+
+	go func() {
+		timer := time.NewTimer(delay)
+		defer timer.Stop()
+		select {
+		case <-rCtx.Done():
+			return
+		case <-timer.C:
+			p.restartInstance(key, path, failedInst)
+		}
+	}()
+}
+
+func (p *Provider) restartInstance(key, path string, failedInst *wasmInstance) {
+	p.reloadMu.Lock()
+	defer p.reloadMu.Unlock()
+
+	p.restartMu.Lock()
+	delete(p.restartCancels, key)
+	p.restartMu.Unlock()
+
+	p.mu.RLock()
+	closed := p.closed
+	cur := p.instances[key]
+	p.mu.RUnlock()
+	if closed || cur != failedInst {
+		return
+	}
+
+	p.logHost(key, "restarting failed WebAssembly plugin")
+	failedInst.closeInstance()
+
+	newInst := p.loadInstance(path)
+
+	p.mu.Lock()
+	if p.closed || p.instances[key] != failedInst {
+		p.mu.Unlock()
+		newInst.closeInstance()
+		return
+	}
+	p.instances[key] = newInst
+	p.rebuildCatalogLocked()
+	statusCB := p.opts.OnStatusChange
+	actionsCB := p.opts.OnActionsChanged
+	p.mu.Unlock()
+
+	if st, _ := newInst.snapshotState(); st == StatusRunning {
+		p.restartMu.Lock()
+		p.lastStartAt[key] = time.Now()
+		p.restartMu.Unlock()
+		p.logHost(key, "WebAssembly plugin restarted successfully")
+	}
+
+	if statusCB != nil {
+		go statusCB()
+	}
+	if actionsCB != nil {
+		go actionsCB()
+	}
+
+	if st, _ := newInst.snapshotState(); st == StatusRunning {
+		if newInst.startFn != nil {
+			go func(in *wasmInstance) {
+				if _, err := in.callNoArgsTimeout(in.startFn, p.callTimeout); err != nil {
+					p.logHost(in.manifest.UUID, "pc_on_start error after restart: "+err.Error())
+				}
+			}(newInst)
+		}
+		return
+	}
+
+	p.scheduleRestart(key, path, newInst)
 }
 
 func (p *Provider) loadInstance(path string) *wasmInstance {
@@ -871,6 +1050,17 @@ func (p *Provider) executeSandboxedHTTP(ctx context.Context, allowedHosts []stri
 	if req.TimeoutMs > 0 {
 		timeout = min(time.Duration(req.TimeoutMs)*time.Millisecond, maxHTTPTimeout)
 	}
+	if deadline, ok := ctx.Deadline(); ok {
+		remaining := time.Until(deadline)
+		if remaining > 0 {
+			headroom := min(httpCallHeadroom, remaining/4)
+			effective := max(remaining-headroom, minEffectiveHTTPTimeout)
+			if remaining < minEffectiveHTTPTimeout {
+				effective = max(remaining/2, time.Millisecond)
+			}
+			timeout = min(timeout, effective)
+		}
+	}
 	reqCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
@@ -1037,8 +1227,14 @@ func (inst *wasmInstance) callNoArgsTimeout(fn api.Function, timeout time.Durati
 func (inst *wasmInstance) failLocked(msg string) {
 	inst.setState(StatusError, msg)
 	inst.stopTimers()
-	if inst.provider != nil && inst.provider.opts.OnStatusChange != nil {
-		go inst.provider.opts.OnStatusChange()
+	if inst.provider != nil {
+		if pid := inst.manifest.UUID; pid != "" {
+			inst.provider.logHost(pid, "wasm plugin failed: "+msg)
+			inst.provider.scheduleRestart(pid, inst.path, inst)
+		}
+		if inst.provider.opts.OnStatusChange != nil {
+			go inst.provider.opts.OnStatusChange()
+		}
 	}
 }
 

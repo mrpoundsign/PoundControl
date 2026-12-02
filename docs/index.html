@@ -39,6 +39,7 @@
               <a href="index.html" aria-current="page">Overview &amp; Features</a>
               <ul class="sidebar-subnav" aria-label="On this page">
                 <li><a href="#studio">Desktop Studio &amp; Virtual Deck</a></li>
+                <li><a href="#icon-packs">SVG Icon Packs &amp; Picker</a></li>
                 <li><a href="#multi-action">Multi-Action Sequences</a></li>
                 <li><a href="#touch-decks">LAN, Android &amp; Wear OS Decks</a></li>
                 <li><a href="#built-in">Built-In Plugins</a></li>
@@ -58,6 +59,7 @@
             <li><a href="https://github.com/mrpoundsign/PoundControl/releases/latest">GitHub Releases</a></li>
             <li><a href="https://github.com/mrpoundsign/PoundControl">Source Code (AGPL-3.0)</a></li>
             <li><a href="https://github.com/mrpoundsign/PoundControl/blob/main/docs/WASM_PLUGIN_ABI.md">ABI Spec (Markdown)</a></li>
+            <li><a href="https://github.com/mrpoundsign/PoundControl/blob/main/docs/ICON_PACKS.md">Icon Packs Spec (Markdown)</a></li>
             <li><a href="https://mrpoundsign.com/">mrpoundsign.com</a></li>
             <li><a href="https://mrpoundsign.com/TownCrier/">TownCrier</a></li>
             <li><a href="https://mrpoundsign.com/Hearsay/">Hearsay</a></li>
@@ -116,6 +118,32 @@
             <figure class="media-card">
               <img src="screenshots/settings-general.png" alt="PoundControl Settings General tab showing application info, update checks, and Custom Color Palette" width="1280" height="860" loading="lazy">
               <figcaption>Settings &rarr; General: version checks, Pop-Out Pad launcher, and Custom Color Palette editor.</figcaption>
+            </figure>
+          </div>
+        </section>
+
+        <section id="icon-packs" class="doc-section" tabindex="-1">
+          <h2>SVG Icon Packs, Searchable Picker &amp; Pack Creator</h2>
+          <p>
+            Customize any keypad button with crisp, scalable SVG artwork without needing external image editors. Browse curated license-compatible icon packs, import community or Elgato <code>.streamDeckIconPack</code> archives, or package your own distributable <code>.pciconpack</code> libraries.
+          </p>
+          <ul>
+            <li><strong>Tag-Ranked Icon Picker &amp; Dynamic Tinting:</strong> Search across icon names, categories, and tags (e.g. <code>mute</code>, <code>stream</code>, <code>discord</code>), recolor monochrome SVGs using your saved palette, or keep original brand/emoji colors.</li>
+            <li><strong>Curated Catalog &amp; Local Import:</strong> Install CC0, MIT, ISC, Apache-2.0, and CC-BY packs from <code>PoundControl-Plugins</code> with SHA-256 verification and visible license attribution, or import local <code>.pciconpack</code>, <code>.zip</code>, <code>.streamDeckIconPack</code>, and raw icon folders.</li>
+            <li><strong>Create &amp; Distribute Your Own Packs:</strong> Scan any folder of <code>.svg</code> / <code>.png</code> files, edit display names, categories, and search tags, bundle a <code>LICENSE</code>, and export a portable <code>.pciconpack</code> archive.</li>
+          </ul>
+          <figure class="media-card">
+            <img src="screenshots/icon-picker-dialog.png" alt="PoundControl Pick Button Icon dialog showing tag search, pack and category filters, custom Sky Blue SVG tinting, and license attribution footer" width="1280" height="860" loading="lazy">
+            <figcaption>Searchable Icon Picker: tag &amp; category filters, dynamic Sky Blue SVG tinting, and license attribution.</figcaption>
+          </figure>
+          <div class="media-grid">
+            <figure class="media-card">
+              <img src="screenshots/settings-icon-packs.png" alt="PoundControl Settings Icon Packs tab showing the curated online catalog with licenses, icon counts, and one-click Install/Uninstall buttons" width="1280" height="860" loading="lazy">
+              <figcaption>Settings &rarr; Icon Packs: SHA-256 verified curated catalog alongside installed pack management.</figcaption>
+            </figure>
+            <figure class="media-card">
+              <img src="screenshots/create-icon-pack-dialog.png" alt="PoundControl Create and Export Icon Pack dialog showing scanned SVG folder, per-icon category and search tag editing, and .pciconpack export" width="1280" height="860" loading="lazy">
+              <figcaption>Pack Creator &amp; Exporter: scan a folder, customize search tags, and export a <code>.pciconpack</code> archive.</figcaption>
             </figure>
           </div>
         </section>

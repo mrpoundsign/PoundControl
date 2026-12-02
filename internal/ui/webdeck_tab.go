@@ -25,6 +25,9 @@ const (
 	followStudioOption = "Follow Studio"
 )
 
+// webDeckNow returns the current time; tests may swap it for deterministic countdown captures.
+var webDeckNow = time.Now
+
 // WebDeckController defines the LAN Web Touch Deck server operations exposed to Studio UI surfaces.
 type WebDeckController interface {
 	Config() webdeck.Config
@@ -274,7 +277,7 @@ func buildWebDeckSettingsTab(engine *app.Engine, ctrl WebDeckController, onStatu
 			expiryLbl.SetText("")
 			return
 		}
-		rem := time.Until(pairExpAt)
+		rem := pairExpAt.Sub(webDeckNow())
 		if rem <= 0 {
 			expiryLbl.SetText("Expires in 0:00")
 			return

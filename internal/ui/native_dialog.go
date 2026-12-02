@@ -23,10 +23,12 @@ type fileDialogFilter struct {
 }
 
 type fileDialogRequest struct {
-	Title       string
-	InitialPath string
-	Directory   bool
-	Filters     []fileDialogFilter
+	Title           string
+	InitialPath     string
+	DefaultFilename string
+	Directory       bool
+	Save            bool
+	Filters         []fileDialogFilter
 }
 
 var (
@@ -172,15 +174,26 @@ func buildZenityFilters(filters []fileDialogFilter) zenity.FileFilters {
 }
 
 func buildZenityOptions(attach any, req fileDialogRequest) []zenity.Option {
-	opts := make([]zenity.Option, 0, 5)
+	opts := make([]zenity.Option, 0, 6)
 	if title := strings.TrimSpace(req.Title); title != "" {
 		opts = append(opts, zenity.Title(title))
 	}
 	if req.Directory {
 		opts = append(opts, zenity.Directory())
 	}
-	if req.InitialPath != "" {
-		opts = append(opts, zenity.Filename(req.InitialPath))
+	if req.Save {
+		opts = append(opts, zenity.ConfirmOverwrite())
+	}
+	filenameOpt := req.InitialPath
+	if req.Save && strings.TrimSpace(req.DefaultFilename) != "" {
+		if filenameOpt != "" {
+			filenameOpt = filepath.Join(filenameOpt, strings.TrimSpace(req.DefaultFilename))
+		} else {
+			filenameOpt = strings.TrimSpace(req.DefaultFilename)
+		}
+	}
+	if filenameOpt != "" {
+		opts = append(opts, zenity.Filename(filenameOpt))
 	}
 	if attach != nil {
 		opts = append(opts, zenity.Attach(attach))
@@ -232,6 +245,48 @@ func showFyneFallbackFileDialog(win fyne.Window, req fileDialogRequest, onDone f
 		}
 		dlg.Resize(fyne.NewSize(760, 520))
 		dlg.Show()
+		return
+	}
+
+	if req.Save {
+		sd := dialog.NewFileSave(func(w fyne.URIWriteCloser, err error) {
+			if release != nil {
+				release()
+			}
+			if err != nil {
+				if onDone != nil {
+					onDone("", err)
+				}
+				return
+			}
+			if w == nil {
+				return
+			}
+			filePath := uriToLocalPath(w.URI())
+			_ = w.Close()
+			if onDone != nil {
+				onDone(filePath, nil)
+			}
+		}, win)
+		if title := strings.TrimSpace(req.Title); title != "" {
+			sd.SetTitleText(title)
+		}
+		if req.InitialPath != "" {
+			if lister, err := storage.ListerForURI(storage.NewFileURI(req.InitialPath)); err == nil && lister != nil {
+				sd.SetLocation(lister)
+			}
+		}
+		if name := strings.TrimSpace(req.DefaultFilename); name != "" {
+			sd.SetFileName(name)
+		}
+		if exts := collectFilterExtensions(req.Filters); len(exts) > 0 {
+			sd.SetFilter(storage.NewExtensionFileFilter(exts))
+		}
+		if release != nil {
+			sd.SetOnClosed(release)
+		}
+		sd.Resize(fyne.NewSize(760, 520))
+		sd.Show()
 		return
 	}
 

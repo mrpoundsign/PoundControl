@@ -49,30 +49,56 @@ func runPlatformFileDialog(_ fyne.Window, attach any, req fileDialogRequest) (st
 		parentHandle = portal.FormatX11WindowHandle(h)
 	}
 
-	opts := &filechooser.OpenFileOptions{
-		Directory:     req.Directory,
-		CurrentFolder: req.InitialPath,
-	}
-	if !req.Directory {
-		opts.Filters, opts.CurrentFilter = convertFiltersForPortal(req.Filters)
-	}
+	if req.Save {
+		saveOpts := &filechooser.SaveFileOptions{
+			CurrentFolder: req.InitialPath,
+			CurrentName:   strings.TrimSpace(req.DefaultFilename),
+		}
+		saveOpts.Filters, saveOpts.CurrentFilter = convertFiltersForPortal(req.Filters)
+		if uris, err := filechooser.SaveFile(parentHandle, title, saveOpts); err == nil {
+			if len(uris) == 0 {
+				return "", errFileDialogCanceled
+			}
+			u, parseErr := storage.ParseURI(uris[0])
+			if parseErr != nil {
+				return "", parseErr
+			}
+			return uriToLocalPath(u), nil
+		}
+	} else {
+		opts := &filechooser.OpenFileOptions{
+			Directory:     req.Directory,
+			CurrentFolder: req.InitialPath,
+		}
+		if !req.Directory {
+			opts.Filters, opts.CurrentFilter = convertFiltersForPortal(req.Filters)
+		}
 
-	if uris, err := filechooser.OpenFile(parentHandle, title, opts); err == nil {
-		if len(uris) == 0 {
-			return "", errFileDialogCanceled
+		if uris, err := filechooser.OpenFile(parentHandle, title, opts); err == nil {
+			if len(uris) == 0 {
+				return "", errFileDialogCanceled
+			}
+			u, parseErr := storage.ParseURI(uris[0])
+			if parseErr != nil {
+				return "", parseErr
+			}
+			return uriToLocalPath(u), nil
 		}
-		u, parseErr := storage.ParseURI(uris[0])
-		if parseErr != nil {
-			return "", parseErr
-		}
-		return uriToLocalPath(u), nil
 	}
 
 	var zenAttach any
 	if h, ok := attach.(uintptr); ok && h != 0 {
 		zenAttach = int(h)
 	}
-	path, err := zenity.SelectFile(buildZenityOptions(zenAttach, req)...)
+	var (
+		path string
+		err  error
+	)
+	if req.Save {
+		path, err = zenity.SelectFileSave(buildZenityOptions(zenAttach, req)...)
+	} else {
+		path, err = zenity.SelectFile(buildZenityOptions(zenAttach, req)...)
+	}
 	if errors.Is(err, zenity.ErrCanceled) {
 		return "", errFileDialogCanceled
 	}
