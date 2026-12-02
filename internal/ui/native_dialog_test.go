@@ -119,6 +119,20 @@ func TestBuildZenityOptionsAndFilters(t *testing.T) {
 	if len(dirOpts) != 2 {
 		t.Fatalf("len(dirOpts) = %d, want 2 (filters should be skipped in directory mode)", len(dirOpts))
 	}
+
+	saveOpts := buildZenityOptions(nil, fileDialogRequest{
+		Title:           "Export Pack",
+		InitialPath:     t.TempDir(),
+		DefaultFilename: "custom.pciconpack",
+		Save:            true,
+		Filters: []fileDialogFilter{
+			{Name: "Icon Pack", Extensions: []string{".pciconpack"}},
+		},
+	})
+	// Title + ConfirmOverwrite + Filename + FileFilters = 4 options.
+	if len(saveOpts) != 4 {
+		t.Fatalf("len(saveOpts) = %d, want 4", len(saveOpts))
+	}
 }
 
 func TestOpenNativeFileDialogReentrancyAndCancel(t *testing.T) {

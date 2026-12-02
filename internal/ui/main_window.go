@@ -29,6 +29,7 @@ import (
 	"github.com/mrpoundsign/PoundControl/pkg/builtin/core"
 	"github.com/mrpoundsign/PoundControl/pkg/builtin/obs"
 	"github.com/mrpoundsign/PoundControl/pkg/deck"
+	"github.com/mrpoundsign/PoundControl/pkg/iconpack"
 	"github.com/mrpoundsign/PoundControl/pkg/plugin"
 	"github.com/mrpoundsign/PoundControl/pkg/pluginmgr"
 	"github.com/mrpoundsign/PoundControl/pkg/sdplugin"
@@ -86,6 +87,8 @@ type MainWindow struct {
 	pluginMgr             *pluginmgr.Manager
 	pluginMgrUnsub        func()
 	lastPluginUpdateCount int
+	iconPackMgr           *iconpack.Manager
+	iconPackCatalog       *iconpack.CatalogClient
 	piViewer              PIViewer
 	popOut      *PopOutPad
 	cfgPath         string
@@ -118,6 +121,7 @@ type MainWindow struct {
 	settingsTabs         *container.AppTabs
 	obsTabIdx            int
 	webTabIdx            int
+	iconPacksTabIdx      int
 	settingsPluginTabs   map[string]int
 	settingsPluginViews  map[string]*pluginConfigTabView
 	pluginsCleanup       func()
@@ -201,6 +205,7 @@ func NewMainWindow(a fyne.App, engine *app.Engine) *MainWindow {
 		statusNote:           "Ready",
 		obsTabIdx:            -1,
 		webTabIdx:            -1,
+		iconPacksTabIdx:      -1,
 		catalogButtons:       make(map[string]*widget.Button),
 		catalogGroupHeaders:  make(map[string]*widget.Button),
 		catalogConfigButtons: make(map[string]*widget.Button),
@@ -545,6 +550,10 @@ func (mw *MainWindow) ShowSettingsTab(tab int) {
 		if mw.webTabIdx >= 0 && mw.settingsTabs != nil && mw.webTabIdx < len(mw.settingsTabs.Items) {
 			mw.settingsTabs.SelectIndex(mw.webTabIdx)
 		}
+	case settingsTabIconPacks:
+		if mw.iconPacksTabIdx >= 0 && mw.settingsTabs != nil && mw.iconPacksTabIdx < len(mw.settingsTabs.Items) {
+			mw.settingsTabs.SelectIndex(mw.iconPacksTabIdx)
+		}
 	}
 	mw.selectMainTabNoRebuild(mainTabSettings)
 }
@@ -647,6 +656,8 @@ func (mw *MainWindow) rebuildSettingsTab(subTab int) {
 		mw.engine,
 		mw.obsCtrl,
 		mw.webCtrl,
+		mw.iconPackMgr,
+		mw.iconPackCatalog,
 		mw.cfgPath,
 		assetsDir,
 		hotkeys,
@@ -656,6 +667,7 @@ func (mw *MainWindow) rebuildSettingsTab(subTab int) {
 	)
 	mw.obsTabIdx = res.obsTabIdx
 	mw.webTabIdx = res.webTabIdx
+	mw.iconPacksTabIdx = res.iconPacksTabIdx
 	if subTab >= 0 && subTab < len(res.tabs.Items) {
 		res.tabs.SelectIndex(subTab)
 	}
@@ -674,6 +686,15 @@ func (mw *MainWindow) SetCatalogueClient(client *sdplugin.CatalogueClient) {
 	mw.catalogueClient = client
 	if mw.pluginMgr != nil && client != nil {
 		mw.pluginMgr.OpenActionClient = client
+	}
+}
+
+// SetIconPackManager attaches the icon pack manager and curated catalog client to the studio window.
+func (mw *MainWindow) SetIconPackManager(mgr *iconpack.Manager, cat *iconpack.CatalogClient) {
+	mw.iconPackMgr = mgr
+	mw.iconPackCatalog = cat
+	if mw.inspector != nil {
+		mw.inspector.SetIconPackManager(mgr, cat)
 	}
 }
 

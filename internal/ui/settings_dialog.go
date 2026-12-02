@@ -23,6 +23,7 @@ import (
 	"github.com/mrpoundsign/PoundControl/internal/version"
 	"github.com/mrpoundsign/PoundControl/pkg/builtin/obs"
 	"github.com/mrpoundsign/PoundControl/pkg/deck"
+	"github.com/mrpoundsign/PoundControl/pkg/iconpack"
 	"github.com/mrpoundsign/PoundControl/pkg/plugin"
 	"github.com/mrpoundsign/PoundControl/pkg/pluginmgr"
 	"github.com/mrpoundsign/PoundControl/pkg/sdplugin"
@@ -30,10 +31,11 @@ import (
 )
 
 const (
-	settingsTabGeneral = 0
-	settingsTabOBS     = 1
-	settingsTabPlugins = 2
-	settingsTabWeb     = 3
+	settingsTabGeneral   = 0
+	settingsTabOBS       = 1
+	settingsTabPlugins   = 2
+	settingsTabWeb       = 3
+	settingsTabIconPacks = 4
 )
 
 const (
@@ -43,12 +45,13 @@ const (
 )
 
 type settingsTabsResult struct {
-	tabs        *container.AppTabs
-	obsTabIdx   int
-	webTabIdx   int
-	pluginTabs  map[string]int
-	pluginViews map[string]*pluginConfigTabView
-	cleanup     func()
+	tabs            *container.AppTabs
+	obsTabIdx       int
+	webTabIdx       int
+	iconPacksTabIdx int
+	pluginTabs      map[string]int
+	pluginViews     map[string]*pluginConfigTabView
+	cleanup         func()
 }
 
 func buildSettingsTabsView(
@@ -56,6 +59,8 @@ func buildSettingsTabsView(
 	engine *app.Engine,
 	obsCtrl OBSController,
 	webCtrl WebDeckController,
+	iconPackMgr *iconpack.Manager,
+	iconPackCatalog *iconpack.CatalogClient,
 	cfgPath string,
 	assetsDir func() string,
 	activeHotkeys int,
@@ -173,7 +178,7 @@ func buildSettingsTabsView(
 		return cmp.Compare(a.UUID, b.UUID)
 	})
 
-	tabItems := make([]*container.TabItem, 0, 3+len(configurable))
+	tabItems := make([]*container.TabItem, 0, 4+len(configurable))
 	tabItems = append(tabItems,
 		container.NewTabItem("General", generalTab),
 	)
@@ -184,6 +189,15 @@ func buildSettingsTabsView(
 	}
 	webTabIdx := len(tabItems)
 	tabItems = append(tabItems, container.NewTabItem("Web Deck", webTab))
+
+	iconPacksTabIdx := -1
+	var iconPacksCleanup func()
+	if iconPackMgr != nil {
+		iconPacksView, ipCleanup := buildIconPacksView(win, iconPackMgr, iconPackCatalog, onStatus)
+		iconPacksCleanup = ipCleanup
+		iconPacksTabIdx = len(tabItems)
+		tabItems = append(tabItems, container.NewTabItem("Icon Packs", iconPacksView))
+	}
 
 	pluginTabs := make(map[string]int, len(configurable))
 	pluginViews := make(map[string]*pluginConfigTabView, len(configurable))
@@ -210,17 +224,21 @@ func buildSettingsTabsView(
 		if webCleanup != nil {
 			webCleanup()
 		}
+		if iconPacksCleanup != nil {
+			iconPacksCleanup()
+		}
 		for _, fn := range pluginCleanups {
 			fn()
 		}
 	}
 	return settingsTabsResult{
-		tabs:        tabs,
-		obsTabIdx:   obsTabIdx,
-		webTabIdx:   webTabIdx,
-		pluginTabs:  pluginTabs,
-		pluginViews: pluginViews,
-		cleanup:     cleanup,
+		tabs:            tabs,
+		obsTabIdx:       obsTabIdx,
+		webTabIdx:       webTabIdx,
+		iconPacksTabIdx: iconPacksTabIdx,
+		pluginTabs:      pluginTabs,
+		pluginViews:     pluginViews,
+		cleanup:         cleanup,
 	}
 }
 

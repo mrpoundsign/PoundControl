@@ -1245,3 +1245,271 @@ func main() {}
 		t.Fatalf("Dispatch on dynamically registered action failed: %v", err)
 	}
 }
+
+func TestProviderSlowHTTPClampsBeforeCallTimeoutAndAutoRestarts(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/slow" {
+			select {
+			case <-r.Context().Done():
+			case <-time.After(3 * time.Second):
+			}
+			return
+		}
+		_, _ = w.Write([]byte("recovered"))
+	}))
+	defer srv.Close()
+
+	srvURL, err := url.Parse(srv.URL)
+	if err != nil {
+		t.Fatalf("url.Parse error = %v", err)
+	}
+
+	tmp := t.TempDir()
+	srcDir := filepath.Join(tmp, "resilient_src")
+	defaultDir := filepath.Join(tmp, "wasm")
+	if err := os.MkdirAll(srcDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll srcDir error = %v", err)
+	}
+	if err := os.MkdirAll(defaultDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll defaultDir error = %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(srcDir, "go.mod"), []byte("module example.com/resilientguest\n\ngo 1.24\n"), 0o600); err != nil {
+		t.Fatalf("WriteFile(go.mod) error = %v", err)
+	}
+
+	guestCode := fmt.Sprintf(`//go:build wasip1 && wasm
+
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"sync"
+	"unsafe"
+)
+
+//go:wasmimport poundcontrol pc_update_visual
+func pcUpdateVisual(ctxPtr, ctxLen, patchPtr, patchLen uint32) int32
+
+//go:wasmimport poundcontrol pc_http_request
+func pcHTTPRequest(reqPtr, reqLen, respPtr, respCap uint32) int32
+
+var (
+	allocMu     sync.Mutex
+	allocations = make(map[uint32][]byte)
+)
+
+//go:wasmexport pc_alloc
+func pcAlloc(size uint32) uint32 {
+	if size == 0 {
+		size = 1
+	}
+	buf := make([]byte, size)
+	ptr := uint32(uintptr(unsafe.Pointer(&buf[0])))
+	allocMu.Lock()
+	allocations[ptr] = buf
+	allocMu.Unlock()
+	return ptr
+}
+
+//go:wasmexport pc_free
+func pcFree(ptr uint32) {
+	allocMu.Lock()
+	delete(allocations, ptr)
+	allocMu.Unlock()
+}
+
+func returnHostString(s string) uint64 {
+	raw := []byte(s)
+	ptr := pcAlloc(uint32(len(raw)))
+	allocMu.Lock()
+	copy(allocations[ptr], raw)
+	allocMu.Unlock()
+	return (uint64(ptr) << 32) | uint64(len(raw))
+}
+
+func ptrLen(b []byte) (uint32, uint32) {
+	if len(b) == 0 {
+		return 0, 0
+	}
+	return uint32(uintptr(unsafe.Pointer(&b[0]))), uint32(len(b))
+}
+
+//go:wasmexport pc_manifest
+func pcManifest() uint64 {
+	manifest := map[string]any{
+		"uuid":    "com.test.wasm.resilient",
+		"name":    "Resilient Test",
+		"version": "1.0.0",
+		"permissions": map[string]any{
+			"allowedHosts": []string{%q},
+		},
+		"actions": []map[string]any{
+			{"uuid": "com.test.wasm.resilient.slow", "name": "Slow HTTP"},
+			{"uuid": "com.test.wasm.resilient.hang", "name": "Hang"},
+			{"uuid": "com.test.wasm.resilient.failrc", "name": "Fail RC"},
+			{"uuid": "com.test.wasm.resilient.ok", "name": "OK"},
+		},
+	}
+	raw, _ := json.Marshal(manifest)
+	return returnHostString(string(raw))
+}
+
+//go:wasmexport pc_handle_event
+func pcHandleEvent(ptr, size uint32) int32 {
+	raw := unsafe.Slice((*byte)(unsafe.Pointer(uintptr(ptr))), size)
+	var ev struct {
+		Context    string `+"`"+`json:"context"`+"`"+`
+		ActionUUID string `+"`"+`json:"action"`+"`"+`
+	}
+	if err := json.Unmarshal(raw, &ev); err != nil {
+		return -1
+	}
+	switch ev.ActionUUID {
+	case "com.test.wasm.resilient.hang":
+		for {
+		}
+	case "com.test.wasm.resilient.failrc":
+		return -6
+	}
+	path := "/ok"
+	if ev.ActionUUID == "com.test.wasm.resilient.slow" {
+		path = "/slow"
+	}
+	reqBytes, _ := json.Marshal(map[string]any{
+		"method":    "GET",
+		"url":       %q + path,
+		"timeoutMs": 5000,
+	})
+	rp, rl := ptrLen(reqBytes)
+	respBuf := make([]byte, 4096)
+	op, _ := ptrLen(respBuf)
+	n := pcHTTPRequest(rp, rl, op, uint32(len(respBuf)))
+	sub := "no-resp"
+	if n > 0 {
+		var resp struct {
+			Status int    `+"`"+`json:"status"`+"`"+`
+			Body   string `+"`"+`json:"body"`+"`"+`
+			Error  string `+"`"+`json:"error"`+"`"+`
+		}
+		if json.Unmarshal(respBuf[:n], &resp) == nil {
+			if resp.Error != "" {
+				sub = "err:" + resp.Error
+			} else {
+				sub = fmt.Sprintf("%%d:%%s", resp.Status, resp.Body)
+			}
+		}
+	}
+	patchBytes, _ := json.Marshal(map[string]any{"subtitle": sub})
+	cp, cl := ptrLen([]byte(ev.Context))
+	pp, pl := ptrLen(patchBytes)
+	pcUpdateVisual(cp, cl, pp, pl)
+	return 0
+}
+
+func main() {}
+`, srvURL.Host, srv.URL)
+
+	if err := os.WriteFile(filepath.Join(srcDir, "main.go"), []byte(guestCode), 0o600); err != nil {
+		t.Fatalf("WriteFile(main.go) error = %v", err)
+	}
+	compileWasmFixture(t, srcDir, filepath.Join(defaultDir, "resilient.wasm"))
+
+	statusCh := make(chan struct{}, 8)
+	actionsCh := make(chan struct{}, 8)
+	host := newFakeHostAPI()
+	prov := NewProvider(Options{
+		DefaultPluginsDir: defaultDir,
+		CallTimeout:       500 * time.Millisecond,
+		RestartBackoffs:   []time.Duration{80 * time.Millisecond, 160 * time.Millisecond},
+		OnStatusChange:    func() { select { case statusCh <- struct{}{}: default: } },
+		OnActionsChanged:  func() { select { case actionsCh <- struct{}{}: default: } },
+	})
+	prov.BindHost(host)
+	t.Cleanup(func() { _ = prov.Close() })
+
+	if err := prov.Start(); err != nil {
+		t.Fatalf("Start() error = %v", err)
+	}
+
+	// 1. Slow HTTP exceeding CallTimeout must clamp inside pc_http_request and keep module StatusRunning.
+	if err := prov.Dispatch(context.Background(), plugin.ActionEvent{
+		Type:       plugin.EventKeyDown,
+		Context:    "ctx-slow",
+		ActionUUID: "com.test.wasm.resilient.slow",
+	}); err != nil {
+		t.Fatalf("Dispatch(slow) error = %v (expected clean guest JSON timeout)", err)
+	}
+	if sub, ok := host.latestSubtitle("ctx-slow"); !ok || !strings.HasPrefix(sub, "err:") {
+		t.Fatalf("expected guest to receive HTTP timeout error in subtitle, got (%q, %v)", sub, ok)
+	}
+	statuses := prov.Plugins()
+	if len(statuses) != 1 || statuses[0].State != StatusRunning {
+		t.Fatalf("expected plugin to remain StatusRunning after clamped slow HTTP, got %+v", statuses)
+	}
+
+	// 2. Non-zero guest return code from pc_handle_event surfaces as Dispatch error without marking StatusError.
+	if err := prov.Dispatch(context.Background(), plugin.ActionEvent{
+		Type:       plugin.EventKeyDown,
+		Context:    "ctx-failrc",
+		ActionUUID: "com.test.wasm.resilient.failrc",
+	}); err == nil || !strings.Contains(err.Error(), "code -6") {
+		t.Fatalf("expected non-zero Dispatch error with code -6, got %v", err)
+	}
+	statuses = prov.Plugins()
+	if len(statuses) != 1 || statuses[0].State != StatusRunning {
+		t.Fatalf("expected plugin to remain StatusRunning after guest return code, got %+v", statuses)
+	}
+
+	// Drain initial startup notifications before triggering hang.
+	for len(statusCh) > 0 {
+		<-statusCh
+	}
+	for len(actionsCh) > 0 {
+		<-actionsCh
+	}
+
+	// 3. Real guest hang trips deadline -> StatusError -> automatic restart restores StatusRunning.
+	hangErr := prov.Dispatch(context.Background(), plugin.ActionEvent{
+		Type:       plugin.EventKeyDown,
+		Context:    "ctx-hang",
+		ActionUUID: "com.test.wasm.resilient.hang",
+	})
+	if hangErr == nil {
+		t.Fatal("expected deadline error from hung guest")
+	}
+
+	deadline := time.Now().Add(15 * time.Second)
+	var recovered bool
+	for time.Now().Before(deadline) {
+		cur := prov.Plugins()
+		if len(cur) == 1 && cur[0].State == StatusRunning {
+			recovered = true
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if !recovered {
+		host.mu.Lock()
+		logsCopy := slices.Clone(host.logs)
+		host.mu.Unlock()
+		t.Fatalf("expected plugin to auto-restart to StatusRunning, final statuses = %+v, logs = %+v", prov.Plugins(), logsCopy)
+	}
+
+	select {
+	case <-actionsCh:
+	case <-time.After(1 * time.Second):
+		t.Fatal("expected OnActionsChanged notification after auto-restart")
+	}
+
+	if err := prov.Dispatch(context.Background(), plugin.ActionEvent{
+		Type:       plugin.EventKeyDown,
+		Context:    "ctx-ok-after",
+		ActionUUID: "com.test.wasm.resilient.ok",
+	}); err != nil {
+		t.Fatalf("Dispatch(ok after auto-restart) error = %v", err)
+	}
+	if sub, ok := host.latestSubtitle("ctx-ok-after"); !ok || sub != "200:recovered" {
+		t.Fatalf("expected 200:recovered after auto-restart, got (%q, %v)", sub, ok)
+	}
+}

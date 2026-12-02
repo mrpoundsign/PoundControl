@@ -1,5 +1,28 @@
 # Changelog
 
+## v0.1.6 — 2026-12-02
+
+### Added
+- **Curated License-Compatible SVG Icon Packs (`pkg/iconpack`, `internal/ui`)**:
+  - Added SHA-256 verified **Settings → Icon Packs** catalog client and manager supporting 10 curated SVG icon packs (`Lucide`, `Tabler`, `Game-Icons.net`, `Fluent UI Emoji`, `Simple Icons`, `Remix Icon`, `Bootstrap Icons`, `Phosphor`, `Material Symbols`, `Feather`) with full license & attribution viewer (`LICENSE`, `NOTICE`, `ATTRIBUTION.txt`).
+  - Added searchable, tag-ranked, category-filtered **Pick Button Icon** modal (`internal/ui/icon_picker_dialog.go`) with custom monochrome SVG tinting (`pkg/tile/render.go` `TintSVG`, `currentColor` fallback, negative-origin `viewBox` normalization) and Action Inspector foreground `SlotConfig.Icon` + **Override live plugin icon** controls (`pkg/deck/model.go`, `internal/app/engine.go`).
+  - Added **Create & Export Icon Pack (`.pciconpack`)** wizard (`internal/ui/icon_packs_dialog.go`) and local ZIP / `.pciconpack` / Elgato `.streamDeckIconPack` / folder importer with per-icon tags & cross-platform native save dialogs (`internal/ui/native_dialog*.go`), documented in [docs/ICON_PACKS.md](docs/ICON_PACKS.md).
+- **Persistent Application & Plugin File Logging (`cmd/poundcontrol/logging.go`, `internal/app`)**:
+  - Mirrored standard Go logs and Wasm `pc_log` messages to `%APPDATA%\PoundControl\logs\poundcontrol.log` with 5 MiB size rotation (`.1`) and Windows-GUI-safe stderr handling.
+
+### Changed
+- **Deterministic Zero-Churn Documentation Screenshots (`internal/ui/docshots_test.go`)**:
+  - Updated `captureWindowPNG` to skip unchanged writes via RGBA pixel comparison, pinned Web Deck pairing countdown clocks and mock OBS port (`4455`), and eliminated temporary/user-specific paths from captured fixtures.
+
+### Fixed
+- **Default Plugin Title Preservation on Custom Icon Override (`internal/app/engine.go`, `internal/ui/widgets.go`, `internal/webdeck/protocol.go`)**:
+  - Tracked `SlotVisual.UserIcon` so overriding an action's artwork with a custom `SlotConfig.Icon` no longer triggers plugin-level `ActionDescriptor.HideTitle` suppression or `.sdPlugin` edge-to-edge canvas framing when the title matches the plugin's default.
+- **WebAssembly Plugin Resilience & Auto-Recovery (`pkg/wasmplugin`)**:
+  - Raised `defaultCallTimeout` from `5s` to `20s` (above `maxHTTPTimeout = 15s`) and clamped `pc_http_request` deadlines inside the outer call budget so slow HTTP responses return a clean JSON error to guest code rather than tripping the `wazero` module-kill deadline.
+  - Surfaced non-zero `pc_handle_event` return codes from `Dispatch` and added automatic plugin restart with exponential backoff (`2s`, `5s`, `15s`, `30s`) and action catalog re-sync (`OnActionsChanged` / `OnStatusChange`).
+
+---
+
 ## v0.1.5 — 2026-11-29
 
 ### Added

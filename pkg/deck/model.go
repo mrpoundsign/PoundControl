@@ -96,16 +96,18 @@ func NormalizeColorPalette(in []ColorSwatch) []ColorSwatch {
 
 // SlotConfig holds the persisted action binding and configuration for one keypad slot or dial.
 type SlotConfig struct {
-	Context         string         `json:"context"`
-	ActionUUID      string         `json:"actionUuid"`
-	Title           string         `json:"title,omitempty"`
-	Color           string         `json:"color,omitempty"`
-	BackgroundColor string         `json:"backgroundColor,omitempty"`
-	BackgroundImage string         `json:"backgroundImage,omitempty"`
-	HideTitle       bool           `json:"hideTitle,omitempty"`
-	Hotkey          string         `json:"hotkey,omitempty"`
-	State           int            `json:"state,omitempty"`
-	Settings        map[string]any `json:"settings,omitempty"`
+	Context            string         `json:"context"`
+	ActionUUID         string         `json:"actionUuid"`
+	Title              string         `json:"title,omitempty"`
+	Color              string         `json:"color,omitempty"`
+	BackgroundColor    string         `json:"backgroundColor,omitempty"`
+	BackgroundImage    string         `json:"backgroundImage,omitempty"`
+	Icon               string         `json:"icon,omitempty"`
+	OverridePluginIcon bool           `json:"overridePluginIcon,omitempty"`
+	HideTitle          bool           `json:"hideTitle,omitempty"`
+	Hotkey             string         `json:"hotkey,omitempty"`
+	State              int            `json:"state,omitempty"`
+	Settings           map[string]any `json:"settings,omitempty"`
 }
 
 // Clone returns a deep copy of the slot configuration.

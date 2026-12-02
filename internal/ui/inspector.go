@@ -18,6 +18,7 @@ import (
 	"github.com/mrpoundsign/PoundControl/internal/hotkey"
 	"github.com/mrpoundsign/PoundControl/pkg/builtin/core"
 	"github.com/mrpoundsign/PoundControl/pkg/deck"
+	"github.com/mrpoundsign/PoundControl/pkg/iconpack"
 	"github.com/mrpoundsign/PoundControl/pkg/plugin"
 )
 
@@ -42,6 +43,8 @@ type ActionInspector struct {
 	onMoveSelected          func()
 	onCopySelected          func()
 	onEditMultiAction       func()
+	iconPackMgr             *iconpack.Manager
+	iconPackCatalog         *iconpack.CatalogClient
 	assetsDir               string
 	palette                 []deck.ColorSwatch
 	root                    fyne.CanvasObject
@@ -57,11 +60,13 @@ type ActionInspector struct {
 
 	sectionOpen map[string]bool // keyed by strings.ToLower(sectionTitle)
 
-	titleEntry         *widget.Entry
-	accentColorCtrl    *colorFieldControl
-	bgColorCtrl        *colorFieldControl
-	bgImageCtrl        *imageFieldControl
-	hideTitleCheck     *widget.Check
+	titleEntry              *widget.Entry
+	accentColorCtrl         *colorFieldControl
+	bgColorCtrl             *colorFieldControl
+	iconCtrl                *imageFieldControl
+	overridePluginIconCheck *widget.Check
+	bgImageCtrl             *imageFieldControl
+	hideTitleCheck          *widget.Check
 	hotkeyEntry        *widget.Entry
 	hotkeyCaptureBtn   *widget.Button
 	openPIBtn          *widget.Button
@@ -230,6 +235,13 @@ func (ins *ActionInspector) SetAssetsDir(dir string) {
 	ins.assetsDir = strings.TrimSpace(dir)
 }
 
+// SetIconPackManager attaches the icon pack manager and curated catalog used by the Button Icon picker.
+func (ins *ActionInspector) SetIconPackManager(mgr *iconpack.Manager, cat *iconpack.CatalogClient) {
+	ins.iconPackMgr = mgr
+	ins.iconPackCatalog = cat
+	ins.InvalidateBinding()
+}
+
 // SetOnMoveSelected registers a callback invoked when the user clicks Move in the inspector.
 func (ins *ActionInspector) SetOnMoveSelected(fn func()) {
 	ins.onMoveSelected = fn
@@ -371,6 +383,8 @@ func (ins *ActionInspector) clearForm(title, message string, canTrigger bool) {
 	ins.titleEntry = nil
 	ins.accentColorCtrl = nil
 	ins.bgColorCtrl = nil
+	ins.iconCtrl = nil
+	ins.overridePluginIconCheck = nil
 	ins.bgImageCtrl = nil
 	ins.hideTitleCheck = nil
 	ins.hotkeyEntry = nil
@@ -462,6 +476,34 @@ func (ins *ActionInspector) rebuildForm(rendered *app.RenderedSlot) {
 
 	var hotkeyRow fyne.CanvasObject
 	if ins.selCtrl == deck.ControllerKeypad {
+		ins.iconCtrl = newImageFieldControl(
+			ins.win,
+			cfg.Icon,
+			func() string { return ins.assetsDir },
+			ins.reportStatus,
+		)
+		if ins.iconPackMgr != nil {
+			ins.iconCtrl.SetOnPick(func() {
+				showIconPickerDialog(iconPickerOptions{
+					win:         ins.win,
+					mgr:         ins.iconPackMgr,
+					catalog:     ins.iconPackCatalog,
+					palette:     ins.palette,
+					onAddSwatch: ins.engine.AddColorSwatch,
+					assetsDir:   func() string { return ins.assetsDir },
+					onStatus:    ins.reportStatus,
+					onSelect: func(assetPath string) {
+						if ins.iconCtrl != nil {
+							ins.iconCtrl.SetValue(assetPath)
+							ins.reportStatus("Selected button icon — click Save to apply")
+						}
+					},
+				})
+			})
+		}
+		ins.overridePluginIconCheck = widget.NewCheck("Override live plugin icon", nil)
+		ins.overridePluginIconCheck.SetChecked(cfg.OverridePluginIcon)
+
 		ins.bgImageCtrl = newImageFieldControl(
 			ins.win,
 			cfg.BackgroundImage,
@@ -479,6 +521,8 @@ func (ins *ActionInspector) rebuildForm(rendered *app.RenderedSlot) {
 		})
 		hotkeyRow = container.NewBorder(nil, nil, nil, ins.hotkeyCaptureBtn, ins.hotkeyEntry)
 	} else {
+		ins.iconCtrl = nil
+		ins.overridePluginIconCheck = nil
 		ins.bgImageCtrl = nil
 		ins.hideTitleCheck = nil
 		ins.hotkeyEntry = nil
@@ -550,12 +594,20 @@ func (ins *ActionInspector) rebuildForm(rendered *app.RenderedSlot) {
 		accItems = append(accItems, ins.makeAccordionSection(cg.title, ins.buildSchemaObjects(cg.fields, cfg.Settings)))
 	}
 
-	appObjs := []fyne.CanvasObject{
+	var appObjs []fyne.CanvasObject
+	if ins.selCtrl == deck.ControllerKeypad {
+		appObjs = append(appObjs,
+			widget.NewLabel("Button Icon"),
+			ins.iconCtrl.Object(),
+			ins.overridePluginIconCheck,
+		)
+	}
+	appObjs = append(appObjs,
 		accentHeader,
 		ins.accentColorCtrl.Object(),
 		widget.NewLabel("Background Color"),
 		ins.bgColorCtrl.Object(),
-	}
+	)
 	if ins.selCtrl == deck.ControllerKeypad {
 		appObjs = append(appObjs,
 			widget.NewLabel("Background Image"),
@@ -711,6 +763,11 @@ func (ins *ActionInspector) SaveCurrent() bool {
 	if ins.bgColorCtrl != nil {
 		bgColHex = ins.bgColorCtrl.Value()
 	}
+	var iconURI string
+	if ins.iconCtrl != nil {
+		iconURI = ins.iconCtrl.Value()
+	}
+	overridePluginIcon := ins.overridePluginIconCheck != nil && ins.overridePluginIconCheck.Checked
 	var bgImage string
 	if ins.bgImageCtrl != nil {
 		bgImage = ins.bgImageCtrl.Value()
@@ -742,13 +799,15 @@ func (ins *ActionInspector) SaveCurrent() bool {
 	}
 
 	appearance := app.SlotAppearance{
-		Title:           title,
-		Color:           colHex,
-		BackgroundColor: bgColHex,
-		BackgroundImage: bgImage,
-		HideTitle:       hideTitle,
-		SetHotkey:       true,
-		Hotkey:          canonicalHotkey,
+		Title:              title,
+		Color:              colHex,
+		BackgroundColor:    bgColHex,
+		BackgroundImage:    bgImage,
+		Icon:               iconURI,
+		OverridePluginIcon: overridePluginIcon,
+		HideTitle:          hideTitle,
+		SetHotkey:          true,
+		Hotkey:             canonicalHotkey,
 	}
 
 	var saveErr error
@@ -826,13 +885,15 @@ func (ins *ActionInspector) FlushStepChanges() error {
 }
 
 type slotFormSnapshot struct {
-	Title     string         `json:"title"`
-	Color     string         `json:"color"`
-	BgColor   string         `json:"bgColor"`
-	BgImage   string         `json:"bgImage"`
-	HideTitle bool           `json:"hideTitle"`
-	Hotkey    string         `json:"hotkey"`
-	Settings  map[string]any `json:"settings,omitempty"`
+	Title              string         `json:"title"`
+	Color              string         `json:"color"`
+	BgColor            string         `json:"bgColor"`
+	Icon               string         `json:"icon"`
+	OverridePluginIcon bool           `json:"overridePluginIcon"`
+	BgImage            string         `json:"bgImage"`
+	HideTitle          bool           `json:"hideTitle"`
+	Hotkey             string         `json:"hotkey"`
+	Settings           map[string]any `json:"settings,omitempty"`
 }
 
 func (ins *ActionInspector) snapshotSlotForm() string {
@@ -849,6 +910,10 @@ func (ins *ActionInspector) snapshotSlotForm() string {
 	if ins.bgColorCtrl != nil {
 		snap.BgColor = ins.bgColorCtrl.Value()
 	}
+	if ins.iconCtrl != nil {
+		snap.Icon = ins.iconCtrl.Value()
+	}
+	snap.OverridePluginIcon = ins.overridePluginIconCheck != nil && ins.overridePluginIconCheck.Checked
 	if ins.bgImageCtrl != nil {
 		snap.BgImage = ins.bgImageCtrl.Value()
 	}
@@ -990,6 +1055,8 @@ func (ins *ActionInspector) SetStepSelection(
 	ins.titleEntry = nil
 	ins.accentColorCtrl = nil
 	ins.bgColorCtrl = nil
+	ins.iconCtrl = nil
+	ins.overridePluginIconCheck = nil
 	ins.bgImageCtrl = nil
 	ins.hideTitleCheck = nil
 	ins.hotkeyEntry = nil

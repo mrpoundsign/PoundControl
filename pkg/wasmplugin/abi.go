@@ -18,15 +18,25 @@ const (
 	// HostModuleName is the Wasm import module name exported to plugins by PoundControl.
 	HostModuleName = "poundcontrol"
 
-	maxMemoryPages       = 512 // 32 MiB linear memory cap per plugin module
-	defaultCallTimeout   = 5 * time.Second
-	maxHTTPResponseBytes = 256 * 1024
-	maxHTTPTimeout       = 15 * time.Second
-	defaultHTTPTimeout   = 10 * time.Second
-	minTimerInterval     = 250 * time.Millisecond
-	maxTimersPerPlugin   = 16
-	maxGuestPayloadBytes = 4 * 1024 * 1024
+	maxMemoryPages             = 512 // 32 MiB linear memory cap per plugin module
+	defaultCallTimeout         = 20 * time.Second
+	maxHTTPResponseBytes       = 256 * 1024
+	maxHTTPTimeout             = 15 * time.Second
+	defaultHTTPTimeout         = 10 * time.Second
+	httpCallHeadroom           = 500 * time.Millisecond
+	minEffectiveHTTPTimeout    = 50 * time.Millisecond
+	minTimerInterval           = 250 * time.Millisecond
+	maxTimersPerPlugin         = 16
+	maxGuestPayloadBytes       = 4 * 1024 * 1024
+	defaultHealthyRestartReset = 60 * time.Second
 )
+
+var defaultRestartBackoffs = []time.Duration{
+	2 * time.Second,
+	5 * time.Second,
+	15 * time.Second,
+	30 * time.Second,
+}
 
 // GuestManifest is the JSON manifest returned by a Wasm plugin's pc_manifest export.
 type GuestManifest struct {

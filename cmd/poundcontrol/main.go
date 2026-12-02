@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"log"
 	"path/filepath"
 
@@ -19,6 +20,7 @@ import (
 	"github.com/mrpoundsign/PoundControl/pkg/builtin/obs"
 	"github.com/mrpoundsign/PoundControl/pkg/builtin/soundboard"
 	"github.com/mrpoundsign/PoundControl/pkg/deck"
+	"github.com/mrpoundsign/PoundControl/pkg/iconpack"
 	"github.com/mrpoundsign/PoundControl/pkg/plugin"
 	"github.com/mrpoundsign/PoundControl/pkg/pluginmgr"
 	"github.com/mrpoundsign/PoundControl/pkg/sdplugin"
@@ -27,45 +29,60 @@ import (
 )
 
 func main() {
+	if err := run(); err != nil {
+		log.Fatalf("%v", err)
+	}
+}
+
+func run() error {
 	cfgPath, err := deck.DefaultConfigPath()
 	if err != nil {
-		log.Fatalf("resolve config path: %v", err)
+		return fmt.Errorf("resolve config path: %w", err)
 	}
+	logPath := filepath.Join(filepath.Dir(cfgPath), "logs", "poundcontrol.log")
+	closeLog := setupAppLogging(logPath)
+	defer closeLog()
+	log.Printf("=== PoundControl v%s Started (Log: %s) ===", version.Version, logPath)
+	fail := func(prefix string, cause error) error {
+		log.Printf("%s: %v", prefix, cause)
+		return fmt.Errorf("%s: %w", prefix, cause)
+	}
+
 	store := deck.NewFileStore(cfgPath)
 	secretStore := secrets.NewKeyringStore(secrets.ServiceName)
 
 	reg := plugin.NewRegistry()
 	if err := reg.RegisterProvider(core.New()); err != nil {
-		log.Fatalf("register built-in core plugin: %v", err)
+		return fail("register built-in core plugin", err)
 	}
 	obsProvider := obs.New(secretStore)
 	if err := reg.RegisterProvider(obsProvider); err != nil {
-		log.Fatalf("register built-in obs plugin: %v", err)
+		return fail("register built-in obs plugin", err)
 	}
 	if err := reg.RegisterProvider(apps.New(nil)); err != nil {
-		log.Fatalf("register built-in apps plugin: %v", err)
+		return fail("register built-in apps plugin", err)
 	}
 	sbProvider := soundboard.New(nil)
 	if err := reg.RegisterProvider(sbProvider); err != nil {
-		log.Fatalf("register built-in soundboard plugin: %v", err)
+		return fail("register built-in soundboard plugin", err)
 	}
 	sdHost := sdplugin.NewProvider(sdplugin.Options{
 		DefaultPluginsDir: filepath.Join(filepath.Dir(cfgPath), "plugins"),
 		ManagedNodeDir:    filepath.Join(filepath.Dir(cfgPath), "runtimes", "node"),
 	})
 	if err := reg.RegisterProvider(sdHost); err != nil {
-		log.Fatalf("register sdplugin host: %v", err)
+		return fail("register sdplugin host", err)
 	}
 	wasmHost := wasmplugin.NewProvider(wasmplugin.Options{
 		DefaultPluginsDir: filepath.Join(filepath.Dir(cfgPath), "wasm"),
 	})
 	if err := reg.RegisterProvider(wasmHost); err != nil {
-		log.Fatalf("register wasmplugin host: %v", err)
+		return fail("register wasmplugin host", err)
 	}
 
 	eng, err := app.NewEngine(store, reg)
 	if err != nil {
-		log.Fatalf("initialize deck engine: %v", err)
+		return fail("initialize deck engine", err)
 	}
 	eng.SetSecretStore(secretStore)
 	defer func() {
@@ -142,6 +159,10 @@ func main() {
 	win.SetCatalogueClient(oaClient)
 	win.SetPluginManager(pluginMgr)
 
+	iconPackMgr := iconpack.NewManager(filepath.Join(filepath.Dir(cfgPath), "iconpacks"))
+	iconPackCatalog := iconpack.NewCatalogClient()
+	win.SetIconPackManager(iconPackMgr, iconPackCatalog)
+
 	webSrv := webdeck.NewServer(eng, secretStore)
 	defer func() {
 		if closeErr := webSrv.Close(); closeErr != nil {
@@ -164,6 +185,7 @@ func main() {
 	win.CheckStartupPluginUpdates()
 
 	win.ShowAndRun()
+	return nil
 }
 
 func collectHotkeyBindings(snap app.Snapshot) []hotkey.Binding {

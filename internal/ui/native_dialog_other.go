@@ -21,7 +21,15 @@ func extractWindowAttach(_ fyne.Window) any {
 }
 
 func runPlatformFileDialog(_ fyne.Window, attach any, req fileDialogRequest) (string, error) {
-	path, err := zenity.SelectFile(buildZenityOptions(attach, req)...)
+	var (
+		path string
+		err  error
+	)
+	if req.Save {
+		path, err = zenity.SelectFileSave(buildZenityOptions(attach, req)...)
+	} else {
+		path, err = zenity.SelectFile(buildZenityOptions(attach, req)...)
+	}
 	if errors.Is(err, zenity.ErrCanceled) {
 		return "", errFileDialogCanceled
 	}

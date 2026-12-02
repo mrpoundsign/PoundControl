@@ -16,6 +16,10 @@
 | :---: | :---: |
 | <img src="docs/screenshots/multi-action-editor.png" alt="PoundControl Visual Multi-Action Editor" width="440" /> | <img src="docs/screenshots/popout-pad.png" alt="PoundControl Pop-Out Pad" width="320" /> |
 
+| Searchable SVG Icon Picker | Curated Icon Packs Catalog |
+| :---: | :---: |
+| <img src="docs/screenshots/icon-picker-dialog.png" alt="PoundControl Searchable SVG Icon Picker" width="440" /> | <img src="docs/screenshots/settings-icon-packs.png" alt="PoundControl Curated Icon Packs Catalog" width="440" /> |
+
 | LAN Web Deck Pairing &amp; Devices | Curated Plugins Catalog |
 | :---: | :---: |
 | <img src="docs/screenshots/settings-webdeck.png" alt="PoundControl Settings Web Deck QR Pairing" width="440" /> | <img src="docs/screenshots/curated-plugins-dialog.png" alt="PoundControl Curated Plugins Catalog" width="440" /> |
@@ -86,6 +90,7 @@ gh attestation verify <downloaded-file> --repo mrpoundsign/PoundControl
 ## Key Features
 
 - **Virtual Desktop Deck & Pop-Out Pad**: Customizable grids and dials across profiles, pages, and nested folders with drag/move, auto-swap, cross-profile copy/paste, custom color palettes, word-wrapped titles, active accent glow/shimmer, and global keyboard hotkeys.
+- **SVG Icon Packs, Tag Search & Pack Creator**: Browse curated license-compatible icon packs (with SHA-256 verification and attribution), import `.pciconpack` / `.streamDeckIconPack` / raw SVG folders, tint monochrome SVGs dynamically, or create and distribute your own tagged `.pciconpack` bundles.
 - **Visual Multi-Action Editor**: Build multi-step sequences with delays, inline step editing, mute toggles, reorder/duplicate controls, and live test runs.
 - **Encrypted Multi-Device Touch Decks**: Mutual Ed25519 + SPAKE2 + HMAC pairing for LAN browsers, Android, and Wear OS with independent per-device viewports or Follow-Studio mode.
 - **Built-In Plugins**:
@@ -142,6 +147,7 @@ cd mobile/android
 - **[Documentation Site](https://mrpoundsign.com/PoundControl/)** — Features overview, architecture, and security summary
 - **[Download & Install Guide](https://mrpoundsign.com/PoundControl/install.html)** — Windows, macOS, Linux, LAN Web Deck, Android, Wear OS, checksums, and building from source
 - **[WebAssembly Plugin ABI Reference](https://mrpoundsign.com/PoundControl/wasm-abi.html)** ([Markdown source](docs/WASM_PLUGIN_ABI.md)) — Guest exports, `poundcontrol` host imports, sandbox limits, and declarative `info` / `link` / `button` / `password` settings schema
+- **[Icon Packs & `.pciconpack` Guide](docs/ICON_PACKS.md)** — Installing curated/local icon packs, dynamic SVG tinting, tag search, and building distributable `.pciconpack` archives
 
 ---
 
