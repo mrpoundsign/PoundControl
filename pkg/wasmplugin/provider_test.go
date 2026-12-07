@@ -16,6 +16,8 @@ import (
 	"testing"
 	"time"
 
+	"golang.org/x/net/websocket"
+
 	"github.com/mrpoundsign/PoundControl/pkg/deck"
 	"github.com/mrpoundsign/PoundControl/pkg/plugin"
 )
@@ -1511,5 +1513,435 @@ func main() {}
 	}
 	if sub, ok := host.latestSubtitle("ctx-ok-after"); !ok || sub != "200:recovered" {
 		t.Fatalf("expected 200:recovered after auto-restart, got (%q, %v)", sub, ok)
+	}
+}
+
+func TestWasmHostValidationAndPatterns(t *testing.T) {
+	if !isHostAllowed("http://127.0.0.1:8080/ok", []string{"127.0.0.1"}) {
+		t.Fatal("expected http://127.0.0.1:8080/ok allowed for 127.0.0.1")
+	}
+	if isHostAllowed("ws://127.0.0.1:8080/", []string{"127.0.0.1"}) {
+		t.Fatal("expected ws:// rejected by isHostAllowed")
+	}
+	if !isWSHostAllowed("ws://127.0.0.1:8080/", []string{"127.0.0.1"}) {
+		t.Fatal("expected ws://127.0.0.1:8080/ allowed by isWSHostAllowed")
+	}
+	if isWSHostAllowed("http://127.0.0.1:8080/", []string{"127.0.0.1"}) {
+		t.Fatal("expected http:// rejected by isWSHostAllowed")
+	}
+	if !isWSHostAllowed("wss://stream.example.com:8443/ws", []string{"*.example.com"}) {
+		t.Fatal("expected wildcard subdomain wss:// allowed")
+	}
+	if isWSHostAllowed("ws://example.com/ws", []string{"*.example.com"}) {
+		t.Fatal("expected apex domain not matched by wildcard subdomain")
+	}
+	if !isWSHostAllowed("ws://192.168.1.50:8080/", []string{"192.168.1.50:8080"}) {
+		t.Fatal("expected exact host:port allowed")
+	}
+	if isWSHostAllowed("ws://192.168.1.50:9090/", []string{"192.168.1.50:8080"}) {
+		t.Fatal("expected mismatched port rejected")
+	}
+	if !isWSHostAllowed("ws://[::1]:8080/", []string{"[::1]:8080"}) {
+		t.Fatal("expected IPv6 host:port allowed")
+	}
+	if !isWSHostAllowed("ws://[::1]:8080/", []string{"::1"}) {
+		t.Fatal("expected bare IPv6 host allowed across ports")
+	}
+	if isWSHostAllowed("ws://user:pass@127.0.0.1:8080/", []string{"127.0.0.1"}) {
+		t.Fatal("expected URL with userinfo rejected")
+	}
+
+	validPatterns := map[string]string{
+		"192.168.1.50:8080": "192.168.1.50:8080",
+		"LOCALHOST":         "localhost",
+		"*.Example.Com":     "*.example.com",
+		"[::1]:8080":        "[::1]:8080",
+		"::1":               "::1",
+	}
+	for in, want := range validPatterns {
+		got, err := ValidateHostPattern(in)
+		if err != nil {
+			t.Fatalf("ValidateHostPattern(%q) unexpected error: %v", in, err)
+		}
+		if got != want {
+			t.Fatalf("ValidateHostPattern(%q) = %q, want %q", in, got, want)
+		}
+	}
+
+	invalidPatterns := []string{
+		"",
+		"ws://127.0.0.1:8080",
+		"127.0.0.1/path",
+		"user@host",
+		"*",
+		"*.*",
+		"127.0.0.1:99999",
+		"127.0.0.1:abc",
+		".example.com",
+	}
+	for _, in := range invalidPatterns {
+		if got, err := ValidateHostPattern(in); err == nil {
+			t.Fatalf("ValidateHostPattern(%q) = %q, expected error", in, got)
+		}
+	}
+}
+
+func TestWasmWebSocketDynamicOptionsAndExtraHosts(t *testing.T) {
+	wsClosedCh := make(chan struct{}, 8)
+	wsSrv := httptest.NewServer(websocket.Handler(func(conn *websocket.Conn) {
+		defer func() {
+			_ = conn.Close()
+			select {
+			case wsClosedCh <- struct{}{}:
+			default:
+			}
+		}()
+		for {
+			var msg string
+			if err := websocket.Message.Receive(conn, &msg); err != nil {
+				return
+			}
+			if err := websocket.Message.Send(conn, "echo:"+msg); err != nil {
+				return
+			}
+		}
+	}))
+	defer wsSrv.Close()
+
+	srvURL, err := url.Parse(wsSrv.URL)
+	if err != nil {
+		t.Fatalf("url.Parse: %v", err)
+	}
+	wsURL := "ws://" + srvURL.Host + "/"
+
+	tmp := t.TempDir()
+	defaultDir := filepath.Join(tmp, "wasm")
+	srcDir := filepath.Join(tmp, "src")
+	if err := os.MkdirAll(defaultDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll defaultDir: %v", err)
+	}
+	if err := os.MkdirAll(srcDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll srcDir: %v", err)
+	}
+
+	const modFile = "module testwasmws\n\ngo 1.24\n"
+	if err := os.WriteFile(filepath.Join(srcDir, "go.mod"), []byte(modFile), 0o600); err != nil {
+		t.Fatalf("WriteFile(go.mod) error = %v", err)
+	}
+
+	guestCode := fmt.Sprintf(`package main
+
+import (
+	"encoding/json"
+	"sync"
+	"unsafe"
+)
+
+//go:wasmimport poundcontrol pc_update_visual
+func pcUpdateVisual(ctxPtr, ctxLen, patchPtr, patchLen uint32) int32
+
+//go:wasmimport poundcontrol pc_ws_connect
+func pcWSConnect(reqPtr, reqLen uint32) int32
+
+//go:wasmimport poundcontrol pc_ws_send
+func pcWSSend(idPtr, idLen, msgPtr, msgLen uint32) int32
+
+//go:wasmimport poundcontrol pc_ws_close
+func pcWSClose(idPtr, idLen uint32) int32
+
+//go:wasmimport poundcontrol pc_set_dynamic_options
+func pcSetDynamicOptions(keyPtr, keyLen, optsPtr, optsLen uint32) int32
+
+var (
+	allocMu     sync.Mutex
+	allocations = make(map[uint32][]byte)
+)
+
+//go:wasmexport pc_alloc
+func pcAlloc(size uint32) uint32 {
+	if size == 0 {
+		size = 1
+	}
+	buf := make([]byte, size)
+	ptr := uint32(uintptr(unsafe.Pointer(&buf[0])))
+	allocMu.Lock()
+	allocations[ptr] = buf
+	allocMu.Unlock()
+	return ptr
+}
+
+//go:wasmexport pc_free
+func pcFree(ptr uint32) {
+	allocMu.Lock()
+	delete(allocations, ptr)
+	allocMu.Unlock()
+}
+
+func returnHostString(s string) uint64 {
+	raw := []byte(s)
+	ptr := pcAlloc(uint32(len(raw)))
+	allocMu.Lock()
+	copy(allocations[ptr], raw)
+	allocMu.Unlock()
+	return (uint64(ptr) << 32) | uint64(len(raw))
+}
+
+func ptrLen(b []byte) (uint32, uint32) {
+	if len(b) == 0 {
+		return 0, 0
+	}
+	return uint32(uintptr(unsafe.Pointer(&b[0]))), uint32(len(b))
+}
+
+func setOpts(key string, opts []map[string]string) int32 {
+	kb := []byte(key)
+	ob, _ := json.Marshal(opts)
+	kp, kl := ptrLen(kb)
+	op, ol := ptrLen(ob)
+	return pcSetDynamicOptions(kp, kl, op, ol)
+}
+
+func setSubtitle(sub string) {
+	patchBytes, _ := json.Marshal(map[string]any{"subtitle": sub})
+	cp, cl := ptrLen([]byte("ctx-ws"))
+	pp, pl := ptrLen(patchBytes)
+	pcUpdateVisual(cp, cl, pp, pl)
+}
+
+//go:wasmexport pc_manifest
+func pcManifest() uint64 {
+	manifest := map[string]any{
+		"uuid":    "com.test.wasm.ws",
+		"name":    "WS Test",
+		"version": "1.0.0",
+		"permissions": map[string]any{
+			"allowedHosts": []string{"example.invalid"},
+		},
+		"actions": []map[string]any{
+			{
+				"uuid": "com.test.wasm.ws.connect",
+				"name": "Connect",
+				"settingsSchema": []map[string]any{
+					{
+						"key":        "target",
+						"label":      "Target",
+						"type":       "select",
+						"optionsKey": "test.targets",
+					},
+				},
+			},
+			{"uuid": "com.test.wasm.ws.send", "name": "Send"},
+			{"uuid": "com.test.wasm.ws.close", "name": "Close"},
+		},
+	}
+	raw, _ := json.Marshal(manifest)
+	return returnHostString(string(raw))
+}
+
+//go:wasmexport pc_on_start
+func pcOnStart() int32 {
+	return setOpts("test.targets", []map[string]string{
+		{"label": "Initial", "value": "init"},
+	})
+}
+
+//go:wasmexport pc_handle_event
+func pcHandleEvent(ptr, size uint32) int32 {
+	raw := unsafe.Slice((*byte)(unsafe.Pointer(uintptr(ptr))), size)
+	var ev struct {
+		ActionUUID string `+"`"+`json:"action"`+"`"+`
+	}
+	if err := json.Unmarshal(raw, &ev); err != nil {
+		return -1
+	}
+	switch ev.ActionUUID {
+	case "com.test.wasm.ws.connect":
+		reqBytes, _ := json.Marshal(map[string]any{
+			"connId":    "main",
+			"url":       %q,
+			"timeoutMs": 5000,
+		})
+		rp, rl := ptrLen(reqBytes)
+		rc := pcWSConnect(rp, rl)
+		if rc == -3 {
+			return -10
+		}
+		return rc
+	case "com.test.wasm.ws.send":
+		ip, il := ptrLen([]byte("main"))
+		mp, ml := ptrLen([]byte("hello"))
+		return pcWSSend(ip, il, mp, ml)
+	case "com.test.wasm.ws.close":
+		ip, il := ptrLen([]byte("main"))
+		return pcWSClose(ip, il)
+	}
+	return 0
+}
+
+//go:wasmexport pc_on_ws_event
+func pcOnWSEvent(ptr, size uint32) int32 {
+	raw := unsafe.Slice((*byte)(unsafe.Pointer(uintptr(ptr))), size)
+	var ev struct {
+		ConnID string `+"`"+`json:"connId"`+"`"+`
+		Event  string `+"`"+`json:"event"`+"`"+`
+		Data   string `+"`"+`json:"data"`+"`"+`
+		Error  string `+"`"+`json:"error"`+"`"+`
+	}
+	if err := json.Unmarshal(raw, &ev); err != nil {
+		return -1
+	}
+	switch ev.Event {
+	case "open":
+		setSubtitle("ws:open")
+		setOpts("test.targets", []map[string]string{
+			{"label": "Action A", "value": "act-a"},
+		})
+	case "message":
+		setSubtitle("ws:msg:" + ev.Data)
+	case "error":
+		setSubtitle("ws:err:" + ev.Error)
+	case "closed":
+		setSubtitle("ws:closed:" + ev.Error)
+	}
+	return 0
+}
+
+func main() {}
+`, wsURL)
+
+	if err := os.WriteFile(filepath.Join(srcDir, "main.go"), []byte(guestCode), 0o600); err != nil {
+		t.Fatalf("WriteFile(main.go) error = %v", err)
+	}
+	compileWasmFixture(t, srcDir, filepath.Join(defaultDir, "ws_test.wasm"))
+
+	dynChangedCh := make(chan struct{}, 16)
+	host := newFakeHostAPI()
+	prov := NewProvider(Options{
+		DefaultPluginsDir:       defaultDir,
+		OnDynamicOptionsChanged: func() { select { case dynChangedCh <- struct{}{}: default: } },
+	})
+	prov.BindHost(host)
+	t.Cleanup(func() { _ = prov.Close() })
+
+	if err := prov.Start(); err != nil {
+		t.Fatalf("Start() error = %v", err)
+	}
+
+	waitDynamic := func(wantVal string) {
+		t.Helper()
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			opts := prov.DynamicOptions(context.Background(), "test.targets", nil)
+			if len(opts) == 1 && opts[0].Value == wantVal {
+				return
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for dynamic option %q, got %+v", wantVal, prov.DynamicOptions(context.Background(), "test.targets", nil))
+	}
+	waitSubtitle := func(want string) {
+		t.Helper()
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			if sub, ok := host.latestSubtitle("ctx-ws"); ok && sub == want {
+				return
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		sub, _ := host.latestSubtitle("ctx-ws")
+		t.Fatalf("timed out waiting for subtitle %q, latest = %q", want, sub)
+	}
+
+	// 1. Initial pc_on_start pushes "init" dynamic option.
+	waitDynamic("init")
+
+	// 2. Connect before host approval fails with -10 (from pc_ws_connect == -3).
+	if err := prov.Dispatch(context.Background(), plugin.ActionEvent{
+		Type:       plugin.EventKeyDown,
+		Context:    "ctx-ws",
+		ActionUUID: "com.test.wasm.ws.connect",
+	}); err == nil || !strings.Contains(err.Error(), "code -10") {
+		t.Fatalf("expected sandbox block code -10, got %v", err)
+	}
+
+	// 3. Approve srvURL.Host dynamically via SaveHostConfig (no reload needed).
+	if err := prov.SaveHostConfig(HostConfig{
+		ExtraPluginHosts: map[string][]string{
+			"com.test.wasm.ws": {srvURL.Host},
+		},
+	}); err != nil {
+		t.Fatalf("SaveHostConfig() error = %v", err)
+	}
+	statuses := prov.Plugins()
+	if len(statuses) != 1 || !slices.Equal(statuses[0].UserAllowedHosts, []string{srvURL.Host}) {
+		t.Fatalf("expected UserAllowedHosts [%s], got %+v", srvURL.Host, statuses)
+	}
+
+	// 4. Connect now succeeds -> open event -> updates subtitle & dynamic options.
+	if err := prov.Dispatch(context.Background(), plugin.ActionEvent{
+		Type:       plugin.EventKeyDown,
+		Context:    "ctx-ws",
+		ActionUUID: "com.test.wasm.ws.connect",
+	}); err != nil {
+		t.Fatalf("Dispatch(connect) error = %v", err)
+	}
+	waitSubtitle("ws:open")
+	waitDynamic("act-a")
+
+	// 5. Send message -> server echoes -> guest updates subtitle.
+	if err := prov.Dispatch(context.Background(), plugin.ActionEvent{
+		Type:       plugin.EventKeyDown,
+		Context:    "ctx-ws",
+		ActionUUID: "com.test.wasm.ws.send",
+	}); err != nil {
+		t.Fatalf("Dispatch(send) error = %v", err)
+	}
+	waitSubtitle("ws:msg:echo:hello")
+
+	// 6. Disabling plugin closes active WS and hides DynamicOptions without emitting error.
+	if err := prov.SetPluginEnabled(context.Background(), "com.test.wasm.ws", false); err != nil {
+		t.Fatalf("SetPluginEnabled(false) error = %v", err)
+	}
+	select {
+	case <-wsClosedCh:
+	case <-time.After(3 * time.Second):
+		t.Fatal("expected WebSocket server connection to close on SetPluginEnabled(false)")
+	}
+	if opts := prov.DynamicOptions(context.Background(), "test.targets", nil); len(opts) != 0 {
+		t.Fatalf("expected DynamicOptions empty while disabled, got %+v", opts)
+	}
+	if sub, _ := host.latestSubtitle("ctx-ws"); strings.HasPrefix(sub, "ws:err:") {
+		t.Fatalf("unexpected ws error event on disable: %q", sub)
+	}
+
+	// 7. Re-enabling re-runs pc_on_start, reconnect + explicit pc_ws_close works cleanly.
+	if err := prov.SetPluginEnabled(context.Background(), "com.test.wasm.ws", true); err != nil {
+		t.Fatalf("SetPluginEnabled(true) error = %v", err)
+	}
+	waitDynamic("init")
+
+	if err := prov.Dispatch(context.Background(), plugin.ActionEvent{
+		Type:       plugin.EventKeyDown,
+		Context:    "ctx-ws",
+		ActionUUID: "com.test.wasm.ws.connect",
+	}); err != nil {
+		t.Fatalf("Dispatch(reconnect) error = %v", err)
+	}
+	waitSubtitle("ws:open")
+
+	if err := prov.Dispatch(context.Background(), plugin.ActionEvent{
+		Type:       plugin.EventKeyDown,
+		Context:    "ctx-ws",
+		ActionUUID: "com.test.wasm.ws.close",
+	}); err != nil {
+		t.Fatalf("Dispatch(close) error = %v", err)
+	}
+	select {
+	case <-wsClosedCh:
+	case <-time.After(3 * time.Second):
+		t.Fatal("expected WebSocket server connection to close on pc_ws_close")
+	}
+	if sub, _ := host.latestSubtitle("ctx-ws"); strings.HasPrefix(sub, "ws:err:") {
+		t.Fatalf("unexpected ws error event on pc_ws_close: %q", sub)
 	}
 }

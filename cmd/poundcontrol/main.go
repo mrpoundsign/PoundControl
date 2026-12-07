@@ -148,6 +148,11 @@ func run() error {
 			_ = win.SyncExternalPlugins()
 		})
 	})
+	wasmHost.SetOnDynamicOptionsChanged(func() {
+		fyne.Do(func() {
+			win.RefreshDynamicOptions()
+		})
+	})
 	fyne.Do(func() {
 		_ = win.SyncExternalPlugins()
 	})

@@ -22,7 +22,7 @@ For a complete working Go example, see [`examples/wasm-pomodoro/main.go`](../exa
   - Wall clock (`walltime`), monotonic clock (`nanotime`), `nanosleep`
   - Cryptographically secure randomness (`rand.Reader`)
 - Disabled capabilities (by design):
-  - No host filesystem preopens, no raw TCP/UDP sockets, no environment variables, and no subprocess execution. All outbound network requests go through the sandboxed [`pc_http_request`](#46-pc_http_request) import and require explicit `permissions.allowedHosts` entries in `pc_manifest`.
+  - No host filesystem preopens, no raw TCP/UDP sockets, no environment variables, and no subprocess execution. All outbound network requests and WebSocket connections go through the sandboxed [`pc_http_request`](#46-pc_http_request) and [`pc_ws_connect`](#410-pc_ws_connect) imports, governed by `permissions.allowedHosts` in `pc_manifest` plus any optional per-plugin **Allowed Hosts** approved by the user in **Settings → Plugins**.
 
 ### 1.2 Discovery & Hot Reload
 
@@ -38,11 +38,16 @@ Within each configured directory, PoundControl discovers `.wasm` files at the ro
 | --- | --- | --- |
 | Linear memory cap | **32 MiB** (`512` pages) | Enforced per Wasm runtime instance |
 | Maximum payload size | **4 MiB** | Applies to `pc_manifest` and host/guest memory copies |
-| Default guest call timeout | **5 seconds** | Applies to `_initialize`, `pc_manifest`, `pc_handle_event`, `pc_on_timer`, `pc_on_global_settings` |
+| Default guest call timeout | **20 seconds** | Applies to `_initialize`, `pc_manifest`, `pc_handle_event`, `pc_on_timer`, `pc_on_global_settings`, `pc_on_start`, `pc_on_ws_event` |
 | `pc_on_config_action` call timeout | **20 seconds** | `max(callTimeout, maxHTTPTimeout + 5s)` so full 15s HTTP timeouts finish before cancelling the call |
 | Default HTTP request timeout | **10 seconds** | When `timeoutMs <= 0` in `pc_http_request` |
 | Maximum HTTP request timeout | **15 seconds** | Larger `timeoutMs` values are clamped to `15000` |
 | Maximum HTTP response body | **256 KiB** | Response body is truncated via `io.LimitReader` |
+| Default / max WebSocket dial timeout | **10s / 15s** | `timeoutMs` in `pc_ws_connect` is clamped to `15000` ms |
+| WebSocket write timeout | **5 seconds** | Applies per frame in `pc_ws_send` |
+| Maximum WebSocket message size | **1 MiB** | Enforced on both incoming frames and `pc_ws_send` |
+| Maximum active WebSockets per plugin | **4** | Across all `connId` keys |
+| Dynamic option limits | **32 keys × 2,000 items** | Cached per plugin via `pc_set_dynamic_options` |
 | Minimum host timer interval | **250 ms** | Smaller non-zero intervals are clamped to `250` |
 | Maximum active timers per plugin | **16** | Across all `timerId` keys |
 | Log ring buffer | **200 entries** | Viewed in Studio Logs |
@@ -104,6 +109,7 @@ All string/JSON payloads passed to guest exports are UTF-8 encoded without NUL t
 | `pc_on_global_settings` | Optional | `(ptr: uint32, len: uint32) -> (rc: int32)` | `0` OK, `< 0` error |
 | `pc_on_config_action` | Optional | `(ptr: uint32, len: uint32) -> (rc: int32)` | `0` OK, `!= 0` surfaces error to UI without crashing module |
 | `pc_on_start` | Optional | `() -> (rc: int32)` | `0` OK, `!= 0` logged on startup |
+| `pc_on_ws_event` | Optional | `(ptr: uint32, len: uint32) -> (rc: int32)` | `0` OK, `< 0` error |
 
 ### 3.1 `pc_manifest() -> uint64`
 
@@ -192,14 +198,68 @@ All imports reside in the WebAssembly import module **`"poundcontrol"`**.
 | `pc_set_timer` | `(idPtr, idLen, ctxPtr, ctxLen, intervalMs: uint32) -> int32` | `0` OK, `< 0` error |
 | `pc_deck_nav` | `(cmdPtr, cmdLen: uint32) -> int32` | `0` OK, `< 0` error |
 | `pc_register_actions` | `(actionsPtr, actionsLen: uint32) -> int32` | `0` OK, `< 0` error |
+| `pc_ws_connect` | `(reqPtr, reqLen: uint32) -> int32` | `0` queued, `< 0` error |
+| `pc_ws_send` | `(idPtr, idLen, msgPtr, msgLen: uint32) -> int32` | `0` OK, `< 0` error |
+| `pc_ws_close` | `(idPtr, idLen: uint32) -> int32` | `0` OK, `< 0` error |
+| `pc_set_dynamic_options` | `(keyPtr, keyLen, optsPtr, optsLen: uint32) -> int32` | `0` OK, `< 0` error |
 
 ### 3.6 `pc_on_start() -> int32`
 
-Optional guest export called asynchronously once after the module is loaded and published in the plugin registry. Use it to initialize background polling timers via [`pc_set_timer`](#47-pc_set_timer) or dynamically register actions via [`pc_register_actions`](#49-pc_register_actions) without blocking `pc_manifest`.
+Optional guest export called asynchronously once after the module is loaded and published in the plugin registry (and whenever re-enabled after being disabled). Use it to initialize background polling timers via [`pc_set_timer`](#47-pc_set_timer), open persistent WebSockets via [`pc_ws_connect`](#410-pc_ws_connect), or dynamically register actions via [`pc_register_actions`](#49-pc_register_actions) without blocking `pc_manifest`.
+
+### 3.7 `pc_on_ws_event(ptr, len uint32) -> int32`
+
+Optional guest export invoked asynchronously when a sandboxed WebSocket opened via [`pc_ws_connect`](#410-pc_ws_connect) changes state or receives a text frame. Payload JSON (`GuestWSEvent`):
+
+```json
+{
+  "connId": "main",
+  "event": "message",
+  "data": "{...}",
+  "error": ""
+}
+```
+
+Supported `"event"` values: `"open"`, `"message"` (`"data"` holds the UTF-8 frame payload up to `1 MiB`), `"error"`, and `"closed"`.
 
 ### 4.9 `pc_register_actions`
 
 Replaces this module's active action catalog at runtime with the UTF-8 JSON array of [`GuestAction`](#51-manifest-json-schema) objects at `(actionsPtr, actionsLen)` and notifies Studio asynchronously to refresh the Action Catalog and reload visible deck tiles. Returns `0` OK, `-1` memory read error, `-2` invalid JSON, or `-3` update error.
+
+### 4.10 `pc_ws_connect`
+
+Queues an asynchronous outbound `ws://` or `wss://` connection using `GuestWSConnectRequest`:
+
+```json
+{
+  "connId": "main",
+  "url": "ws://127.0.0.1:8080/",
+  "headers": {
+    "X-Client": "PoundControl"
+  },
+  "timeoutMs": 10000
+}
+```
+
+- Enforces the plugin's effective host allowlist (`permissions.allowedHosts` plus any user-approved extra hosts in **Settings → Plugins**).
+- Reconnecting with an existing `connId` cleanly replaces the previous socket without emitting a spurious error.
+- Returns `0` queued, `-1` memory read error, `-2` invalid JSON / empty `connId` / malformed URL, `-3` URL blocked by host allowlist, `-4` connection limit (`4`) exceeded.
+
+### 4.11 `pc_ws_send`
+
+Sends a UTF-8 text frame (up to `1 MiB`) over an open WebSocket identified by `connId` with a 5-second write deadline.
+- Returns `0` OK, `-1` memory read error, `-2` empty `connId`, `-3` connection not open, `-4` write failed, `-5` payload exceeds `1 MiB`.
+
+### 4.12 `pc_ws_close`
+
+Cleanly closes the WebSocket identified by `connId` (if open) and stops its reader loop without emitting error events.
+- Returns `0` OK, `-1` memory read error, `-2` empty `connId`.
+
+### 4.13 `pc_set_dynamic_options`
+
+Publishes a JSON array of `SelectOption` objects (`[{"label": "...", "value": "..."}]`) into a host-side cache keyed by `(keyPtr, keyLen)` so Action Inspector `select` fields using `"optionsKey"` populate instantly without blocking the UI thread, and triggers live inspector dropdown refresh.
+- Passing `[]` clears the cached options for that key.
+- Returns `0` OK, `-1` memory read error, `-2` empty key / invalid JSON, `-3` option key (`32`) or item (`2000`) limit exceeded.
 
 ### 4.1 `pc_update_visual`
 
@@ -415,7 +475,7 @@ Each field object supports: `key`, `label`, `type`, `section`, `default`, `place
 | `"password"` | Masked secret input + Clear checkbox | `string` | Stored in **OS keyring** (not `config.json`) in `globalSettingsSchema`. Omitting keeps existing secret; `""` clears it |
 | `"number"` | Numeric entry | `int` or `float64` | Parsed cleanly back to numeric JSON |
 | `"bool"` | Checkbox | `bool` | Toggle flag |
-| `"select"` | Dropdown (`options`) or editable combo (`optionsKey`) | `string` | Static choices via `"options": [{"label","value"}]` |
+| `"select"` | Dropdown (`options`) or editable combo (`optionsKey`) | `string` | Static choices via `"options": [{"label","value"}]`; live editable choices via `"optionsKey"` + `pc_set_dynamic_options` |
 | `"color"` | Color swatch picker + `#RRGGBB` input | `string` (`"#RRGGBB"`) | Validated as `#RRGGBB` hex |
 | `"image"` | Image file chooser + preview/import | `string` | Imports assets cleanly |
 | `"file"` | File picker + path entry | `string` | Optional `"fileExtensions": [".wav", ".mp3"]` filter |

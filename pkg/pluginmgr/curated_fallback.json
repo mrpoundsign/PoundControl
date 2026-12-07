@@ -32,6 +32,23 @@
         "localhost:8765"
       ],
       "featured": true
+    },
+    {
+      "id": "com.github.mrpoundsign.poundcontrol.streamerbot",
+      "name": "Streamer.bot",
+      "kind": "wasm",
+      "author": "mrpoundsign",
+      "category": "Streaming",
+      "description": "Control Streamer.bot actions, code triggers, live global variables, and viewer counts over WebSocket with SHA-256 auth.",
+      "repository": "https://github.com/mrpoundsign/PoundControl-StreamerBot",
+      "assetName": "poundcontrol-streamerbot.wasm",
+      "icon": "https://raw.githubusercontent.com/mrpoundsign/PoundControl-StreamerBot/main/assets/logo.svg",
+      "allowedHosts": [
+        "127.0.0.1",
+        "localhost"
+      ],
+      "minAppVersion": "0.1.7",
+      "featured": true
     }
   ]
 }

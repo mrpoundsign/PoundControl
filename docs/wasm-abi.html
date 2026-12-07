@@ -86,7 +86,7 @@
           <ul>
             <li>Modules <strong>must</strong> be built as <strong>WASI reactors</strong> exporting <code>_initialize</code> (and must <strong>not</strong> export <code>_start</code> without <code>_initialize</code>). Command modules exporting <code>_start</code> exit on return and are rejected at load time with an error card in <strong>Settings &rarr; Plugins</strong>.</li>
             <li><strong>Enabled WASI host capabilities:</strong> Wall clock (<code>walltime</code>), monotonic clock (<code>nanotime</code>), <code>nanosleep</code>, and cryptographically secure randomness (<code>rand.Reader</code>).</li>
-            <li><strong>Disabled capabilities (by design):</strong> No host filesystem preopens, no raw TCP/UDP sockets, no environment variables, and no subprocess execution. All outbound network requests go through the sandboxed <a href="#import-http"><code>pc_http_request</code></a> import and require explicit <code>permissions.allowedHosts</code> entries in <code>pc_manifest</code>.</li>
+            <li><strong>Disabled capabilities (by design):</strong> No host filesystem preopens, no raw TCP/UDP sockets, no environment variables, and no subprocess execution. All outbound network requests and WebSocket connections go through the sandboxed <a href="#import-http"><code>pc_http_request</code></a> and <a href="#import-ws-connect"><code>pc_ws_connect</code></a> imports, governed by <code>permissions.allowedHosts</code> in <code>pc_manifest</code> plus any optional per-plugin <strong>Allowed Hosts</strong> approved by the user in <strong>Settings &rarr; Plugins</strong>.</li>
           </ul>
 
           <figure class="code-figure">
@@ -140,8 +140,8 @@
                 </tr>
                 <tr>
                   <th scope="row">Default guest call timeout</th>
-                  <td><strong>5 seconds</strong></td>
-                  <td>Applies to <code>_initialize</code>, <code>pc_manifest</code>, <code>pc_handle_event</code>, <code>pc_on_timer</code>, <code>pc_on_global_settings</code></td>
+                  <td><strong>20 seconds</strong></td>
+                  <td>Applies to <code>_initialize</code>, <code>pc_manifest</code>, <code>pc_handle_event</code>, <code>pc_on_timer</code>, <code>pc_on_global_settings</code>, <code>pc_on_start</code>, <code>pc_on_ws_event</code></td>
                 </tr>
                 <tr>
                   <th scope="row"><code>pc_on_config_action</code> call timeout</th>
@@ -162,6 +162,31 @@
                   <th scope="row">Maximum HTTP response body</th>
                   <td><strong>256 KiB</strong></td>
                   <td>Response body is truncated via <code>io.LimitReader</code></td>
+                </tr>
+                <tr>
+                  <th scope="row">Default / max WebSocket dial timeout</th>
+                  <td><strong>10s / 15s</strong></td>
+                  <td><code>timeoutMs</code> in <code>pc_ws_connect</code> is clamped to <code>15000</code> ms</td>
+                </tr>
+                <tr>
+                  <th scope="row">WebSocket write timeout</th>
+                  <td><strong>5 seconds</strong></td>
+                  <td>Applies per frame in <code>pc_ws_send</code></td>
+                </tr>
+                <tr>
+                  <th scope="row">Maximum WebSocket message size</th>
+                  <td><strong>1 MiB</strong></td>
+                  <td>Enforced on both incoming frames and <code>pc_ws_send</code></td>
+                </tr>
+                <tr>
+                  <th scope="row">Maximum active WebSockets per plugin</th>
+                  <td><strong>4</strong></td>
+                  <td>Across all <code>connId</code> keys</td>
+                </tr>
+                <tr>
+                  <th scope="row">Dynamic option limits</th>
+                  <td><strong>32 keys &times; 2,000 items</strong></td>
+                  <td>Cached per plugin via <code>pc_set_dynamic_options</code></td>
                 </tr>
                 <tr>
                   <th scope="row">Minimum host timer interval</th>
@@ -302,6 +327,12 @@
                   <td><code>() -&gt; (rc: int32)</code></td>
                   <td><code>0</code> OK, <code>!= 0</code> logged on startup</td>
                 </tr>
+                <tr>
+                  <th scope="row"><code>pc_on_ws_event</code></th>
+                  <td><span class="status-badge status-optional">Optional</span></td>
+                  <td><code>(ptr: uint32, len: uint32) -&gt; (rc: int32)</code></td>
+                  <td><code>0</code> OK, <code>&lt; 0</code> error</td>
+                </tr>
               </tbody>
             </table>
           </div>
@@ -416,8 +447,33 @@
 
           <h3>3.6 <code>pc_on_start() -&gt; int32</code></h3>
           <p>
-            Optional guest export called asynchronously once after the module is loaded and published in the plugin registry. Use it to initialize background polling timers via <a href="#import-timer"><code>pc_set_timer</code></a> or dynamically register actions via <a href="#import-register-actions"><code>pc_register_actions</code></a> without blocking <code>pc_manifest</code>.
+            Optional guest export called asynchronously once after the module is loaded and published in the plugin registry (and whenever re-enabled after being disabled). Use it to initialize background polling timers via <a href="#import-timer"><code>pc_set_timer</code></a>, open persistent WebSockets via <a href="#import-ws-connect"><code>pc_ws_connect</code></a>, or dynamically register actions via <a href="#import-register-actions"><code>pc_register_actions</code></a> without blocking <code>pc_manifest</code>.
           </p>
+
+          <h3>3.7 <code>pc_on_ws_event(ptr, len uint32) -&gt; int32</code></h3>
+          <p>Optional guest export invoked asynchronously when a sandboxed WebSocket opened via <a href="#import-ws-connect"><code>pc_ws_connect</code></a> changes state or receives a text frame. Payload JSON (<code>GuestWSEvent</code>):</p>
+          <figure class="code-figure">
+            <figcaption>GuestWSEvent JSON payload</figcaption>
+            <div class="copyable">
+              <pre><code id="code-ws-event">{
+  "connId": "main",
+  "event": "message",
+  "data": "{...}",
+  "error": ""
+}</code></pre>
+              <button type="button" class="copy-button" command="--copy" commandfor="code-ws-event" aria-label="Copy code snippet">
+                <svg class="icon-copy" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                  <rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect>
+                  <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path>
+                </svg>
+                <svg class="icon-check" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                  <polyline points="20 6 9 17 4 12"></polyline>
+                </svg>
+              </button>
+              <span class="tip" role="status"></span>
+            </div>
+          </figure>
+          <p>Supported <code>"event"</code> values: <code>"open"</code>, <code>"message"</code> (<code>"data"</code> holds the UTF-8 frame payload up to <code>1 MiB</code>), <code>"error"</code>, and <code>"closed"</code>.</p>
         </section>
 
         <section id="imports" class="doc-section" tabindex="-1">
@@ -478,6 +534,26 @@
                 <tr>
                   <th scope="row"><code>pc_register_actions</code></th>
                   <td><code>(actionsPtr, actionsLen: uint32) -&gt; int32</code></td>
+                  <td><code>0</code> OK, <code>&lt; 0</code> error</td>
+                </tr>
+                <tr>
+                  <th scope="row"><code>pc_ws_connect</code></th>
+                  <td><code>(reqPtr, reqLen: uint32) -&gt; int32</code></td>
+                  <td><code>0</code> queued, <code>&lt; 0</code> error</td>
+                </tr>
+                <tr>
+                  <th scope="row"><code>pc_ws_send</code></th>
+                  <td><code>(idPtr, idLen, msgPtr, msgLen: uint32) -&gt; int32</code></td>
+                  <td><code>0</code> OK, <code>&lt; 0</code> error</td>
+                </tr>
+                <tr>
+                  <th scope="row"><code>pc_ws_close</code></th>
+                  <td><code>(idPtr, idLen: uint32) -&gt; int32</code></td>
+                  <td><code>0</code> OK, <code>&lt; 0</code> error</td>
+                </tr>
+                <tr>
+                  <th scope="row"><code>pc_set_dynamic_options</code></th>
+                  <td><code>(keyPtr, keyLen, optsPtr, optsLen: uint32) -&gt; int32</code></td>
                   <td><code>0</code> OK, <code>&lt; 0</code> error</td>
                 </tr>
               </tbody>
@@ -642,6 +718,46 @@
             Replaces this module's active action catalog at runtime with the UTF-8 JSON array of <code>GuestAction</code> objects at <code>(actionsPtr, actionsLen)</code> and notifies Studio asynchronously to refresh the Action Catalog and reload visible deck tiles.
           </p>
           <p>Returns <code>0</code> OK, <code>-1</code> memory read error, <code>-2</code> invalid JSON, or <code>-3</code> update error.</p>
+
+          <h3 id="import-ws-connect">4.10 <code>pc_ws_connect</code></h3>
+          <p>Queues an asynchronous outbound <code>ws://</code> or <code>wss://</code> connection using <code>GuestWSConnectRequest</code>:</p>
+          <figure class="code-figure">
+            <figcaption>GuestWSConnectRequest JSON payload</figcaption>
+            <div class="copyable">
+              <pre><code id="code-ws-connect">{
+  "connId": "main",
+  "url": "ws://127.0.0.1:8080/",
+  "headers": {
+    "X-Client": "PoundControl"
+  },
+  "timeoutMs": 10000
+}</code></pre>
+              <button type="button" class="copy-button" command="--copy" commandfor="code-ws-connect" aria-label="Copy code snippet">
+                <svg class="icon-copy" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                  <rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect>
+                  <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path>
+                </svg>
+                <svg class="icon-check" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                  <polyline points="20 6 9 17 4 12"></polyline>
+                </svg>
+              </button>
+              <span class="tip" role="status"></span>
+            </div>
+          </figure>
+          <ul>
+            <li>Enforces the plugin's effective host allowlist (<code>permissions.allowedHosts</code> plus any user-approved extra hosts in <strong>Settings &rarr; Plugins</strong>).</li>
+            <li>Reconnecting with an existing <code>connId</code> cleanly replaces the previous socket without emitting a spurious error.</li>
+            <li>Returns <code>0</code> queued, <code>-1</code> memory read error, <code>-2</code> invalid JSON / empty <code>connId</code> / malformed URL, <code>-3</code> URL blocked by host allowlist, <code>-4</code> connection limit (<code>4</code>) exceeded.</li>
+          </ul>
+
+          <h3 id="import-ws-send">4.11 <code>pc_ws_send</code></h3>
+          <p>Sends a UTF-8 text frame (up to <code>1 MiB</code>) over an open WebSocket identified by <code>connId</code> with a 5-second write deadline. Returns <code>0</code> OK, <code>-1</code> memory read error, <code>-2</code> empty <code>connId</code>, <code>-3</code> connection not open, <code>-4</code> write failed, <code>-5</code> payload exceeds <code>1 MiB</code>.</p>
+
+          <h3 id="import-ws-close">4.12 <code>pc_ws_close</code></h3>
+          <p>Cleanly closes the WebSocket identified by <code>connId</code> (if open) and stops its reader loop without emitting error events. Returns <code>0</code> OK, <code>-1</code> memory read error, <code>-2</code> empty <code>connId</code>.</p>
+
+          <h3 id="import-dynamic-options">4.13 <code>pc_set_dynamic_options</code></h3>
+          <p>Publishes a JSON array of <code>SelectOption</code> objects (<code>[{"label": "...", "value": "..."}]</code>) into a host-side cache keyed by <code>(keyPtr, keyLen)</code> so Action Inspector <code>select</code> fields using <code>"optionsKey"</code> populate instantly without blocking the UI thread, and triggers live inspector dropdown refresh. Passing <code>[]</code> clears the cached options for that key. Returns <code>0</code> OK, <code>-1</code> memory read error, <code>-2</code> empty key / invalid JSON, <code>-3</code> option key (<code>32</code>) or item (<code>2000</code>) limit exceeded.</p>
         </section>
 
         <section id="manifest" class="doc-section" tabindex="-1">
@@ -794,7 +910,7 @@
                   <th scope="row"><code>"select"</code></th>
                   <td>Dropdown (<code>options</code>) or editable combo (<code>optionsKey</code>)</td>
                   <td><code>string</code></td>
-                  <td>Static choices via <code>"options": [{"label","value"}]</code></td>
+                  <td>Static choices via <code>"options": [{"label","value"}]</code>; live editable choices via <code>"optionsKey"</code> + <code>pc_set_dynamic_options</code></td>
                 </tr>
                 <tr>
                   <th scope="row"><code>"color"</code></th>

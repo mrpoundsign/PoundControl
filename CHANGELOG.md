@@ -1,5 +1,15 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+- **WebAssembly WebSocket Client, User-Approved Extra Hosts & Dynamic Inspector Options (`pkg/wasmplugin`, `internal/ui`)**:
+  - Added sandboxed outbound `ws://`/`wss://` WebSocket client host imports (`pc_ws_connect`, `pc_ws_send`, `pc_ws_close`) and guest event callback (`pc_on_ws_event`) to the WebAssembly plugin ABI, capped at 4 connections and 1 MiB frames per plugin with automatic teardown on reload, failure, or disable.
+  - Added per-plugin user-approved network host overrides (`HostConfig.ExtraPluginHosts` and **Settings → Plugins → Allowed Hosts**) applied live across both `pc_http_request` and `pc_ws_connect` for dual-PC / LAN setups.
+  - Added `pc_set_dynamic_options` host import and `plugin.DynamicOptionsProvider` / `plugin.PluginLifecycleListener` (`SetPluginEnabled`) implementations on `wasmplugin.Provider`, wired to live Action Inspector combobox refreshes (`MainWindow.RefreshDynamicOptions`).
+  - Documented the new exports, imports, limits, and host approval workflow in [docs/WASM_PLUGIN_ABI.md](docs/WASM_PLUGIN_ABI.md) and `docs/wasm-abi.html`.
+  - Synced the `Streamer.bot` WebAssembly plugin entry into the embedded curated catalog fallback (`pkg/pluginmgr/curated_fallback.json`).
+
 ## v0.1.6 — 2026-12-02
 
 ### Added
