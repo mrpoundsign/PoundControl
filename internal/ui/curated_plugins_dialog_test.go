@@ -2,7 +2,10 @@ package ui
 
 import (
 	"bytes"
+	"crypto/ed25519"
+	"crypto/rand"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -309,6 +312,23 @@ func main() {}
 	return raw
 }
 
+func signTestUIEnvelope(t *testing.T, priv ed25519.PrivateKey, doc any) []byte {
+	t.Helper()
+	payload, err := json.Marshal(doc)
+	if err != nil {
+		t.Fatalf("Marshal(payload) error = %v", err)
+	}
+	sig := ed25519.Sign(priv, payload)
+	out, err := json.Marshal(map[string]any{
+		"payload":   payload,
+		"signature": sig,
+	})
+	if err != nil {
+		t.Fatalf("Marshal(envelope) error = %v", err)
+	}
+	return out
+}
+
 func TestCuratedPluginsDialogSearchInstallAndUpdate(t *testing.T) {
 	drainUI()
 	testApp := test.NewApp()
@@ -317,6 +337,11 @@ func TestCuratedPluginsDialogSearchInstallAndUpdate(t *testing.T) {
 		testApp.Quit()
 	})
 	testApp.Settings().SetTheme(&StudioTheme{})
+
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey() error = %v", err)
+	}
 
 	const twitchUUID = "com.github.mrpoundsign.poundcontrol.twitch"
 	v1Bytes := buildWasmTestBinary(t, twitchUUID, "Twitch", "0.1.0")
@@ -344,7 +369,7 @@ func TestCuratedPluginsDialogSearchInstallAndUpdate(t *testing.T) {
 		switch r.URL.Path {
 		case "/catalog.json":
 			w.Header().Set("Content-Type", "application/json")
-			_ = json.NewEncoder(w).Encode(map[string]any{
+			_, _ = w.Write(signTestUIEnvelope(t, priv, map[string]any{
 				"version": 1,
 				"plugins": []map[string]any{
 					{
@@ -370,7 +395,7 @@ func TestCuratedPluginsDialogSearchInstallAndUpdate(t *testing.T) {
 						"repository":  "https://github.com/example/audio-helper",
 					},
 				},
-			})
+			}))
 		case "/logo.svg":
 			w.Header().Set("Content-Type", "image/svg+xml")
 			_, _ = w.Write([]byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><rect width="24" height="24" fill="#9146FF"/></svg>`))
@@ -436,6 +461,7 @@ func TestCuratedPluginsDialogSearchInstallAndUpdate(t *testing.T) {
 
 	curatedCli := &pluginmgr.CuratedClient{
 		CatalogURL:       srv.URL + "/catalog.json",
+		PublicKey:        base64.RawURLEncoding.EncodeToString(pub),
 		GitHubAPIBaseURL: srv.URL,
 		HTTPClient:       srv.Client(),
 	}

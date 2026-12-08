@@ -10,6 +10,11 @@
   - Documented the new exports, imports, limits, and host approval workflow in [docs/WASM_PLUGIN_ABI.md](docs/WASM_PLUGIN_ABI.md) and `docs/wasm-abi.html`.
   - Synced the `Streamer.bot` WebAssembly plugin entry into the embedded curated catalog fallback (`pkg/pluginmgr/curated_fallback.json`).
 
+### Security
+- **Ed25519 Signed Curated Plugin & Icon Pack Catalogs (`pkg/pluginmgr`, `pkg/iconpack`)**:
+  - Updated `CuratedClient` and `iconpack.CatalogClient` to fetch approved signed catalogs from `mrpoundsign/PoundControl-Plugins` `releases/latest/download/{catalog,iconpacks}.json` and fail closed unless the Ed25519 signature verifies against the embedded `public.key`.
+  - Updated the embedded offline `curated_fallback.json` snapshots to signed envelopes (including the curated **NVIDIA Broadcast** Wasm plugin).
+
 ## v0.1.6 — 2026-12-02
 
 ### Added

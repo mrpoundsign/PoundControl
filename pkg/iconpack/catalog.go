@@ -2,8 +2,10 @@ package iconpack
 
 import (
 	"context"
+	"crypto/ed25519"
 	"crypto/sha256"
 	_ "embed"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -19,8 +21,8 @@ import (
 	"time"
 )
 
-// DefaultCuratedCatalogURL is the live curated icon pack catalog hosted in mrpoundsign/PoundControl-Plugins.
-const DefaultCuratedCatalogURL = "https://raw.githubusercontent.com/mrpoundsign/PoundControl-Plugins/main/iconpacks.json"
+// DefaultCuratedCatalogURL is the signed curated icon pack catalog published in mrpoundsign/PoundControl-Plugins releases.
+const DefaultCuratedCatalogURL = "https://github.com/mrpoundsign/PoundControl-Plugins/releases/latest/download/iconpacks.json"
 
 const (
 	maxCatalogBytes  = 4 * 1024 * 1024
@@ -28,6 +30,9 @@ const (
 	maxDownloadBytes = 64 * 1024 * 1024
 	catalogCacheTTL  = 5 * time.Minute
 )
+
+//go:embed public.key
+var embeddedCatalogPublicKey string
 
 //go:embed curated_fallback.json
 var curatedFallbackJSON []byte
@@ -40,6 +45,7 @@ type cachedIcon struct {
 // CatalogClient fetches, caches, and downloads verified curated icon packs from iconpacks.json.
 type CatalogClient struct {
 	CatalogURL         string
+	PublicKey          string
 	HTTPClient         *http.Client
 	AllowInsecureTests bool
 
@@ -71,6 +77,13 @@ func (c *CatalogClient) catalogURL() string {
 	return DefaultCuratedCatalogURL
 }
 
+func (c *CatalogClient) publicKey() string {
+	if c != nil && strings.TrimSpace(c.PublicKey) != "" {
+		return strings.TrimSpace(c.PublicKey)
+	}
+	return embeddedCatalogPublicKey
+}
+
 // Fetch retrieves and parses iconpacks.json, falling back to the embedded snapshot when offline.
 func (c *CatalogClient) Fetch(ctx context.Context, forceRefresh bool) (entries []CatalogEntry, fromFallback bool, err error) {
 	c.mu.Lock()
@@ -81,7 +94,15 @@ func (c *CatalogClient) Fetch(ctx context.Context, forceRefresh bool) (entries [
 	}
 	c.mu.Unlock()
 
-	if remote, remErr := c.fetchRemote(ctx); remErr == nil {
+	if raw, ok, remErr := c.fetchRemote(ctx); remErr == nil && ok {
+		payload, sigErr := verifySignedCatalog(raw, c.publicKey())
+		if sigErr != nil {
+			return nil, false, sigErr
+		}
+		remote, parseErr := parseCatalogJSON(payload)
+		if parseErr != nil {
+			return nil, false, parseErr
+		}
 		c.mu.Lock()
 		c.cached = slices.Clone(remote)
 		c.fetchedAt = time.Now()
@@ -89,37 +110,56 @@ func (c *CatalogClient) Fetch(ctx context.Context, forceRefresh bool) (entries [
 		return remote, false, nil
 	}
 
-	fallback, fbErr := parseCatalogJSON(curatedFallbackJSON)
+	payload, sigErr := verifySignedCatalog(curatedFallbackJSON, embeddedCatalogPublicKey)
+	if sigErr != nil {
+		return nil, true, fmt.Errorf("verify embedded fallback icon pack catalog: %w", sigErr)
+	}
+	fallback, fbErr := parseCatalogJSON(payload)
 	if fbErr != nil {
 		return nil, true, fmt.Errorf("parse embedded fallback icon pack catalog: %w", fbErr)
 	}
 	return fallback, true, nil
 }
 
-func (c *CatalogClient) fetchRemote(ctx context.Context) ([]CatalogEntry, error) {
+func (c *CatalogClient) fetchRemote(ctx context.Context) ([]byte, bool, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.catalogURL(), nil)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	req.Header.Set("User-Agent", "PoundControl-IconPack-Client")
 	req.Header.Set("Accept", "application/json")
 
 	resp, err := c.httpClient().Do(req)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("icon pack catalog returned HTTP %d", resp.StatusCode)
+		return nil, false, fmt.Errorf("icon pack catalog returned HTTP %d", resp.StatusCode)
 	}
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxCatalogBytes+1))
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	if len(raw) > maxCatalogBytes {
-		return nil, errors.New("icon pack catalog exceeds size limit")
+		return nil, false, errors.New("icon pack catalog exceeds size limit")
 	}
-	return parseCatalogJSON(raw)
+	return raw, true, nil
+}
+
+func verifySignedCatalog(raw []byte, pubKeyB64 string) ([]byte, error) {
+	var env struct {
+		Payload   []byte `json:"payload"`
+		Signature []byte `json:"signature"`
+	}
+	if err := json.Unmarshal(raw, &env); err != nil {
+		return nil, errors.New("invalid icon pack catalog signature")
+	}
+	key, err := base64.RawURLEncoding.DecodeString(strings.TrimSpace(pubKeyB64))
+	if err != nil || len(key) != ed25519.PublicKeySize || len(env.Payload) == 0 || !ed25519.Verify(key, env.Payload, env.Signature) {
+		return nil, errors.New("invalid icon pack catalog signature")
+	}
+	return env.Payload, nil
 }
 
 // FetchIcon downloads and caches the preview icon for a curated pack entry.

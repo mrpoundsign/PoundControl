@@ -2,18 +2,43 @@ package iconpack
 
 import (
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 )
 
+func signTestIconPackDoc(t *testing.T, priv ed25519.PrivateKey, doc any) []byte {
+	t.Helper()
+	payload, err := json.Marshal(doc)
+	if err != nil {
+		t.Fatalf("Marshal(payload) error = %v", err)
+	}
+	sig := ed25519.Sign(priv, payload)
+	out, err := json.Marshal(map[string]any{
+		"payload":   payload,
+		"signature": sig,
+	})
+	if err != nil {
+		t.Fatalf("Marshal(envelope) error = %v", err)
+	}
+	return out
+}
+
 func TestCatalogFetchRemoteAndFallback(t *testing.T) {
 	ctx := context.Background()
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey() error = %v", err)
+	}
 
 	// Offline / HTTP 500 falls back cleanly to embedded curated_fallback.json.
 	errSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -69,7 +94,7 @@ func TestCatalogFetchRemoteAndFallback(t *testing.T) {
 			},
 		},
 	}
-	rawJSON, _ := json.Marshal(payload)
+	rawJSON := signTestIconPackDoc(t, priv, payload)
 
 	hits := 0
 	okSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -80,6 +105,7 @@ func TestCatalogFetchRemoteAndFallback(t *testing.T) {
 
 	liveClient := &CatalogClient{
 		CatalogURL:         okSrv.URL + "/iconpacks.json",
+		PublicKey:          base64.RawURLEncoding.EncodeToString(pub),
 		HTTPClient:         okSrv.Client(),
 		AllowInsecureTests: true,
 	}
@@ -168,5 +194,57 @@ func TestCatalogDownloadAndSHA256Verification(t *testing.T) {
 	iconBytes, _, err := client.FetchIcon(ctx, goodEntry)
 	if err != nil || !strings.Contains(string(iconBytes), "<svg") {
 		t.Fatalf("FetchIcon() failed: len=%d err=%v", len(iconBytes), err)
+	}
+}
+
+func TestCatalogClientRejectsInvalidSignatures(t *testing.T) {
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey() error = %v", err)
+	}
+	_, otherPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey(other) error = %v", err)
+	}
+
+	validDoc := map[string]any{
+		"version": 1,
+		"packs":   []CatalogEntry{},
+	}
+
+	var mode atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		switch mode.Load() {
+		case 0:
+			_ = json.NewEncoder(w).Encode(validDoc)
+		case 1:
+			payload, _ := json.Marshal(validDoc)
+			sig := ed25519.Sign(priv, payload)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"payload":   append(payload, ' '),
+				"signature": sig,
+			})
+		case 2:
+			_, _ = w.Write(signTestIconPackDoc(t, otherPriv, validDoc))
+		}
+	}))
+	defer srv.Close()
+
+	client := &CatalogClient{
+		CatalogURL:         srv.URL + "/iconpacks.json",
+		PublicKey:          base64.RawURLEncoding.EncodeToString(pub),
+		HTTPClient:         srv.Client(),
+		AllowInsecureTests: true,
+	}
+
+	for tc := range int32(3) {
+		mode.Store(tc)
+		entries, fromFallback, fetchErr := client.Fetch(context.Background(), true)
+		if fetchErr == nil || !strings.Contains(fetchErr.Error(), "signature") {
+			t.Fatalf("case %d: expected signature error, got entries=%d err=%v", tc, len(entries), fetchErr)
+		}
+		if fromFallback {
+			t.Fatalf("case %d: must fail closed on invalid remote signature", tc)
+		}
 	}
 }
