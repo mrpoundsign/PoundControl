@@ -5,6 +5,9 @@ package ui
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/base64"
 	"encoding/json"
 	"image"
 	"image/png"
@@ -595,12 +598,20 @@ func startMockOBSServerForDocShots(t *testing.T) (host string, port int) {
 	return u.Hostname(), p
 }
 
-func startMockCuratedCatalogServer(t *testing.T) *httptest.Server {
+func startMockCuratedCatalogServer(t *testing.T) (*httptest.Server, string) {
 	t.Helper()
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey() error = %v", err)
+	}
 	twitchSVG := `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" rx="14" fill="#9146FF"/><path fill="#FFFFFF" d="M18 14h32v23l-9 9h-8l-6 6v-6h-9V14zm6 5v20h7v6l6-6h7l5-5V19H24zm10 6h4v10h-4V25zm9 0h4v10h-4V25z"/></svg>`
 	townCrierSVG := `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" rx="14" fill="#0F172A" stroke="#38BDF8" stroke-width="3"/><path fill="#38BDF8" d="M16 26h10l14-10v32L26 38H16V26zm28-4c4.4 3.2 4.4 16.8 0 20l-2.8-3.2c2.5-2.1 2.5-11.5 0-13.6L44 22z"/></svg>`
 	obsNotesSVG := `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" rx="14" fill="#1E293B" stroke="#34D399" stroke-width="3"/><circle cx="32" cy="32" r="14" fill="none" stroke="#34D399" stroke-width="4"/><circle cx="32" cy="32" r="5" fill="#34D399"/></svg>`
 
+	catPub, catPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey(iconpack) error = %v", err)
+	}
 	var srv *httptest.Server
 	mux := http.NewServeMux()
 	mux.HandleFunc("/icons/twitch.svg", func(w http.ResponseWriter, _ *http.Request) {
@@ -659,12 +670,12 @@ func startMockCuratedCatalogServer(t *testing.T) *httptest.Server {
 				},
 			},
 		}
-		_ = json.NewEncoder(w).Encode(payload)
+		_, _ = w.Write(signTestUIEnvelope(t, priv, payload))
 	})
 
 	srv = httptest.NewServer(mux)
 	t.Cleanup(srv.Close)
-	return srv
+	return srv, base64.RawURLEncoding.EncodeToString(pub)
 }
 
 func seedDocShotsIconPacks(t *testing.T, tmpDir string) (mgr *iconpack.Manager, cat *iconpack.CatalogClient, creatorDir string) {
@@ -801,6 +812,10 @@ func seedDocShotsIconPacks(t *testing.T, tmpDir string) (mgr *iconpack.Manager, 
 			_, _ = w.Write([]byte(body))
 		})
 	}
+	catPub, catPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey(iconpack) error = %v", err)
+	}
 	var srv *httptest.Server
 	mux.HandleFunc("/iconpacks.json", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -844,13 +859,14 @@ func seedDocShotsIconPacks(t *testing.T, tmpDir string) (mgr *iconpack.Manager, 
 				},
 			},
 		}
-		_ = json.NewEncoder(w).Encode(doc)
+		_, _ = w.Write(signTestUIEnvelope(t, catPriv, doc))
 	})
 	srv = httptest.NewServer(mux)
 	t.Cleanup(srv.Close)
 
 	cat = &iconpack.CatalogClient{
 		CatalogURL:         srv.URL + "/iconpacks.json",
+		PublicKey:          base64.RawURLEncoding.EncodeToString(catPub),
 		HTTPClient:         srv.Client(),
 		AllowInsecureTests: true,
 	}
@@ -1230,9 +1246,10 @@ func TestGenerateDocShots(t *testing.T) {
 	}
 
 	// Start offline mock curated catalog + icon server.
-	catSrv := startMockCuratedCatalogServer(t)
+	catSrv, catPubKey := startMockCuratedCatalogServer(t)
 	curatedClient := &pluginmgr.CuratedClient{
 		CatalogURL: catSrv.URL + "/catalog.json",
+		PublicKey:  catPubKey,
 		HTTPClient: catSrv.Client(),
 	}
 	mgr := pluginmgr.NewManager(curatedClient, nil, wasmHost, sdHost)

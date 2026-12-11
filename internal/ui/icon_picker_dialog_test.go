@@ -1,6 +1,9 @@
 package ui
 
 import (
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/base64"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -153,14 +156,22 @@ func TestIconPacksViewBuildsAndCleansUp(t *testing.T) {
 	win := testApp.NewWindow("Icon Packs Test")
 	defer win.Close()
 
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey() error = %v", err)
+	}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		_, _ = w.Write([]byte(`{"version":1,"packs":[]}`))
+		_, _ = w.Write(signTestUIEnvelope(t, priv, map[string]any{
+			"version": 1,
+			"packs":   []any{},
+		}))
 	}))
 	defer srv.Close()
 
 	mgr := iconpack.NewManager(filepath.Join(t.TempDir(), "iconpacks"))
 	cat := &iconpack.CatalogClient{
 		CatalogURL:         srv.URL + "/iconpacks.json",
+		PublicKey:          base64.RawURLEncoding.EncodeToString(pub),
 		HTTPClient:         srv.Client(),
 		AllowInsecureTests: true,
 	}

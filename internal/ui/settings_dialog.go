@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"image"
+	"maps"
 	"slices"
 	"strings"
 	"sync"
@@ -1674,7 +1675,8 @@ func buildWasmPluginSection(
 		reloadAll("Reloaded external plugins")
 	})
 
-	refreshState := func() {
+	var refreshState func()
+	refreshState = func() {
 		curCfg := wasmCtrl.HostConfig()
 		extraContainer.Objects = nil
 		if len(curCfg.ExtraPaths) == 0 {
@@ -1734,7 +1736,10 @@ func buildWasmPluginSection(
 					metaText += " • by " + st.Author
 				}
 				if len(st.AllowedHosts) > 0 {
-					metaText += "\nAllowed HTTP hosts: " + strings.Join(st.AllowedHosts, ", ")
+					metaText += "\nAllowed hosts: " + strings.Join(st.AllowedHosts, ", ")
+				}
+				if len(st.UserAllowedHosts) > 0 {
+					metaText += "\nUser-approved hosts: " + strings.Join(st.UserAllowedHosts, ", ")
 				}
 				metaText += "\n" + st.Path
 				if st.Error != "" {
@@ -1759,6 +1764,12 @@ func buildWasmPluginSection(
 					pluginUUID := st.UUID
 					btns = append(btns, widget.NewButtonWithIcon("Configure", theme.SettingsIcon(), func() {
 						onConfigurePlugin(pluginUUID)
+					}))
+				}
+				if st.UUID != "" {
+					statusCopy := st
+					btns = append(btns, widget.NewButtonWithIcon("Allowed Hosts", theme.ComputerIcon(), func() {
+						openWasmAllowedHostsDialog(win, wasmCtrl, statusCopy, refreshState, onStatus)
 					}))
 				}
 				if managed && st.UUID != "" {
@@ -1809,4 +1820,163 @@ func buildWasmPluginSection(
 		updCancel()
 	}
 	return content, refreshState, cleanup
+}
+
+func openWasmAllowedHostsDialog(
+	win fyne.Window,
+	wasmCtrl WasmPluginController,
+	st wasmplugin.PluginStatus,
+	onUpdated func(),
+	onStatus func(string),
+) {
+	if win == nil || wasmCtrl == nil || strings.TrimSpace(st.UUID) == "" {
+		return
+	}
+
+	pluginName := strings.TrimSpace(st.Name)
+	if pluginName == "" {
+		pluginName = st.UUID
+	}
+
+	introLbl := widget.NewLabel("Manifest-declared hosts are always allowed. Add extra hostnames, IPs, or host:port entries (such as 192.168.1.50:8080) to grant this plugin access to remote or LAN services.")
+	introLbl.Wrapping = fyne.TextWrapWord
+
+	manifestText := "None declared in plugin manifest."
+	if len(st.AllowedHosts) > 0 {
+		manifestText = strings.Join(st.AllowedHosts, ", ")
+	}
+	manifestLbl := widget.NewLabel(manifestText)
+	manifestLbl.Wrapping = fyne.TextWrapWord
+
+	extraList := container.NewVBox()
+	errLbl := widget.NewLabel("")
+	errLbl.Wrapping = fyne.TextWrapWord
+	errLbl.Importance = widget.DangerImportance
+	errLbl.Hide()
+
+	setErr := func(msg string) {
+		if msg == "" {
+			errLbl.SetText("")
+			errLbl.Hide()
+			return
+		}
+		errLbl.SetText(msg)
+		errLbl.Show()
+	}
+
+	var refreshExtra func()
+	refreshExtra = func() {
+		extraList.Objects = nil
+		cfg := wasmCtrl.HostConfig()
+		hosts := cfg.ExtraPluginHosts[st.UUID]
+		if len(hosts) == 0 {
+			emptyLbl := widget.NewLabel("No user-approved hosts configured.")
+			emptyLbl.Wrapping = fyne.TextWrapWord
+			extraList.Add(emptyLbl)
+		} else {
+			for _, h := range hosts {
+				hostVal := h
+				hostLbl := widget.NewLabel(hostVal)
+				hostLbl.Wrapping = fyne.TextWrapBreak
+				rmBtn := widget.NewButtonWithIcon("", theme.DeleteIcon(), func() {
+					latest := wasmCtrl.HostConfig()
+					nextHosts := cloneHostMap(latest.ExtraPluginHosts)
+					cur := nextHosts[st.UUID]
+					filtered := make([]string, 0, len(cur))
+					for _, item := range cur {
+						if !strings.EqualFold(item, hostVal) {
+							filtered = append(filtered, item)
+						}
+					}
+					if len(filtered) == 0 {
+						delete(nextHosts, st.UUID)
+					} else {
+						nextHosts[st.UUID] = filtered
+					}
+					latest.ExtraPluginHosts = nextHosts
+					if err := wasmCtrl.SaveHostConfig(latest); err != nil {
+						setErr("Failed to save allowed hosts: " + err.Error())
+						return
+					}
+					setErr("")
+					refreshExtra()
+					if onUpdated != nil {
+						onUpdated()
+					}
+					if onStatus != nil {
+						onStatus(fmt.Sprintf("Removed host %s from %s", hostVal, pluginName))
+					}
+				})
+				extraList.Add(container.NewBorder(nil, nil, nil, rmBtn, hostLbl))
+			}
+		}
+		extraList.Refresh()
+	}
+	refreshExtra()
+
+	hostEnt := widget.NewEntry()
+	hostEnt.SetPlaceHolder("e.g. 192.168.1.50:8080 or stream-pc.local")
+	addBtn := widget.NewButtonWithIcon("Add Host", theme.ContentAddIcon(), func() {
+		pat, err := wasmplugin.ValidateHostPattern(hostEnt.Text)
+		if err != nil {
+			setErr(err.Error())
+			return
+		}
+		latest := wasmCtrl.HostConfig()
+		nextHosts := cloneHostMap(latest.ExtraPluginHosts)
+		cur := nextHosts[st.UUID]
+		if slices.Contains(cur, pat) {
+			setErr("Host pattern is already in the user-approved list.")
+			return
+		}
+		nextHosts[st.UUID] = append(cur, pat)
+		latest.ExtraPluginHosts = nextHosts
+		if err := wasmCtrl.SaveHostConfig(latest); err != nil {
+			setErr("Failed to save allowed hosts: " + err.Error())
+			return
+		}
+		hostEnt.SetText("")
+		setErr("")
+		refreshExtra()
+		if onUpdated != nil {
+			onUpdated()
+		}
+		if onStatus != nil {
+			onStatus(fmt.Sprintf("Approved host %s for %s", pat, pluginName))
+		}
+	})
+	addRow := container.NewBorder(nil, nil, nil, addBtn, hostEnt)
+
+	manifestTitle := widget.NewLabel("Manifest-Declared Hosts")
+	manifestTitle.TextStyle = fyne.TextStyle{Bold: true}
+	extraTitle := widget.NewLabel("User-Approved Extra Hosts")
+	extraTitle.TextStyle = fyne.TextStyle{Bold: true}
+
+	body := container.NewVBox(
+		introLbl,
+		widget.NewSeparator(),
+		manifestTitle,
+		manifestLbl,
+		widget.NewSeparator(),
+		extraTitle,
+		extraList,
+		addRow,
+		errLbl,
+	)
+	content := container.NewPadded(container.NewVScroll(body))
+	dlg := dialog.NewCustom("Allowed Network Hosts — "+pluginName, "Close", content, win)
+	dlg.Resize(fyne.NewSize(520, 420))
+	dlg.Show()
+}
+
+func cloneHostMap(src map[string][]string) map[string][]string {
+	if len(src) == 0 {
+		return make(map[string][]string)
+	}
+	out := make(map[string][]string, len(src))
+	maps.Copy(out, src)
+	for k, v := range out {
+		out[k] = slices.Clone(v)
+	}
+	return out
 }

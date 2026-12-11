@@ -304,7 +304,7 @@ func showCuratedPluginsDialog(
 				metaText += "\n" + item.Description
 			}
 			if item.Kind == plugin.ProviderWasm && len(item.AllowedHosts) > 0 {
-				metaText += "\nAllowed HTTP hosts: " + strings.Join(item.AllowedHosts, ", ")
+				metaText += "\nAllowed hosts: " + strings.Join(item.AllowedHosts, ", ")
 			}
 			metaLbl := widget.NewLabel(metaText)
 			metaLbl.Wrapping = fyne.TextWrapWord

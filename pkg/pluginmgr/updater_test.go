@@ -2,6 +2,9 @@ package pluginmgr
 
 import (
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/base64"
 	"encoding/json"
 	"maps"
 	"net/http"
@@ -127,11 +130,15 @@ func (f *fakeSDManager) InstallFromCatalogue(
 }
 
 func TestManagerCheckUpdatesApplyAndNotifications(t *testing.T) {
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey() error = %v", err)
+	}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/curated.json":
 			w.Header().Set("Content-Type", "application/json")
-			_ = json.NewEncoder(w).Encode(map[string]any{
+			_, _ = w.Write(signTestCuratedDoc(t, priv, map[string]any{
 				"version": 1,
 				"plugins": []map[string]any{
 					{
@@ -144,7 +151,7 @@ func TestManagerCheckUpdatesApplyAndNotifications(t *testing.T) {
 						"featured":    true,
 					},
 				},
-			})
+			}))
 		case "/openaction.json":
 			w.Header().Set("Content-Type", "application/json")
 			_ = json.NewEncoder(w).Encode(map[string]any{
@@ -246,6 +253,7 @@ func TestManagerCheckUpdatesApplyAndNotifications(t *testing.T) {
 
 	curatedCli := &CuratedClient{
 		CatalogURL:       srv.URL + "/curated.json",
+		PublicKey:        base64.RawURLEncoding.EncodeToString(pub),
 		GitHubAPIBaseURL: srv.URL,
 		HTTPClient:       srv.Client(),
 	}

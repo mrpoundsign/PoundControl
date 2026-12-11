@@ -4,22 +4,28 @@ import (
 	"cmp"
 	"context"
 	"crypto/rand"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"maps"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/tetratelabs/wazero"
 	"github.com/tetratelabs/wazero/api"
 	"github.com/tetratelabs/wazero/imports/wasi_snapshot_preview1"
+	"golang.org/x/net/websocket"
 
 	"github.com/mrpoundsign/PoundControl/pkg/plugin"
 )
@@ -41,31 +47,43 @@ type PluginStatus struct {
 	Author            string         `json:"author,omitempty"`
 	Path              string         `json:"path"`
 	AllowedHosts      []string       `json:"allowedHosts,omitempty"`
+	UserAllowedHosts  []string       `json:"userAllowedHosts,omitempty"`
 	ActionCount       int            `json:"actionCount"`
 	HasGlobalSettings bool           `json:"hasGlobalSettings,omitempty"`
 	State             PluginRunState `json:"state"`
 	Error             string         `json:"error,omitempty"`
 }
 
-// HostConfig persists user-configured WebAssembly search paths.
+// HostConfig persists user-configured WebAssembly search paths and per-plugin extra allowed hosts.
 type HostConfig struct {
-	ExtraPaths []string `json:"extraPaths,omitempty"`
+	ExtraPaths       []string            `json:"extraPaths,omitempty"`
+	ExtraPluginHosts map[string][]string `json:"extraPluginHosts,omitempty"`
 }
 
 // Options configures a WebAssembly plugin Provider.
 type Options struct {
-	DefaultPluginsDir   string
-	HTTPClient          *http.Client
-	CallTimeout         time.Duration
-	DisableAutoRestart  bool
-	RestartBackoffs     []time.Duration
-	RestartHealthyReset time.Duration
-	OnStatusChange      func()
-	OnActionsChanged    func()
+	DefaultPluginsDir       string
+	HTTPClient              *http.Client
+	CallTimeout             time.Duration
+	DisableAutoRestart      bool
+	RestartBackoffs         []time.Duration
+	RestartHealthyReset     time.Duration
+	OnStatusChange          func()
+	OnActionsChanged        func()
+	OnDynamicOptionsChanged func()
 }
 
 type timerHandle struct {
 	cancel context.CancelFunc
+}
+
+type wsConnHandle struct {
+	id          string
+	gen         uint64
+	cancel      context.CancelFunc
+	writeMu     sync.Mutex
+	conn        *websocket.Conn
+	manualClose atomic.Bool
 }
 
 type wasmInstance struct {
@@ -88,12 +106,20 @@ type wasmInstance struct {
 	globalSettingsFn api.Function
 	configActionFn   api.Function
 	startFn          api.Function
+	wsEventFn        api.Function
 
 	lifeCtx    context.Context
 	lifeCancel context.CancelFunc
 
 	timersMu sync.Mutex
 	timers   map[string]timerHandle
+
+	wsMu    sync.Mutex
+	wsConns map[string]*wsConnHandle
+	wsSeq   uint64
+
+	dynOptMu       sync.RWMutex
+	dynamicOptions map[string][]plugin.SelectOption
 }
 
 func (inst *wasmInstance) snapshotState() (PluginRunState, string) {
@@ -122,10 +148,12 @@ type Provider struct {
 	host        plugin.HostAPI
 	closed      bool
 
-	instances      map[string]*wasmInstance // key: manifest UUID or file path on load error
-	actionToPlugin map[string]string        // action UUID -> instance key
-	manifests      []plugin.Manifest
-	actions        []plugin.ActionDescriptor
+	instances        map[string]*wasmInstance // key: manifest UUID or file path on load error
+	actionToPlugin   map[string]string        // action UUID -> instance key
+	manifests        []plugin.Manifest
+	actions          []plugin.ActionDescriptor
+	extraPluginHosts map[string][]string
+	disabled         map[string]bool
 
 	restartMu       sync.Mutex
 	restartCancels  map[string]context.CancelFunc
@@ -137,6 +165,8 @@ var (
 	_ plugin.Provider               = (*Provider)(nil)
 	_ plugin.GlobalSettingsListener = (*Provider)(nil)
 	_ plugin.ConfigActionHandler    = (*Provider)(nil)
+	_ plugin.DynamicOptionsProvider = (*Provider)(nil)
+	_ plugin.PluginLifecycleListener = (*Provider)(nil)
 )
 
 // NewProvider constructs a sandboxed wazero WebAssembly plugin provider.
@@ -150,14 +180,16 @@ func NewProvider(opts Options) *Provider {
 		timeout = defaultCallTimeout
 	}
 	return &Provider{
-		opts:            opts,
-		httpClient:      httpCli,
-		callTimeout:     timeout,
-		instances:       make(map[string]*wasmInstance),
-		actionToPlugin:  make(map[string]string),
-		restartCancels:  make(map[string]context.CancelFunc),
-		restartAttempts: make(map[string]int),
-		lastStartAt:     make(map[string]time.Time),
+		opts:             opts,
+		httpClient:       httpCli,
+		callTimeout:      timeout,
+		instances:        make(map[string]*wasmInstance),
+		actionToPlugin:   make(map[string]string),
+		extraPluginHosts: make(map[string][]string),
+		disabled:         make(map[string]bool),
+		restartCancels:   make(map[string]context.CancelFunc),
+		restartAttempts:  make(map[string]int),
+		lastStartAt:      make(map[string]time.Time),
 	}
 }
 
@@ -209,7 +241,15 @@ func (p *Provider) SetOnActionsChanged(fn func()) {
 	p.mu.Unlock()
 }
 
-// HostConfig reads persisted search path settings from the bound Engine.
+// SetOnDynamicOptionsChanged registers a callback invoked asynchronously whenever a
+// running plugin updates cached inspector choices via pc_set_dynamic_options.
+func (p *Provider) SetOnDynamicOptionsChanged(fn func()) {
+	p.mu.Lock()
+	p.opts.OnDynamicOptionsChanged = fn
+	p.mu.Unlock()
+}
+
+// HostConfig reads persisted search path and extra host settings from the bound Engine.
 func (p *Provider) HostConfig() HostConfig {
 	p.mu.RLock()
 	host := p.host
@@ -239,10 +279,31 @@ func (p *Provider) HostConfig() HostConfig {
 			}
 		}
 	}
+	switch rawHosts := gs["extraPluginHosts"].(type) {
+	case map[string][]string:
+		cfg.ExtraPluginHosts = cleanExtraHostsMap(rawHosts)
+	case map[string]any:
+		parsed := make(map[string][]string, len(rawHosts))
+		for k, v := range rawHosts {
+			switch items := v.(type) {
+			case []string:
+				parsed[k] = items
+			case []any:
+				var strs []string
+				for _, item := range items {
+					if s, ok := item.(string); ok {
+						strs = append(strs, s)
+					}
+				}
+				parsed[k] = strs
+			}
+		}
+		cfg.ExtraPluginHosts = cleanExtraHostsMap(parsed)
+	}
 	return cfg
 }
 
-// SaveHostConfig persists WebAssembly search path settings into global plugin settings.
+// SaveHostConfig persists WebAssembly search path and per-plugin allowed host settings into global plugin settings.
 func (p *Provider) SaveHostConfig(cfg HostConfig) error {
 	p.mu.RLock()
 	host := p.host
@@ -252,9 +313,51 @@ func (p *Provider) SaveHostConfig(cfg HostConfig) error {
 	}
 
 	cleaned := cleanPathList(cfg.ExtraPaths)
-	return host.SaveGlobalSettings(HostPluginUUID, map[string]any{
+	cleanedHosts := cleanExtraHostsMap(cfg.ExtraPluginHosts)
+	payload := map[string]any{
 		"extraPaths": cleaned,
-	})
+	}
+	if len(cleanedHosts) > 0 {
+		payload["extraPluginHosts"] = cleanedHosts
+	}
+	if err := host.SaveGlobalSettings(HostPluginUUID, payload); err != nil {
+		return err
+	}
+
+	p.mu.Lock()
+	p.extraPluginHosts = cloneExtraHostsMap(cleanedHosts)
+	cb := p.opts.OnStatusChange
+	p.mu.Unlock()
+
+	if cb != nil {
+		go cb()
+	}
+	return nil
+}
+
+func (p *Provider) extraHostsFor(pluginUUID string) []string {
+	pid := strings.TrimSpace(pluginUUID)
+	if pid == "" {
+		return nil
+	}
+	p.mu.RLock()
+	hosts := p.extraPluginHosts[pid]
+	p.mu.RUnlock()
+	return slices.Clone(hosts)
+}
+
+func (inst *wasmInstance) effectiveAllowedHosts() []string {
+	var extra []string
+	if inst.provider != nil && inst.manifest.UUID != "" {
+		extra = inst.provider.extraHostsFor(inst.manifest.UUID)
+	}
+	if len(extra) == 0 {
+		return slices.Clone(inst.allowedHosts)
+	}
+	merged := make([]string, 0, len(inst.allowedHosts)+len(extra))
+	merged = append(merged, inst.allowedHosts...)
+	merged = append(merged, extra...)
+	return cleanHostList(merged)
 }
 
 // Plugins returns a sorted snapshot of discovered WebAssembly plugin statuses.
@@ -274,6 +377,7 @@ func (p *Provider) Plugins() []PluginStatus {
 			Author:            inst.manifest.Author,
 			Path:              inst.path,
 			AllowedHosts:      slices.Clone(inst.allowedHosts),
+			UserAllowedHosts:  slices.Clone(p.extraPluginHosts[inst.manifest.UUID]),
 			ActionCount:       len(inst.manifest.Actions),
 			HasGlobalSettings: len(inst.manifest.GlobalSettingsSchema) > 0,
 			State:             st,
@@ -336,8 +440,10 @@ func (p *Provider) reloadLocked() error {
 
 	p.mu.Lock()
 	p.instances = newInstances
+	p.extraPluginHosts = cloneExtraHostsMap(cfg.ExtraPluginHosts)
 	p.rebuildCatalogLocked()
 	cb := p.opts.OnStatusChange
+	disabledCopy := maps.Clone(p.disabled)
 	p.mu.Unlock()
 
 	now := time.Now()
@@ -353,6 +459,9 @@ func (p *Provider) reloadLocked() error {
 		cb()
 	}
 	for _, inst := range startList {
+		if disabledCopy[inst.manifest.UUID] {
+			continue
+		}
 		go func(in *wasmInstance) {
 			if _, err := in.callNoArgsTimeout(in.startFn, p.callTimeout); err != nil {
 				p.mu.RLock()
@@ -537,6 +646,76 @@ func (p *Provider) OnConfigAction(_ context.Context, pluginUUID, actionKey strin
 	return nil
 }
 
+// DynamicOptions implements plugin.DynamicOptionsProvider by returning host-cached
+// inspector choices pushed by running, enabled Wasm plugins via pc_set_dynamic_options.
+func (p *Provider) DynamicOptions(_ context.Context, optionsKey string, _ map[string]any) []plugin.SelectOption {
+	key := strings.TrimSpace(optionsKey)
+	if key == "" {
+		return nil
+	}
+	p.mu.RLock()
+	uuids := make([]string, 0, len(p.instances))
+	for pid := range p.instances {
+		if !p.disabled[pid] {
+			uuids = append(uuids, pid)
+		}
+	}
+	slices.Sort(uuids)
+	candidates := make([]*wasmInstance, 0, len(uuids))
+	for _, pid := range uuids {
+		if inst := p.instances[pid]; inst != nil {
+			candidates = append(candidates, inst)
+		}
+	}
+	p.mu.RUnlock()
+
+	for _, inst := range candidates {
+		if st, _ := inst.snapshotState(); st != StatusRunning {
+			continue
+		}
+		if opts := inst.getDynamicOptions(key); len(opts) > 0 {
+			return opts
+		}
+	}
+	return nil
+}
+
+// SetPluginEnabled implements plugin.PluginLifecycleListener by tearing down active timers
+// and WebSocket connections when disabled, and re-running pc_on_start when re-enabled.
+func (p *Provider) SetPluginEnabled(_ context.Context, pluginUUID string, enabled bool) error {
+	pid := strings.TrimSpace(pluginUUID)
+	if pid == "" {
+		return nil
+	}
+
+	p.mu.Lock()
+	if enabled {
+		delete(p.disabled, pid)
+	} else {
+		p.disabled[pid] = true
+	}
+	inst := p.instances[pid]
+	p.mu.Unlock()
+
+	if inst == nil {
+		return nil
+	}
+	if !enabled {
+		inst.stopTimers()
+		inst.closeAllWS()
+		return nil
+	}
+
+	if st, _ := inst.snapshotState(); st == StatusRunning && inst.startFn != nil {
+		go func(in *wasmInstance) {
+			if _, err := in.callNoArgsTimeout(in.startFn, p.callTimeout); err != nil {
+				p.logHost(in.manifest.UUID, "pc_on_start error after enable: "+err.Error())
+			}
+		}(inst)
+	}
+	return nil
+}
+
 // Close implements plugin.Provider, canceling timers and closing all wazero runtimes.
 func (p *Provider) Close() error {
 	p.reloadMu.Lock()
@@ -691,6 +870,7 @@ func (p *Provider) restartInstance(key, path string, failedInst *wasmInstance) {
 	p.rebuildCatalogLocked()
 	statusCB := p.opts.OnStatusChange
 	actionsCB := p.opts.OnActionsChanged
+	isDisabled := p.disabled[newInst.manifest.UUID]
 	p.mu.Unlock()
 
 	if st, _ := newInst.snapshotState(); st == StatusRunning {
@@ -708,7 +888,7 @@ func (p *Provider) restartInstance(key, path string, failedInst *wasmInstance) {
 	}
 
 	if st, _ := newInst.snapshotState(); st == StatusRunning {
-		if newInst.startFn != nil {
+		if newInst.startFn != nil && !isDisabled {
 			go func(in *wasmInstance) {
 				if _, err := in.callNoArgsTimeout(in.startFn, p.callTimeout); err != nil {
 					p.logHost(in.manifest.UUID, "pc_on_start error after restart: "+err.Error())
@@ -724,12 +904,14 @@ func (p *Provider) restartInstance(key, path string, failedInst *wasmInstance) {
 func (p *Provider) loadInstance(path string) *wasmInstance {
 	lifeCtx, lifeCancel := context.WithCancel(context.Background())
 	inst := &wasmInstance{
-		provider:   p,
-		path:       path,
-		state:      StatusError,
-		lifeCtx:    lifeCtx,
-		lifeCancel: lifeCancel,
-		timers:     make(map[string]timerHandle),
+		provider:       p,
+		path:           path,
+		state:          StatusError,
+		lifeCtx:        lifeCtx,
+		lifeCancel:     lifeCancel,
+		timers:         make(map[string]timerHandle),
+		wsConns:        make(map[string]*wsConnHandle),
+		dynamicOptions: make(map[string][]plugin.SelectOption),
 	}
 
 	wasmBytes, err := os.ReadFile(path)
@@ -790,6 +972,7 @@ func (p *Provider) loadInstance(path string) *wasmInstance {
 	inst.globalSettingsFn = mod.ExportedFunction("pc_on_global_settings")
 	inst.configActionFn = mod.ExportedFunction("pc_on_config_action")
 	inst.startFn = mod.ExportedFunction("pc_on_start")
+	inst.wsEventFn = mod.ExportedFunction("pc_on_ws_event")
 
 	if manifestFn == nil || inst.eventFn == nil {
 		inst.errMsg = "missing required PoundControl exports (pc_manifest, pc_handle_event)"
@@ -948,10 +1131,72 @@ func (p *Provider) instantiateHostModule(ctx context.Context, rt wazero.Runtime,
 					Error:  "invalid HTTP request JSON: " + err.Error(),
 				})
 			}
-			resp := p.executeSandboxedHTTP(callCtx, inst.allowedHosts, req)
+			resp := p.executeSandboxedHTTP(callCtx, inst.effectiveAllowedHosts(), req)
 			return writeGuestJSON(m, respPtr, respCap, resp)
 		}).
 		Export("pc_http_request")
+
+	builder.NewFunctionBuilder().
+		WithFunc(func(_ context.Context, m api.Module, reqPtr, reqLen uint32) int32 {
+			reqBytes, ok := readGuestBytes(m, reqPtr, reqLen)
+			if !ok {
+				return -1
+			}
+			var req GuestWSConnectRequest
+			if err := json.Unmarshal(reqBytes, &req); err != nil {
+				return -2
+			}
+			return inst.connectWS(req)
+		}).
+		Export("pc_ws_connect")
+
+	builder.NewFunctionBuilder().
+		WithFunc(func(_ context.Context, m api.Module, idPtr, idLen, msgPtr, msgLen uint32) int32 {
+			idBytes, ok1 := readGuestBytes(m, idPtr, idLen)
+			msgBytes, ok2 := readGuestBytes(m, msgPtr, msgLen)
+			if !ok1 || !ok2 {
+				return -1
+			}
+			connID := strings.TrimSpace(string(idBytes))
+			if connID == "" {
+				return -2
+			}
+			return inst.sendWS(connID, msgBytes)
+		}).
+		Export("pc_ws_send")
+
+	builder.NewFunctionBuilder().
+		WithFunc(func(_ context.Context, m api.Module, idPtr, idLen uint32) int32 {
+			idBytes, ok := readGuestBytes(m, idPtr, idLen)
+			if !ok {
+				return -1
+			}
+			connID := strings.TrimSpace(string(idBytes))
+			if connID == "" {
+				return -2
+			}
+			return inst.closeWS(connID)
+		}).
+		Export("pc_ws_close")
+
+	builder.NewFunctionBuilder().
+		WithFunc(func(_ context.Context, m api.Module, keyPtr, keyLen, optsPtr, optsLen uint32) int32 {
+			keyBytes, ok1 := readGuestBytes(m, keyPtr, keyLen)
+			optsBytes, ok2 := readGuestBytes(m, optsPtr, optsLen)
+			if !ok1 || !ok2 {
+				return -1
+			}
+			key := strings.TrimSpace(string(keyBytes))
+			if key == "" {
+				return -2
+			}
+			var rawOpts []plugin.SelectOption
+			if err := json.Unmarshal(optsBytes, &rawOpts); err != nil {
+				return -2
+			}
+			return inst.setDynamicOptions(key, rawOpts)
+		}).
+		Export("pc_set_dynamic_options")
 
 	builder.NewFunctionBuilder().
 		WithFunc(func(_ context.Context, m api.Module, idPtr, idLen, ctxPtr, ctxLen, intervalMs uint32) int32 {
@@ -1227,6 +1472,7 @@ func (inst *wasmInstance) callNoArgsTimeout(fn api.Function, timeout time.Durati
 func (inst *wasmInstance) failLocked(msg string) {
 	inst.setState(StatusError, msg)
 	inst.stopTimers()
+	inst.closeAllWS()
 	if inst.provider != nil {
 		if pid := inst.manifest.UUID; pid != "" {
 			inst.provider.logHost(pid, "wasm plugin failed: "+msg)
@@ -1294,6 +1540,7 @@ func (inst *wasmInstance) stopTimers() {
 
 func (inst *wasmInstance) closeInstance() {
 	inst.stopTimers()
+	inst.closeAllWS()
 	if inst.lifeCancel != nil {
 		inst.lifeCancel()
 	}
@@ -1450,6 +1697,386 @@ func cleanHostList(raw []string) []string {
 		out = append(out, t)
 	}
 	return out
+}
+
+func cleanExtraHostsMap(raw map[string][]string) map[string][]string {
+	if len(raw) == 0 {
+		return nil
+	}
+	out := make(map[string][]string)
+	for k, hosts := range raw {
+		pid := strings.TrimSpace(k)
+		if pid == "" {
+			continue
+		}
+		cleaned := cleanHostList(hosts)
+		if len(cleaned) == 0 {
+			continue
+		}
+		out[pid] = cleaned
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func cloneExtraHostsMap(raw map[string][]string) map[string][]string {
+	if len(raw) == 0 {
+		return make(map[string][]string)
+	}
+	out := make(map[string][]string, len(raw))
+	for k, v := range raw {
+		out[k] = slices.Clone(v)
+	}
+	return out
+}
+
+func (inst *wasmInstance) getDynamicOptions(key string) []plugin.SelectOption {
+	inst.dynOptMu.RLock()
+	opts := inst.dynamicOptions[key]
+	inst.dynOptMu.RUnlock()
+	return slices.Clone(opts)
+}
+
+func (inst *wasmInstance) setDynamicOptions(key string, rawOpts []plugin.SelectOption) int32 {
+	cleaned := make([]plugin.SelectOption, 0, len(rawOpts))
+	for _, opt := range rawOpts {
+		val := strings.TrimSpace(opt.Value)
+		lbl := strings.TrimSpace(opt.Label)
+		if lbl == "" {
+			lbl = val
+		}
+		if val == "" && lbl == "" {
+			continue
+		}
+		if val == "" {
+			val = lbl
+		}
+		cleaned = append(cleaned, plugin.SelectOption{
+			Label: lbl,
+			Value: val,
+		})
+	}
+	if len(cleaned) > maxDynamicOptionsPerKey {
+		return -3
+	}
+
+	inst.dynOptMu.Lock()
+	if len(cleaned) == 0 {
+		delete(inst.dynamicOptions, key)
+	} else {
+		if _, exists := inst.dynamicOptions[key]; !exists && len(inst.dynamicOptions) >= maxDynamicOptionKeys {
+			inst.dynOptMu.Unlock()
+			return -3
+		}
+		inst.dynamicOptions[key] = cleaned
+	}
+	inst.dynOptMu.Unlock()
+
+	if inst.provider != nil {
+		inst.provider.mu.RLock()
+		cb := inst.provider.opts.OnDynamicOptionsChanged
+		inst.provider.mu.RUnlock()
+		if cb != nil {
+			go cb()
+		}
+	}
+	return 0
+}
+
+func (inst *wasmInstance) connectWS(req GuestWSConnectRequest) int32 {
+	connID := strings.TrimSpace(req.ConnID)
+	if connID == "" {
+		return -2
+	}
+	if !isWSHostAllowed(req.URL, inst.effectiveAllowedHosts()) {
+		return -3
+	}
+	parsed, err := url.Parse(strings.TrimSpace(req.URL))
+	if err != nil {
+		return -2
+	}
+	scheme := strings.ToLower(parsed.Scheme)
+	hostname := parsed.Hostname()
+	port := parsed.Port()
+	if port == "" {
+		if scheme == "wss" {
+			port = "443"
+		} else {
+			port = "80"
+		}
+	}
+	dialAddr := net.JoinHostPort(hostname, port)
+
+	var replaced *wsConnHandle
+	inst.wsMu.Lock()
+	if cur, ok := inst.wsConns[connID]; ok && cur != nil {
+		cur.manualClose.Store(true)
+		delete(inst.wsConns, connID)
+		replaced = cur
+	}
+	if len(inst.wsConns) >= maxWSConnsPerPlugin {
+		inst.wsMu.Unlock()
+		if replaced != nil {
+			replaced.closeHandle()
+		}
+		return -4
+	}
+	inst.wsSeq++
+	connCtx, connCancel := context.WithCancel(inst.lifeCtx)
+	handle := &wsConnHandle{
+		id:     connID,
+		gen:    inst.wsSeq,
+		cancel: connCancel,
+	}
+	inst.wsConns[connID] = handle
+	inst.wsMu.Unlock()
+
+	if replaced != nil {
+		replaced.closeHandle()
+	}
+
+	go inst.runWSConn(connCtx, handle, req, parsed, dialAddr)
+	return 0
+}
+
+func (h *wsConnHandle) closeHandle() {
+	if h == nil {
+		return
+	}
+	h.manualClose.Store(true)
+	if h.cancel != nil {
+		h.cancel()
+	}
+	h.writeMu.Lock()
+	conn := h.conn
+	h.writeMu.Unlock()
+	if conn != nil {
+		_ = conn.Close()
+	}
+}
+
+func (inst *wasmInstance) runWSConn(connCtx context.Context, handle *wsConnHandle, req GuestWSConnectRequest, parsed *url.URL, dialAddr string) {
+	dialTimeout := defaultWSDialTimeout
+	if req.TimeoutMs > 0 {
+		dialTimeout = min(time.Duration(req.TimeoutMs)*time.Millisecond, maxWSDialTimeout)
+	}
+	dialCtx, dialCancel := context.WithTimeout(connCtx, dialTimeout)
+	defer dialCancel()
+
+	scheme := strings.ToLower(parsed.Scheme)
+	originScheme := "http"
+	if scheme == "wss" {
+		originScheme = "https"
+	}
+	origin := "http://localhost"
+	if parsed.Host != "" {
+		origin = originScheme + "://" + parsed.Host
+	}
+
+	wsCfg, err := websocket.NewConfig(strings.TrimSpace(req.URL), origin)
+	if err != nil {
+		inst.finishFailedWSDial(handle, err)
+		return
+	}
+	if wsCfg.Header == nil {
+		wsCfg.Header = make(http.Header)
+	}
+	for k, v := range req.Headers {
+		if tk := strings.TrimSpace(k); tk != "" {
+			wsCfg.Header.Set(tk, v)
+		}
+	}
+
+	var rawConn net.Conn
+	tcpDialer := &net.Dialer{Timeout: dialTimeout}
+	if scheme == "wss" {
+		tlsDialer := &tls.Dialer{
+			NetDialer: tcpDialer,
+			Config: &tls.Config{
+				ServerName: parsed.Hostname(),
+			},
+		}
+		rawConn, err = tlsDialer.DialContext(dialCtx, "tcp", dialAddr)
+	} else {
+		rawConn, err = tcpDialer.DialContext(dialCtx, "tcp", dialAddr)
+	}
+	if err != nil {
+		inst.finishFailedWSDial(handle, err)
+		return
+	}
+
+	handshakeDeadline := time.Now().Add(dialTimeout)
+	if dl, ok := dialCtx.Deadline(); ok && dl.Before(handshakeDeadline) {
+		handshakeDeadline = dl
+	}
+	_ = rawConn.SetDeadline(handshakeDeadline)
+	conn, err := websocket.NewClient(wsCfg, rawConn)
+	if err != nil {
+		_ = rawConn.Close()
+		inst.finishFailedWSDial(handle, err)
+		return
+	}
+	_ = conn.SetDeadline(time.Time{})
+	conn.MaxPayloadBytes = maxWSMessageBytes
+
+	inst.wsMu.Lock()
+	if inst.wsConns[handle.id] != handle || handle.manualClose.Load() || inst.lifeCtx.Err() != nil {
+		inst.wsMu.Unlock()
+		_ = conn.Close()
+		return
+	}
+	handle.writeMu.Lock()
+	handle.conn = conn
+	handle.writeMu.Unlock()
+	inst.wsMu.Unlock()
+
+	if !inst.dispatchWSEvent(GuestWSEvent{ConnID: handle.id, Event: "open"}) {
+		inst.removeWSHandleIfCurrent(handle)
+		handle.closeHandle()
+		return
+	}
+
+	for {
+		var msg string
+		recvErr := websocket.Message.Receive(conn, &msg)
+		if recvErr != nil {
+			inst.removeWSHandleIfCurrent(handle)
+			_ = conn.Close()
+			if !handle.manualClose.Load() && inst.lifeCtx.Err() == nil {
+				if !errors.Is(recvErr, io.EOF) {
+					inst.dispatchWSEvent(GuestWSEvent{
+						ConnID: handle.id,
+						Event:  "error",
+						Error:  recvErr.Error(),
+					})
+					inst.dispatchWSEvent(GuestWSEvent{
+						ConnID: handle.id,
+						Event:  "closed",
+						Error:  recvErr.Error(),
+					})
+				} else {
+					inst.dispatchWSEvent(GuestWSEvent{
+						ConnID: handle.id,
+						Event:  "closed",
+					})
+				}
+			}
+			return
+		}
+		if !inst.dispatchWSEvent(GuestWSEvent{
+			ConnID: handle.id,
+			Event:  "message",
+			Data:   msg,
+		}) {
+			inst.removeWSHandleIfCurrent(handle)
+			handle.closeHandle()
+			return
+		}
+	}
+}
+
+func (inst *wasmInstance) finishFailedWSDial(handle *wsConnHandle, err error) {
+	inst.removeWSHandleIfCurrent(handle)
+	if handle.manualClose.Load() || inst.lifeCtx.Err() != nil {
+		return
+	}
+	errStr := ""
+	if err != nil {
+		errStr = err.Error()
+	}
+	inst.dispatchWSEvent(GuestWSEvent{
+		ConnID: handle.id,
+		Event:  "error",
+		Error:  errStr,
+	})
+	inst.dispatchWSEvent(GuestWSEvent{
+		ConnID: handle.id,
+		Event:  "closed",
+		Error:  errStr,
+	})
+}
+
+func (inst *wasmInstance) removeWSHandleIfCurrent(handle *wsConnHandle) {
+	if handle == nil {
+		return
+	}
+	inst.wsMu.Lock()
+	if cur, ok := inst.wsConns[handle.id]; ok && cur == handle {
+		delete(inst.wsConns, handle.id)
+	}
+	inst.wsMu.Unlock()
+}
+
+func (inst *wasmInstance) dispatchWSEvent(ev GuestWSEvent) bool {
+	if inst.wsEventFn == nil {
+		return true
+	}
+	if st, _ := inst.snapshotState(); st != StatusRunning || inst.lifeCtx.Err() != nil {
+		return false
+	}
+	raw, err := json.Marshal(ev)
+	if err != nil {
+		return false
+	}
+	_, err = inst.callWithBytes(inst.wsEventFn, raw)
+	return err == nil
+}
+
+func (inst *wasmInstance) sendWS(connID string, data []byte) int32 {
+	if len(data) > maxWSMessageBytes {
+		return -5
+	}
+	inst.wsMu.Lock()
+	handle := inst.wsConns[connID]
+	inst.wsMu.Unlock()
+	if handle == nil {
+		return -3
+	}
+
+	handle.writeMu.Lock()
+	defer handle.writeMu.Unlock()
+	if handle.conn == nil {
+		return -3
+	}
+	_ = handle.conn.SetWriteDeadline(time.Now().Add(wsWriteTimeout))
+	err := websocket.Message.Send(handle.conn, string(data))
+	_ = handle.conn.SetWriteDeadline(time.Time{})
+	if err != nil {
+		return -4
+	}
+	return 0
+}
+
+func (inst *wasmInstance) closeWS(connID string) int32 {
+	inst.wsMu.Lock()
+	handle := inst.wsConns[connID]
+	if handle != nil {
+		handle.manualClose.Store(true)
+		delete(inst.wsConns, connID)
+	}
+	inst.wsMu.Unlock()
+	if handle != nil {
+		handle.closeHandle()
+	}
+	return 0
+}
+
+func (inst *wasmInstance) closeAllWS() {
+	inst.wsMu.Lock()
+	handles := make([]*wsConnHandle, 0, len(inst.wsConns))
+	for id, handle := range inst.wsConns {
+		if handle != nil {
+			handle.manualClose.Store(true)
+			handles = append(handles, handle)
+		}
+		delete(inst.wsConns, id)
+	}
+	inst.wsMu.Unlock()
+	for _, handle := range handles {
+		handle.closeHandle()
+	}
 }
 
 func errString(err error) string {

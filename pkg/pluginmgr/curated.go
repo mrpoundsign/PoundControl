@@ -4,7 +4,9 @@ package pluginmgr
 
 import (
 	"context"
+	"crypto/ed25519"
 	_ "embed"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -20,8 +22,8 @@ import (
 	"github.com/mrpoundsign/PoundControl/pkg/sdplugin"
 )
 
-// DefaultCuratedCatalogURL is the live curated catalog hosted in mrpoundsign/PoundControl-Plugins.
-const DefaultCuratedCatalogURL = "https://raw.githubusercontent.com/mrpoundsign/PoundControl-Plugins/main/catalog.json"
+// DefaultCuratedCatalogURL is the signed curated catalog published in mrpoundsign/PoundControl-Plugins releases.
+const DefaultCuratedCatalogURL = "https://github.com/mrpoundsign/PoundControl-Plugins/releases/latest/download/catalog.json"
 
 const (
 	defaultGitHubAPIBase   = "https://api.github.com"
@@ -29,6 +31,9 @@ const (
 	maxIconBytes           = 2 * 1024 * 1024
 	curatedCacheTTL        = 5 * time.Minute
 )
+
+//go:embed public.key
+var embeddedCatalogPublicKey string
 
 //go:embed curated_fallback.json
 var curatedFallbackJSON []byte
@@ -74,6 +79,7 @@ type cachedIcon struct {
 // CuratedClient fetches, caches, and resolves metadata/icons for curated PoundControl plugins.
 type CuratedClient struct {
 	CatalogURL       string
+	PublicKey        string
 	GitHubAPIBaseURL string
 	HTTPClient       *http.Client
 
@@ -107,6 +113,13 @@ func (c *CuratedClient) catalogURL() string {
 	return DefaultCuratedCatalogURL
 }
 
+func (c *CuratedClient) publicKey() string {
+	if c != nil && strings.TrimSpace(c.PublicKey) != "" {
+		return strings.TrimSpace(c.PublicKey)
+	}
+	return embeddedCatalogPublicKey
+}
+
 func (c *CuratedClient) githubAPIBase() string {
 	if c != nil && strings.TrimSpace(c.GitHubAPIBaseURL) != "" {
 		return strings.TrimRight(strings.TrimSpace(c.GitHubAPIBaseURL), "/")
@@ -125,7 +138,15 @@ func (c *CuratedClient) Fetch(ctx context.Context, forceRefresh bool) (entries [
 	}
 	c.mu.Unlock()
 
-	if remote, remErr := c.fetchRemote(ctx); remErr == nil {
+	if raw, ok, remErr := c.fetchRemote(ctx); remErr == nil && ok {
+		payload, sigErr := verifySignedCatalog(raw, c.publicKey())
+		if sigErr != nil {
+			return nil, false, sigErr
+		}
+		remote, parseErr := parseCuratedCatalogJSON(payload)
+		if parseErr != nil {
+			return nil, false, parseErr
+		}
 		c.mu.Lock()
 		c.cached = cloneCuratedEntries(remote)
 		c.fetchedAt = time.Now()
@@ -133,39 +154,58 @@ func (c *CuratedClient) Fetch(ctx context.Context, forceRefresh bool) (entries [
 		return remote, false, nil
 	}
 
-	fallback, fbErr := parseCuratedCatalogJSON(curatedFallbackJSON)
+	payload, sigErr := verifySignedCatalog(curatedFallbackJSON, embeddedCatalogPublicKey)
+	if sigErr != nil {
+		return nil, true, fmt.Errorf("verify embedded fallback catalog: %w", sigErr)
+	}
+	fallback, fbErr := parseCuratedCatalogJSON(payload)
 	if fbErr != nil {
 		return nil, true, fmt.Errorf("parse embedded fallback catalog: %w", fbErr)
 	}
 	return fallback, true, nil
 }
 
-func (c *CuratedClient) fetchRemote(ctx context.Context) ([]CuratedEntry, error) {
+func (c *CuratedClient) fetchRemote(ctx context.Context) ([]byte, bool, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.catalogURL(), nil)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	req.Header.Set("User-Agent", "PoundControl-Plugin-Client")
 	req.Header.Set("Accept", "application/json")
 
 	resp, err := c.httpClient().Do(req)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("curated catalog returned HTTP %d", resp.StatusCode)
+		return nil, false, fmt.Errorf("curated catalog returned HTTP %d", resp.StatusCode)
 	}
 
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxCuratedCatalogBytes+1))
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	if len(raw) > maxCuratedCatalogBytes {
-		return nil, errors.New("curated catalog exceeds size limit")
+		return nil, false, errors.New("curated catalog exceeds size limit")
 	}
-	return parseCuratedCatalogJSON(raw)
+	return raw, true, nil
+}
+
+func verifySignedCatalog(raw []byte, pubKeyB64 string) ([]byte, error) {
+	var env struct {
+		Payload   []byte `json:"payload"`
+		Signature []byte `json:"signature"`
+	}
+	if err := json.Unmarshal(raw, &env); err != nil {
+		return nil, errors.New("invalid curated catalog signature")
+	}
+	key, err := base64.RawURLEncoding.DecodeString(strings.TrimSpace(pubKeyB64))
+	if err != nil || len(key) != ed25519.PublicKeySize || len(env.Payload) == 0 || !ed25519.Verify(key, env.Payload, env.Signature) {
+		return nil, errors.New("invalid curated catalog signature")
+	}
+	return env.Payload, nil
 }
 
 // FetchIcon downloads and caches the plugin icon bytes and content type (PNG, JPEG, or SVG).

@@ -2509,3 +2509,127 @@ func TestActionCatalogWasmIconsAndUniqueResourceCache(t *testing.T) {
 		t.Fatal("expected distinct decoded icon bytes for distinct Wasm action icons")
 	}
 }
+
+type fakeDynamicWasmProvider struct {
+	mu       sync.Mutex
+	manifest plugin.Manifest
+	options  map[string][]plugin.SelectOption
+}
+
+func (f *fakeDynamicWasmProvider) Kind() plugin.ProviderKind        { return plugin.ProviderWasm }
+func (f *fakeDynamicWasmProvider) Name() string                     { return f.manifest.Name }
+func (f *fakeDynamicWasmProvider) Manifests() []plugin.Manifest     { return []plugin.Manifest{f.manifest} }
+func (f *fakeDynamicWasmProvider) Actions() []plugin.ActionDescriptor { return f.manifest.Actions }
+func (f *fakeDynamicWasmProvider) BindHost(plugin.HostAPI)          {}
+func (f *fakeDynamicWasmProvider) Dispatch(context.Context, plugin.ActionEvent) error {
+	return nil
+}
+func (f *fakeDynamicWasmProvider) Close() error { return nil }
+func (f *fakeDynamicWasmProvider) DynamicOptions(_ context.Context, optionsKey string, _ map[string]any) []plugin.SelectOption {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.options[optionsKey])
+}
+
+func TestMainWindowWasmDynamicOptionsAndExtraHostsConfig(t *testing.T) {
+	eng, _, mw := newTestStudio(t)
+
+	const wasmUUID = "com.test.wasm.dynopts"
+	dynProv := &fakeDynamicWasmProvider{
+		manifest: plugin.Manifest{
+			UUID:     wasmUUID,
+			Name:     "DynOpts Test",
+			Version:  "1.0.0",
+			Provider: plugin.ProviderWasm,
+			Actions: []plugin.ActionDescriptor{
+				{
+					UUID:       wasmUUID + ".run",
+					PluginUUID: wasmUUID,
+					Name:       "Run Target",
+					Category:   "DynOpts Test",
+					Provider:   plugin.ProviderWasm,
+					SettingsSchema: []plugin.SettingField{
+						{
+							Key:        "target",
+							Label:      "Target",
+							Type:       plugin.FieldSelect,
+							OptionsKey: "dyn.targets",
+						},
+					},
+				},
+			},
+		},
+		options: map[string][]plugin.SelectOption{
+			"dyn.targets": {
+				{Label: "First", Value: "first"},
+			},
+		},
+	}
+	if err := eng.Registry().RegisterProvider(dynProv); err != nil {
+		t.Fatalf("RegisterProvider() error = %v", err)
+	}
+	mw.RefreshActionCatalog()
+
+	btn := mw.catalogButtons[wasmUUID+".run"]
+	if btn == nil {
+		t.Fatal("expected catalog button for dynopts action")
+	}
+	test.Tap(btn)
+	drainUI()
+
+	// Update dynamic options and verify MainWindow.RefreshDynamicOptions updates the SelectEntry without error.
+	dynProv.mu.Lock()
+	dynProv.options["dyn.targets"] = []plugin.SelectOption{
+		{Label: "First", Value: "first"},
+		{Label: "Second", Value: "second"},
+	}
+	dynProv.mu.Unlock()
+
+	mw.RefreshDynamicOptions()
+	drainUI()
+
+	binding, ok := mw.inspector.fields["target"]
+	if !ok {
+		t.Fatal("expected target field in inspector")
+	}
+	se, ok := binding.widget.(*widget.SelectEntry)
+	if !ok {
+		t.Fatalf("expected *widget.SelectEntry for target field, got %T", binding.widget)
+	}
+	se.SetText("second")
+	test.Tap(mw.inspector.saveBtn)
+	drainUI()
+
+	snap := eng.Snapshot()
+	slot00 := snap.Slots["0,0"]
+	if slot00.Config == nil || slot00.Config.Settings["target"] != "second" {
+		t.Fatalf("expected saved target setting 'second', got %+v", slot00.Config)
+	}
+
+	// Verify HostConfig.ExtraPluginHosts round-trips cleanly via an isolated temp wasmplugin.Provider.
+	wasmHost := wasmplugin.NewProvider(wasmplugin.Options{
+		DefaultPluginsDir: t.TempDir(),
+	})
+	if err := eng.Registry().RegisterProvider(wasmHost); err != nil {
+		t.Fatalf("RegisterProvider(wasmHost) error = %v", err)
+	}
+	t.Cleanup(func() { _ = wasmHost.Close() })
+	mw.SetWasmPluginController(wasmHost)
+
+	if err := wasmHost.SaveHostConfig(wasmplugin.HostConfig{
+		ExtraPluginHosts: map[string][]string{
+			wasmUUID: {"192.168.1.50:8080"},
+		},
+	}); err != nil {
+		t.Fatalf("SaveHostConfig() error = %v", err)
+	}
+	gotCfg := wasmHost.HostConfig()
+	if !slices.Equal(gotCfg.ExtraPluginHosts[wasmUUID], []string{"192.168.1.50:8080"}) {
+		t.Fatalf("HostConfig().ExtraPluginHosts[%s] = %v, want [192.168.1.50:8080]", wasmUUID, gotCfg.ExtraPluginHosts[wasmUUID])
+	}
+
+	mw.ShowSettingsTab(settingsTabPlugins)
+	drainUI()
+	mw.ShowControlTab()
+	drainUI()
+}

@@ -2,8 +2,12 @@
 package wasmplugin
 
 import (
+	"errors"
+	"net"
 	"net/url"
 	"path/filepath"
+	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -29,6 +33,14 @@ const (
 	maxTimersPerPlugin         = 16
 	maxGuestPayloadBytes       = 4 * 1024 * 1024
 	defaultHealthyRestartReset = 60 * time.Second
+
+	maxWSConnsPerPlugin     = 4
+	maxWSMessageBytes       = 1024 * 1024 // 1 MiB
+	defaultWSDialTimeout    = 10 * time.Second
+	maxWSDialTimeout        = 15 * time.Second
+	wsWriteTimeout          = 5 * time.Second
+	maxDynamicOptionKeys    = 32
+	maxDynamicOptionsPerKey = 2000
 )
 
 var defaultRestartBackoffs = []time.Duration{
@@ -87,6 +99,22 @@ type GuestHTTPResponse struct {
 	Headers map[string]string `json:"headers,omitempty"`
 	Body    string            `json:"body,omitempty"`
 	Error   string            `json:"error,omitempty"`
+}
+
+// GuestWSConnectRequest is passed as JSON from a Wasm plugin to pc_ws_connect.
+type GuestWSConnectRequest struct {
+	ConnID    string            `json:"connId"`
+	URL       string            `json:"url"`
+	Headers   map[string]string `json:"headers,omitempty"`
+	TimeoutMs int               `json:"timeoutMs,omitempty"`
+}
+
+// GuestWSEvent is dispatched to a Wasm plugin's pc_on_ws_event export on socket lifecycle or messages.
+type GuestWSEvent struct {
+	ConnID string `json:"connId"`
+	Event  string `json:"event"` // "open", "message", "error", "closed"
+	Data   string `json:"data,omitempty"`
+	Error  string `json:"error,omitempty"`
 }
 
 // GuestTimerEvent is dispatched to a Wasm plugin's pc_on_timer export when a host interval fires.
@@ -225,6 +253,15 @@ func isSubpath(baseDir, target string, allowEqual bool) bool {
 // isHostAllowed verifies rawURL uses http/https and matches at least one explicit entry in allowedHosts.
 // Patterns accept exact hostnames ("api.example.com"), host:port ("127.0.0.1:8080"), or wildcard subdomains ("*.example.com").
 func isHostAllowed(rawURL string, allowedHosts []string) bool {
+	return isURLHostAllowed(rawURL, allowedHosts, "http", "https")
+}
+
+// isWSHostAllowed verifies rawURL uses ws/wss and matches at least one explicit entry in allowedHosts.
+func isWSHostAllowed(rawURL string, allowedHosts []string) bool {
+	return isURLHostAllowed(rawURL, allowedHosts, "ws", "wss")
+}
+
+func isURLHostAllowed(rawURL string, allowedHosts []string, allowedSchemes ...string) bool {
 	if len(allowedHosts) == 0 {
 		return false
 	}
@@ -233,11 +270,11 @@ func isHostAllowed(rawURL string, allowedHosts []string) bool {
 		return false
 	}
 	scheme := strings.ToLower(parsed.Scheme)
-	if scheme != "http" && scheme != "https" {
+	if !slices.Contains(allowedSchemes, scheme) {
 		return false
 	}
 	hostname := strings.ToLower(parsed.Hostname())
-	hostPort := strings.ToLower(parsed.Host)
+	urlPort := parsed.Port()
 	if hostname == "" || parsed.User != nil {
 		return false
 	}
@@ -248,20 +285,77 @@ func isHostAllowed(rawURL string, allowedHosts []string) bool {
 			continue
 		}
 		switch {
-		case strings.Contains(pat, ":"):
-			if hostPort == pat {
-				return true
-			}
 		case strings.HasPrefix(pat, "*."):
 			suffix := pat[1:] // ".example.com"
 			if len(hostname) > len(suffix) && strings.HasSuffix(hostname, suffix) {
 				return true
 			}
 		default:
-			if hostname == pat {
+			if patHost, patPort, splitErr := net.SplitHostPort(pat); splitErr == nil && patHost != "" && patPort != "" {
+				if strings.EqualFold(hostname, patHost) && urlPort == patPort {
+					return true
+				}
+				continue
+			}
+			cleanPat := strings.Trim(pat, "[]")
+			if cleanPat != "" && strings.EqualFold(hostname, cleanPat) {
 				return true
 			}
 		}
 	}
 	return false
+}
+
+// ValidateHostPattern validates and normalizes a user-supplied host or host:port pattern for plugin network permissions.
+func ValidateHostPattern(raw string) (string, error) {
+	pat := strings.ToLower(strings.TrimSpace(raw))
+	if pat == "" {
+		return "", errors.New("host pattern cannot be empty")
+	}
+	if strings.Contains(pat, "://") {
+		return "", errors.New("omit URL scheme (enter host or host:port, e.g. 192.168.1.50:8080)")
+	}
+	if strings.ContainsAny(pat, " \t\r\n/\\") {
+		return "", errors.New("host pattern cannot contain whitespace or paths")
+	}
+	if strings.Contains(pat, "@") {
+		return "", errors.New("host pattern cannot contain userinfo")
+	}
+	if strings.HasPrefix(pat, "*.") {
+		rest := pat[2:]
+		if rest == "" || strings.Contains(rest, "*") || strings.Contains(rest, ":") || strings.HasPrefix(rest, ".") || strings.HasSuffix(rest, ".") || !strings.Contains(rest, ".") {
+			return "", errors.New("invalid wildcard subdomain pattern (example: *.example.com)")
+		}
+		return pat, nil
+	}
+	if strings.Contains(pat, "*") {
+		return "", errors.New("wildcards are only supported as a leading *.subdomain prefix")
+	}
+	if host, port, err := net.SplitHostPort(pat); err == nil {
+		if host == "" {
+			return "", errors.New("host cannot be empty")
+		}
+		pNum, portErr := strconv.Atoi(port)
+		if portErr != nil || pNum < 1 || pNum > 65535 {
+			return "", errors.New("port must be between 1 and 65535")
+		}
+		return pat, nil
+	}
+	if strings.HasPrefix(pat, "[") || strings.HasSuffix(pat, "]") {
+		inner := strings.TrimPrefix(strings.TrimSuffix(pat, "]"), "[")
+		if ip := net.ParseIP(inner); ip == nil {
+			return "", errors.New("invalid IPv6 host address")
+		}
+		return "[" + inner + "]", nil
+	}
+	if strings.Contains(pat, ":") {
+		if ip := net.ParseIP(pat); ip == nil {
+			return "", errors.New("invalid host:port (for IPv6 with port, wrap host in brackets like [::1]:8080)")
+		}
+		return pat, nil
+	}
+	if strings.HasPrefix(pat, ".") || strings.HasSuffix(pat, ".") {
+		return "", errors.New("host cannot start or end with a dot")
+	}
+	return pat, nil
 }

@@ -778,6 +778,13 @@ func (mw *MainWindow) SetWasmPluginController(ctrl WasmPluginController) {
 	mw.wasmCtrl = ctrl
 }
 
+// RefreshDynamicOptions repopulates any live SelectEntry dropdowns in the Action Inspector.
+func (mw *MainWindow) RefreshDynamicOptions() {
+	if mw.inspector != nil {
+		mw.inspector.RefreshDynamicOptions()
+	}
+}
+
 // SetPIViewer attaches the Property Inspector viewer for interactive HTML plugin views.
 func (mw *MainWindow) SetPIViewer(v PIViewer) {
 	mw.piViewer = v

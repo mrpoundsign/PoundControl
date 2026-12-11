@@ -2,6 +2,9 @@ package pluginmgr
 
 import (
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/base64"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -12,7 +15,28 @@ import (
 	"github.com/mrpoundsign/PoundControl/pkg/plugin"
 )
 
+func signTestCuratedDoc(t *testing.T, priv ed25519.PrivateKey, doc any) []byte {
+	t.Helper()
+	payload, err := json.Marshal(doc)
+	if err != nil {
+		t.Fatalf("Marshal(payload) error = %v", err)
+	}
+	sig := ed25519.Sign(priv, payload)
+	out, err := json.Marshal(map[string]any{
+		"payload":   payload,
+		"signature": sig,
+	})
+	if err != nil {
+		t.Fatalf("Marshal(envelope) error = %v", err)
+	}
+	return out
+}
+
 func TestCuratedClientFetchCacheAndFallback(t *testing.T) {
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey() error = %v", err)
+	}
 	var (
 		catalogHits atomic.Int32
 		failMode    atomic.Bool
@@ -27,7 +51,7 @@ func TestCuratedClientFetchCacheAndFallback(t *testing.T) {
 				return
 			}
 			w.Header().Set("Content-Type", "application/json")
-			_ = json.NewEncoder(w).Encode(map[string]any{
+			_, _ = w.Write(signTestCuratedDoc(t, priv, map[string]any{
 				"version": 1,
 				"plugins": []map[string]any{
 					{
@@ -64,7 +88,7 @@ func TestCuratedClientFetchCacheAndFallback(t *testing.T) {
 						"kind": "wasm",
 					},
 				},
-			})
+			}))
 		default:
 			http.NotFound(w, r)
 		}
@@ -74,6 +98,7 @@ func TestCuratedClientFetchCacheAndFallback(t *testing.T) {
 
 	client := &CuratedClient{
 		CatalogURL: srv.URL + "/catalog.json",
+		PublicKey:  base64.RawURLEncoding.EncodeToString(pub),
 		HTTPClient: srv.Client(),
 	}
 
@@ -118,12 +143,77 @@ func TestCuratedClientFetchCacheAndFallback(t *testing.T) {
 		foundByID[e.ID] = e
 	}
 	for _, wantID := range []string{
+		"com.github.mrpoundsign.poundcontrol.nvidiabroadcast",
 		"com.github.mrpoundsign.towncrier.wasm",
 		"com.github.mrpoundsign.poundcontrol.twitch",
 	} {
 		e, ok := foundByID[wantID]
 		if !ok || !e.Featured {
 			t.Fatalf("expected featured fallback entry %q, got %+v", wantID, fbEntries)
+		}
+	}
+}
+
+func TestCuratedClientRejectsInvalidSignatures(t *testing.T) {
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey() error = %v", err)
+	}
+	_, otherPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey(other) error = %v", err)
+	}
+
+	validDoc := map[string]any{
+		"version": 1,
+		"plugins": []map[string]any{
+			{
+				"id":         "com.github.mrpoundsign.poundcontrol.twitch",
+				"name":       "Twitch",
+				"kind":       "wasm",
+				"repository": "https://github.com/mrpoundsign/PoundControl-Twitch",
+				"assetName":  "poundcontrol-twitch.wasm",
+			},
+		},
+	}
+
+	var mode atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch mode.Load() {
+		case 0:
+			// Unsigned raw JSON
+			_ = json.NewEncoder(w).Encode(validDoc)
+		case 1:
+			// Tampered payload
+			payload, _ := json.Marshal(validDoc)
+			sig := ed25519.Sign(priv, payload)
+			payload = append(payload, ' ')
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"payload":   payload,
+				"signature": sig,
+			})
+		case 2:
+			// Signed by wrong private key
+			_, _ = w.Write(signTestCuratedDoc(t, otherPriv, validDoc))
+		}
+	}))
+	defer srv.Close()
+
+	client := &CuratedClient{
+		CatalogURL: srv.URL + "/catalog.json",
+		PublicKey:  base64.RawURLEncoding.EncodeToString(pub),
+		HTTPClient: srv.Client(),
+	}
+
+	for tc := range int32(3) {
+		mode.Store(tc)
+		entries, fromFallback, fetchErr := client.Fetch(context.Background(), true)
+		if fetchErr == nil || !strings.Contains(fetchErr.Error(), "signature") {
+			t.Fatalf("case %d: expected signature error, got entries=%d err=%v", tc, len(entries), fetchErr)
+		}
+		if fromFallback {
+			t.Fatalf("case %d: must fail closed rather than falling back on invalid remote signature", tc)
 		}
 	}
 }
