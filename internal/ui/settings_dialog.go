@@ -150,9 +150,37 @@ func buildSettingsTabsView(
 		container.NewVBox(autoUpdateCheck, autoPluginUpdateCheck),
 	)
 
+	keepInTrayCheck := widget.NewCheck("Keep in system tray on close", nil)
+	if a := fyne.CurrentApp(); a != nil {
+		keepInTrayCheck.Checked = a.Preferences().BoolWithFallback(prefKeepInTrayOnClose, true)
+	} else {
+		keepInTrayCheck.Checked = true
+	}
+	keepInTrayCheck.OnChanged = func(checked bool) {
+		if a := fyne.CurrentApp(); a != nil {
+			a.Preferences().SetBool(prefKeepInTrayOnClose, checked)
+		}
+	}
+
+	startMinimizedCheck := widget.NewCheck("Start minimized to system tray", nil)
+	if a := fyne.CurrentApp(); a != nil {
+		startMinimizedCheck.Checked = a.Preferences().BoolWithFallback(prefStartMinimizedToTray, false)
+	}
+	startMinimizedCheck.OnChanged = func(checked bool) {
+		if a := fyne.CurrentApp(); a != nil {
+			a.Preferences().SetBool(prefStartMinimizedToTray, checked)
+		}
+	}
+
+	trayCard := newCardSection(
+		"System Tray & Startup",
+		"Closing the window keeps hotkeys, plugins, and Web/Mobile Deck running in the background. Use the tray icon menu to quit (or pass --minimized on launch).",
+		container.NewVBox(keepInTrayCheck, startMinimizedCheck),
+	)
+
 	paletteSection, generalCleanup := buildPaletteSettingsSection(win, engine, onStatus)
 	topOverviewRow := container.NewGridWithColumns(2, overviewCard, updatesCard)
-	generalTab := newSettingsPageContainer(1040, topOverviewRow, paletteSection)
+	generalTab := newSettingsPageContainer(1040, topOverviewRow, trayCard, paletteSection)
 
 	// OBS Studio Tab (only shown when OBS plugin is enabled)
 	var (
