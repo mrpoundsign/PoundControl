@@ -20,6 +20,23 @@ import (
 
 type hotkeyCaptureMode int
 
+var (
+	activeHotkeyCapturesMu sync.Mutex
+	activeHotkeyCaptures   = make(map[fyne.Window]*dialog.CustomDialog)
+)
+
+func dismissActiveHotkeyCapture(win fyne.Window) {
+	if win == nil {
+		return
+	}
+	activeHotkeyCapturesMu.Lock()
+	dlg := activeHotkeyCaptures[win]
+	activeHotkeyCapturesMu.Unlock()
+	if dlg != nil {
+		dlg.Hide()
+	}
+}
+
 const (
 	captureModeGlobal hotkeyCaptureMode = iota
 	captureModeChord
@@ -580,12 +597,21 @@ func openHotkeyCaptureDialog(
 
 	var resumeOnce sync.Once
 	dlg.SetOnClosed(func() {
+		activeHotkeyCapturesMu.Lock()
+		if activeHotkeyCaptures[win] == dlg {
+			delete(activeHotkeyCaptures, win)
+		}
+		activeHotkeyCapturesMu.Unlock()
 		resumeOnce.Do(func() {
 			if onSuspend != nil {
 				onSuspend(false)
 			}
 		})
 	})
+
+	activeHotkeyCapturesMu.Lock()
+	activeHotkeyCaptures[win] = dlg
+	activeHotkeyCapturesMu.Unlock()
 
 	if onSuspend != nil {
 		onSuspend(true)

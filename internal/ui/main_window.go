@@ -90,10 +90,13 @@ type MainWindow struct {
 	iconPackMgr           *iconpack.Manager
 	iconPackCatalog       *iconpack.CatalogClient
 	piViewer              PIViewer
-	popOut      *PopOutPad
-	cfgPath         string
-	hotkeyCount     func() int
+	popOut        *PopOutPad
+	cfgPath       string
+	hotkeyCount    func() int
 	hotkeySuspender func(bool)
+	trayRegistered bool
+	trayAvailable  func() bool
+	cleanedUp      bool
 
 	selectedController deck.ControllerType
 	selectedSlot       deck.Coordinates
@@ -342,53 +345,59 @@ func NewMainWindow(a fyne.App, engine *app.Engine) *MainWindow {
 	})
 
 	win.SetCloseIntercept(mw.handleCloseRequest)
-
-	win.SetOnClosed(func() {
-		mw.cancelHoverPageTimer()
-		if mw.multiEditor != nil {
-			mw.multiEditor.Close()
-		}
-		if mw.surface != nil {
-			mw.surface.Close()
-		}
-		if mw.pluginsCleanup != nil {
-			mw.pluginsCleanup()
-			mw.pluginsCleanup = nil
-		}
-		if mw.settingsCleanup != nil {
-			mw.settingsCleanup()
-			mw.settingsCleanup = nil
-		}
-		if mw.obsUnsub != nil {
-			mw.obsUnsub()
-			mw.obsUnsub = nil
-		}
-		if mw.webUnsub != nil {
-			mw.webUnsub()
-			mw.webUnsub = nil
-		}
-		if mw.pluginMgrUnsub != nil {
-			mw.pluginMgrUnsub()
-			mw.pluginMgrUnsub = nil
-		}
-		if mw.unsub != nil {
-			mw.unsub()
-			mw.unsub = nil
-		}
-		if mw.popOut != nil {
-			mw.popOut.Close()
-			mw.popOut = nil
-		}
-		if mw.piViewer != nil {
-			mw.piViewer.CloseAll()
-		}
-		if mw.pairDialog != nil {
-			mw.pairDialog.Hide()
-			mw.pairDialog = nil
-		}
-	})
+	win.SetOnClosed(mw.cleanup)
 
 	return mw
+}
+
+func (mw *MainWindow) cleanup() {
+	if mw.cleanedUp {
+		return
+	}
+	mw.cleanedUp = true
+	dismissActiveHotkeyCapture(mw.win)
+	mw.cancelHoverPageTimer()
+	if mw.multiEditor != nil {
+		mw.multiEditor.Close()
+	}
+	if mw.surface != nil {
+		mw.surface.Close()
+	}
+	if mw.pluginsCleanup != nil {
+		mw.pluginsCleanup()
+		mw.pluginsCleanup = nil
+	}
+	if mw.settingsCleanup != nil {
+		mw.settingsCleanup()
+		mw.settingsCleanup = nil
+	}
+	if mw.obsUnsub != nil {
+		mw.obsUnsub()
+		mw.obsUnsub = nil
+	}
+	if mw.webUnsub != nil {
+		mw.webUnsub()
+		mw.webUnsub = nil
+	}
+	if mw.pluginMgrUnsub != nil {
+		mw.pluginMgrUnsub()
+		mw.pluginMgrUnsub = nil
+	}
+	if mw.unsub != nil {
+		mw.unsub()
+		mw.unsub = nil
+	}
+	if mw.popOut != nil {
+		mw.popOut.Close()
+		mw.popOut = nil
+	}
+	if mw.piViewer != nil {
+		mw.piViewer.CloseAll()
+	}
+	if mw.pairDialog != nil {
+		mw.pairDialog.Hide()
+		mw.pairDialog = nil
+	}
 }
 
 // Window returns the underlying Fyne window.
@@ -1933,20 +1942,48 @@ func (mw *MainWindow) handleEscapeKey() {
 }
 
 func (mw *MainWindow) handleCloseRequest() {
+	if mw.canHideToTray() && mw.KeepInTrayOnClose() {
+		mw.hideToTray()
+		return
+	}
+	mw.confirmAndQuit(false)
+}
+
+func (mw *MainWindow) hideToTray() {
+	dismissActiveHotkeyCapture(mw.win)
+	if mw.multiEditor != nil {
+		mw.multiEditor.StopTestRun()
+	}
+	mw.win.Hide()
+}
+
+func (mw *MainWindow) confirmAndQuit(revealIfPrompted bool) {
 	if mw.isMultiEditing() && mw.inspector != nil && mw.inspector.stepMode {
 		if err := mw.inspector.FlushStepChanges(); err != nil {
+			if revealIfPrompted {
+				mw.ShowAndFocus()
+			}
 			return
 		}
-		mw.win.Close()
+		mw.quitNow()
 		return
 	}
 	if mw.inspector != nil && mw.inspector.HasUnsavedSlotChanges() {
-		mw.guardUnsavedSlotChanges("closing PoundControl", func() {
-			mw.win.Close()
-		})
+		if revealIfPrompted {
+			mw.ShowAndFocus()
+		}
+		mw.guardUnsavedSlotChanges("closing PoundControl", mw.quitNow)
 		return
 	}
+	mw.quitNow()
+}
+
+func (mw *MainWindow) quitNow() {
+	mw.cleanup()
 	mw.win.Close()
+	if mw.trayRegistered && mw.app != nil {
+		mw.app.Quit()
+	}
 }
 
 func (mw *MainWindow) guardUnsavedSlotChanges(reason string, onProceed func()) {

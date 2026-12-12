@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"flag"
 	"fmt"
 	"log"
 	"path/filepath"
@@ -12,6 +13,7 @@ import (
 	"github.com/mrpoundsign/PoundControl/assets"
 	"github.com/mrpoundsign/PoundControl/internal/app"
 	"github.com/mrpoundsign/PoundControl/internal/hotkey"
+	"github.com/mrpoundsign/PoundControl/internal/singleinstance"
 	"github.com/mrpoundsign/PoundControl/internal/ui"
 	"github.com/mrpoundsign/PoundControl/internal/version"
 	"github.com/mrpoundsign/PoundControl/internal/webdeck"
@@ -29,16 +31,32 @@ import (
 )
 
 func main() {
-	if err := run(); err != nil {
+	startMinimized := flag.Bool("minimized", false, "Start PoundControl minimized to the system tray")
+	flag.Parse()
+
+	if err := run(*startMinimized); err != nil {
 		log.Fatalf("%v", err)
 	}
 }
 
-func run() error {
+func run(startMinimized bool) error {
 	cfgPath, err := deck.DefaultConfigPath()
 	if err != nil {
 		return fmt.Errorf("resolve config path: %w", err)
 	}
+	instGuard, err := singleinstance.Acquire(filepath.Dir(cfgPath), startMinimized)
+	if err != nil {
+		return fmt.Errorf("acquire single-instance lock: %w", err)
+	}
+	if !instGuard.IsPrimary() {
+		return nil
+	}
+	defer func() {
+		if closeErr := instGuard.Close(); closeErr != nil {
+			log.Printf("close single-instance guard: %v", closeErr)
+		}
+	}()
+
 	logPath := filepath.Join(filepath.Dir(cfgPath), "logs", "poundcontrol.log")
 	closeLog := setupAppLogging(logPath)
 	defer closeLog()
@@ -137,6 +155,10 @@ func run() error {
 	myApp.Settings().SetTheme(&ui.StudioTheme{})
 
 	win := ui.NewMainWindow(myApp, eng)
+	win.SetupSystemTray(assets.AppIcon)
+	instGuard.SetOnShow(func() {
+		fyne.Do(win.ShowAndFocus)
+	})
 	win.SetConfigPath(cfgPath)
 	win.SetHotkeyCountProvider(hkMgr.ActiveCount)
 	win.SetHotkeySuspender(hkMgr.SetSuspended)
@@ -189,7 +211,11 @@ func run() error {
 	ui.CheckStartupUpdate(win.Window(), version.Version)
 	win.CheckStartupPluginUpdates()
 
-	win.ShowAndRun()
+	if startMinimized || win.StartMinimizedToTray() {
+		win.RunMinimized()
+	} else {
+		win.ShowAndRun()
+	}
 	return nil
 }
 

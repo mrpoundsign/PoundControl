@@ -3,6 +3,10 @@
 ## [Unreleased]
 
 ### Added
+- **System Tray Support, Start Minimized & Single-Instance Lock (`cmd/poundcontrol`, `internal/singleinstance`, `internal/ui`)**:
+  - Added desktop system tray icon and menu (`Show PoundControl`, `Open Pop-Out Pad`, `Quit`, plus left-click restore) keeping global hotkeys, plugins, and the LAN Web/Mobile Deck running when the Studio window is closed.
+  - Added **Keep in system tray on close** (enabled by default) and **Start minimized to system tray** settings under **Settings → General**, plus a `--minimized` CLI flag.
+  - Added OS-enforced single-instance locking (`internal/singleinstance`) so re-launching PoundControl restores and focuses the existing Studio window (whether hidden in the tray or minimized to the taskbar) instead of starting a duplicate instance or tray icon.
 - **WebAssembly WebSocket Client, User-Approved Extra Hosts & Dynamic Inspector Options (`pkg/wasmplugin`, `internal/ui`)**:
   - Added sandboxed outbound `ws://`/`wss://` WebSocket client host imports (`pc_ws_connect`, `pc_ws_send`, `pc_ws_close`) and guest event callback (`pc_on_ws_event`) to the WebAssembly plugin ABI, capped at 4 connections and 1 MiB frames per plugin with automatic teardown on reload, failure, or disable.
   - Added per-plugin user-approved network host overrides (`HostConfig.ExtraPluginHosts` and **Settings → Plugins → Allowed Hosts**) applied live across both `pc_http_request` and `pc_ws_connect` for dual-PC / LAN setups.
