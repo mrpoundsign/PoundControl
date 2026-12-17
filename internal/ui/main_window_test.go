@@ -2633,3 +2633,108 @@ func TestMainWindowWasmDynamicOptionsAndExtraHostsConfig(t *testing.T) {
 	mw.ShowControlTab()
 	drainUI()
 }
+
+func TestSchemaFormDynamicSelectSearchAndLabelValueRoundTrip(t *testing.T) {
+	eng, _, mw := newTestStudio(t)
+
+	const wasmUUID = "com.test.wasm.searchselect"
+	dynProv := &fakeDynamicWasmProvider{
+		manifest: plugin.Manifest{
+			UUID:     wasmUUID,
+			Name:     "SearchSelect Test",
+			Version:  "1.0.0",
+			Provider: plugin.ProviderWasm,
+			Actions: []plugin.ActionDescriptor{
+				{
+					UUID:       wasmUUID + ".run",
+					PluginUUID: wasmUUID,
+					Name:       "Run Bot Action",
+					Category:   "SearchSelect Test",
+					Provider:   plugin.ProviderWasm,
+					SettingsSchema: []plugin.SettingField{
+						{
+							Key:        "actionId",
+							Label:      "Bot Action",
+							Type:       plugin.FieldSelect,
+							OptionsKey: "dyn.actions",
+						},
+					},
+				},
+			},
+		},
+		options: map[string][]plugin.SelectOption{},
+	}
+	if err := eng.Registry().RegisterProvider(dynProv); err != nil {
+		t.Fatalf("RegisterProvider() error = %v", err)
+	}
+	mw.RefreshActionCatalog()
+
+	// Assign action before dynamic options are populated, saving raw ID directly.
+	mw.SelectSlot(deck.Coordinates{Row: 0, Col: 0})
+	test.Tap(mw.catalogButtons[wasmUUID+".run"])
+	drainUI()
+
+	binding := mw.inspector.fields["actionId"]
+	se := binding.widget.(*widget.SelectEntry)
+	_ = binding.control.(*dynamicSelectControl)
+
+	se.SetText("act_123")
+	test.Tap(mw.inspector.saveBtn)
+	drainUI()
+
+	if got := eng.Snapshot().Slots["0,0"].Config.Settings["actionId"]; got != "act_123" {
+		t.Fatalf("saved raw actionId = %v, want act_123", got)
+	}
+
+	// Populate dynamic options asynchronously; RefreshDynamicOptions should upgrade raw ID -> human label.
+	dynProv.mu.Lock()
+	dynProv.options["dyn.actions"] = []plugin.SelectOption{
+		{Label: "OBS / Switch Cam", Value: "act_123"},
+		{Label: "Chat / Shoutout", Value: "act_456"},
+		{Label: "Audio / Panic Reset", Value: "act_789"},
+	}
+	dynProv.mu.Unlock()
+
+	mw.RefreshDynamicOptions()
+	drainUI()
+
+	binding = mw.inspector.fields["actionId"]
+	se = binding.widget.(*widget.SelectEntry)
+	ctrl := binding.control.(*dynamicSelectControl)
+
+	if se.Text != "OBS / Switch Cam" {
+		t.Fatalf("expected raw ID to upgrade to label 'OBS / Switch Cam', got %q", se.Text)
+	}
+	if got := ctrl.Value(); got != "act_123" {
+		t.Fatalf("ctrl.Value() = %v, want act_123", got)
+	}
+
+	// Live search filtering narrows choices and restores full list on exact match or empty query.
+	se.SetText("shout")
+	drainUI()
+	if gotOpts := ctrl.filteredDisplays("shout"); !slices.Equal(gotOpts, []string{"Chat / Shoutout"}) {
+		t.Fatalf("filteredDisplays('shout') = %v, want [Chat / Shoutout]", gotOpts)
+	}
+	se.SetText("Chat / Shoutout")
+	drainUI()
+	if gotOpts := ctrl.filteredDisplays("Chat / Shoutout"); len(gotOpts) != 3 {
+		t.Fatalf("expected exact match to keep full browseable list of 3 options, got %v", gotOpts)
+	}
+
+	test.Tap(mw.inspector.saveBtn)
+	drainUI()
+	if got := eng.Snapshot().Slots["0,0"].Config.Settings["actionId"]; got != "act_456" {
+		t.Fatalf("expected selected label 'Chat / Shoutout' to save value 'act_456', got %v", got)
+	}
+
+	// Switching away and back to slot (0,0) reloads the human-readable label.
+	mw.SelectSlot(deck.Coordinates{Row: 0, Col: 1})
+	drainUI()
+	mw.SelectSlot(deck.Coordinates{Row: 0, Col: 0})
+	drainUI()
+
+	reopened := mw.inspector.fields["actionId"].widget.(*widget.SelectEntry)
+	if reopened.Text != "Chat / Shoutout" {
+		t.Fatalf("expected reopened slot to display label 'Chat / Shoutout', got %q", reopened.Text)
+	}
+}

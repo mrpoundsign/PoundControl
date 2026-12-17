@@ -10,6 +10,7 @@ import (
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/canvas"
 	"fyne.io/fyne/v2/container"
+	"fyne.io/fyne/v2/dialog"
 	"fyne.io/fyne/v2/theme"
 	"fyne.io/fyne/v2/widget"
 
@@ -149,17 +150,16 @@ func (s *schemaFormState) buildField(field plugin.SettingField, settings map[str
 			if s.opts.engine != nil {
 				opts = s.opts.engine.DynamicOptions(context.Background(), field.OptionsKey, settings)
 			}
-			choices := make([]string, len(opts))
-			for i, opt := range opts {
-				choices[i] = opt.Value
+			ctrl := newDynamicSelectControl(s.opts.win, field.Label, field.Placeholder, opts)
+			ctrl.SetValue(val)
+			s.fields[field.Key] = schemaFieldBinding{
+				schema:      field,
+				widget:      ctrl.se,
+				control:     ctrl,
+				getValue:    ctrl.Value,
+				updateValue: ctrl.SetValue,
 			}
-			se := widget.NewSelectEntry(choices)
-			se.SetPlaceHolder(field.Placeholder)
-			if val != nil {
-				se.SetText(fmt.Sprint(val))
-			}
-			s.fields[field.Key] = schemaFieldBinding{schema: field, widget: se}
-			out = append(out, widget.NewLabel(field.Label), se)
+			out = append(out, widget.NewLabel(field.Label), ctrl.CanvasObject())
 		} else {
 			labels := make([]string, len(field.Options))
 			optMap := make(map[string]string, len(field.Options))
@@ -825,17 +825,235 @@ func (s *schemaFormState) refreshDynamicOptions() {
 	}
 	cur := s.collectSettings()
 	for _, binding := range s.fields {
-		se, ok := binding.widget.(*widget.SelectEntry)
-		if !ok || binding.schema.OptionsKey == "" {
+		if binding.schema.OptionsKey == "" {
 			continue
 		}
 		opts := s.opts.engine.DynamicOptions(context.Background(), binding.schema.OptionsKey, cur)
+		if ctrl, ok := binding.control.(*dynamicSelectControl); ok && ctrl != nil {
+			ctrl.SetOptions(opts)
+			continue
+		}
+		se, ok := binding.widget.(*widget.SelectEntry)
+		if !ok {
+			continue
+		}
 		choices := make([]string, len(opts))
 		for i, opt := range opts {
 			choices[i] = opt.Value
 		}
 		se.SetOptions(choices)
 	}
+}
+
+type dynamicSelectControl struct {
+	win        fyne.Window
+	fieldLabel string
+	se         *widget.SelectEntry
+	root       fyne.CanvasObject
+	opts       []plugin.SelectOption
+	allDisplay []string
+	syncing    bool
+}
+
+func optionDisplayLabel(opt plugin.SelectOption) string {
+	if lbl := strings.TrimSpace(opt.Label); lbl != "" {
+		return lbl
+	}
+	return strings.TrimSpace(opt.Value)
+}
+
+func matchesSearchWords(haystack, query string) bool {
+	fields := strings.Fields(strings.ToLower(strings.TrimSpace(query)))
+	if len(fields) == 0 {
+		return true
+	}
+	low := strings.ToLower(haystack)
+	for _, f := range fields {
+		if !strings.Contains(low, f) {
+			return false
+		}
+	}
+	return true
+}
+
+func newDynamicSelectControl(win fyne.Window, fieldLabel, placeholder string, opts []plugin.SelectOption) *dynamicSelectControl {
+	se := widget.NewSelectEntry(nil)
+	se.SetPlaceHolder(placeholder)
+
+	ctrl := &dynamicSelectControl{
+		win:        win,
+		fieldLabel: strings.TrimSpace(fieldLabel),
+		se:         se,
+	}
+	browseBtn := widget.NewButtonWithIcon("", theme.SearchIcon(), func() {
+		ctrl.openPickerDialog()
+	})
+	browseBtn.Importance = widget.LowImportance
+	ctrl.root = container.NewBorder(nil, nil, nil, browseBtn, se)
+
+	se.OnChanged = func(query string) {
+		if ctrl.syncing {
+			return
+		}
+		se.SetOptions(ctrl.filteredDisplays(query))
+	}
+	ctrl.SetOptions(opts)
+	return ctrl
+}
+
+func (c *dynamicSelectControl) CanvasObject() fyne.CanvasObject {
+	return c.root
+}
+
+func (c *dynamicSelectControl) SetOptions(opts []plugin.SelectOption) {
+	c.opts = append([]plugin.SelectOption(nil), opts...)
+	c.allDisplay = make([]string, len(c.opts))
+	for i, opt := range c.opts {
+		c.allDisplay[i] = optionDisplayLabel(opt)
+	}
+
+	curText := strings.TrimSpace(c.se.Text)
+	if curText != "" {
+		for _, opt := range c.opts {
+			if opt.Value == curText {
+				disp := optionDisplayLabel(opt)
+				if disp != "" && disp != curText {
+					c.syncing = true
+					c.se.SetText(disp)
+					c.syncing = false
+				}
+				break
+			}
+		}
+	}
+	c.se.SetOptions(c.filteredDisplays(c.se.Text))
+}
+
+func (c *dynamicSelectControl) filteredDisplays(query string) []string {
+	q := strings.TrimSpace(query)
+	if q == "" {
+		return append([]string(nil), c.allDisplay...)
+	}
+	for i, opt := range c.opts {
+		disp := c.allDisplay[i]
+		if strings.EqualFold(disp, q) || strings.EqualFold(strings.TrimSpace(opt.Value), q) {
+			return append([]string(nil), c.allDisplay...)
+		}
+	}
+	out := make([]string, 0, len(c.opts))
+	for i, opt := range c.opts {
+		haystack := c.allDisplay[i] + " " + opt.Value
+		if matchesSearchWords(haystack, q) {
+			out = append(out, c.allDisplay[i])
+		}
+	}
+	return out
+}
+
+func (c *dynamicSelectControl) SetValue(val any) {
+	raw := ""
+	if val != nil {
+		raw = strings.TrimSpace(fmt.Sprint(val))
+	}
+	disp := raw
+	if raw != "" {
+		for i, opt := range c.opts {
+			if opt.Value == raw || strings.EqualFold(opt.Value, raw) || c.allDisplay[i] == raw {
+				disp = c.allDisplay[i]
+				break
+			}
+		}
+	}
+	if c.se.Text != disp {
+		c.syncing = true
+		c.se.SetText(disp)
+		c.syncing = false
+	}
+	c.se.SetOptions(c.filteredDisplays(disp))
+}
+
+func (c *dynamicSelectControl) Value() any {
+	raw := strings.TrimSpace(c.se.Text)
+	if raw == "" {
+		return ""
+	}
+	for i, opt := range c.opts {
+		if c.allDisplay[i] == raw || opt.Value == raw {
+			return opt.Value
+		}
+	}
+	for i, opt := range c.opts {
+		if strings.EqualFold(c.allDisplay[i], raw) || strings.EqualFold(opt.Value, raw) {
+			return opt.Value
+		}
+	}
+	return raw
+}
+
+func (c *dynamicSelectControl) openPickerDialog() {
+	if c.win == nil {
+		return
+	}
+	title := "Select Option"
+	if c.fieldLabel != "" {
+		title = "Select " + c.fieldLabel
+	}
+
+	filtered := append([]string(nil), c.allDisplay...)
+	countLbl := widget.NewLabel(fmt.Sprintf("%d option(s)", len(filtered)))
+	searchEntry := widget.NewEntry()
+	searchEntry.SetPlaceHolder("Type to filter...")
+
+	var dlg dialog.Dialog
+	list := widget.NewList(
+		func() int { return len(filtered) },
+		func() fyne.CanvasObject {
+			lbl := widget.NewLabel("Template Option")
+			lbl.Truncation = fyne.TextTruncateEllipsis
+			return lbl
+		},
+		func(id widget.ListItemID, obj fyne.CanvasObject) {
+			if id < 0 || id >= len(filtered) {
+				return
+			}
+			obj.(*widget.Label).SetText(filtered[id])
+		},
+	)
+	list.OnSelected = func(id widget.ListItemID) {
+		if id < 0 || id >= len(filtered) {
+			return
+		}
+		c.se.SetText(filtered[id])
+		if dlg != nil {
+			dlg.Hide()
+		}
+	}
+
+	applyFilter := func(q string) {
+		filtered = c.filteredDisplays(q)
+		countLbl.SetText(fmt.Sprintf("%d of %d option(s)", len(filtered), len(c.allDisplay)))
+		list.UnselectAll()
+		list.Refresh()
+	}
+	searchEntry.OnChanged = applyFilter
+	searchEntry.OnSubmitted = func(_ string) {
+		if len(filtered) > 0 {
+			c.se.SetText(filtered[0])
+			if dlg != nil {
+				dlg.Hide()
+			}
+		}
+	}
+
+	content := container.NewBorder(
+		container.NewVBox(searchEntry, countLbl),
+		nil, nil, nil,
+		list,
+	)
+	dlg = dialog.NewCustom(title, "Cancel", content, c.win)
+	dlg.Resize(fyne.NewSize(440, 380))
+	dlg.Show()
+	c.win.Canvas().Focus(searchEntry)
 }
 
 func toBoolValue(v any) bool {
