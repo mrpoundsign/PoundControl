@@ -503,3 +503,49 @@ func TestUnavailableSystemTrayFallsBackToVisibleStartupAndNormalClose(t *testing
 		t.Fatalf("expected normal close + quit when tray is unavailable (hide=%d close=%d quit=%d cleanedUp=%v)", win.hideCount, win.closeCount, deskApp.quitCount, mw.cleanedUp)
 	}
 }
+
+func TestTrayHideAndRunMinimizedPauseShimmer(t *testing.T) {
+	_, win, eng, mw := newTestDesktopStudio(t)
+	mw.SetupSystemTray(assets.AppIcon)
+
+	// Force an active tile on the surface to start shimmer.
+	activeSnap := eng.Snapshot()
+	activeKey := (deck.Coordinates{Row: 0, Col: 0}).SlotKey()
+	activeSnap.Slots[activeKey] = app.RenderedSlot{
+		Config: &deck.SlotConfig{ActionUUID: core.ActionPageNext},
+		Visual: app.SlotVisual{
+			Title: "LIVE",
+			Color: "#22C55E",
+			State: 1,
+		},
+	}
+	mw.surface.ApplySnapshot(activeSnap, false, deck.ControllerKeypad, deck.Coordinates{}, 0)
+	if !mw.surface.shimmerRunning || mw.surface.paused {
+		t.Fatalf("expected shimmer running and unpaused while visible (running=%v paused=%v)", mw.surface.shimmerRunning, mw.surface.paused)
+	}
+
+	// Closing to tray pauses shimmer.
+	win.closeIntercept()
+	drainUI()
+	if !mw.surface.paused || mw.surface.shimmerRunning {
+		t.Fatalf("expected shimmer paused after hideToTray (running=%v paused=%v)", mw.surface.shimmerRunning, mw.surface.paused)
+	}
+
+	// Background snapshot updates while hidden must not restart shimmer.
+	mw.surface.ApplySnapshot(activeSnap, false, deck.ControllerKeypad, deck.Coordinates{}, 0)
+	if !mw.surface.paused || mw.surface.shimmerRunning {
+		t.Fatalf("expected shimmer to stay paused on ApplySnapshot while hidden (running=%v paused=%v)", mw.surface.shimmerRunning, mw.surface.paused)
+	}
+
+	// ShowAndFocus resumes shimmer.
+	mw.ShowAndFocus()
+	if mw.surface.paused || !mw.surface.shimmerRunning {
+		t.Fatalf("expected shimmer resumed after ShowAndFocus (running=%v paused=%v)", mw.surface.shimmerRunning, mw.surface.paused)
+	}
+
+	// RunMinimized pauses shimmer before running the event loop.
+	mw.RunMinimized()
+	if !mw.surface.paused || mw.surface.shimmerRunning {
+		t.Fatalf("expected shimmer paused on RunMinimized (running=%v paused=%v)", mw.surface.shimmerRunning, mw.surface.paused)
+	}
+}

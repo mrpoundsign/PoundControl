@@ -210,3 +210,65 @@ func TestDeckTileWidgetWrapGlowAndShimmer(t *testing.T) {
 			r.bg.Shadow.BlurRadius, r.accentBar.Shadow.BlurRadius, r.innerRim.Visible())
 	}
 }
+
+func TestApplySlotSkipsRedundantRefresh(t *testing.T) {
+	testApp := test.NewApp()
+	t.Cleanup(testApp.Quit)
+
+	tile := newDeckTileWidget(deck.Coordinates{Row: 0, Col: 0}, nil)
+	tileRenderer := test.TempWidgetRenderer(t, tile).(*deckTileRenderer)
+	tile.Resize(fyne.NewSize(100, 96))
+
+	slot := &app.RenderedSlot{
+		Config: &deck.SlotConfig{ActionUUID: "obs.scene", Hotkey: "Ctrl+1"},
+		Visual: app.SlotVisual{
+			Title:    "Scene A",
+			Subtitle: "LIVE",
+			Color:    "#22C55E",
+			State:    1,
+		},
+	}
+
+	tile.ApplySlot(slot, false)
+	if tileRenderer.titleLines[0].Text != "Scene A" {
+		t.Fatalf("expected initial title 'Scene A', got %q", tileRenderer.titleLines[0].Text)
+	}
+	tileRenderer.titleLines[0].Text = "SENTINEL"
+	tile.ApplySlot(slot, false)
+	if tileRenderer.titleLines[0].Text != "SENTINEL" {
+		t.Fatalf("expected identical ApplySlot to skip Refresh, but title changed to %q", tileRenderer.titleLines[0].Text)
+	}
+	tile.ApplySlot(slot, true)
+	if tileRenderer.titleLines[0].Text == "SENTINEL" {
+		t.Fatal("expected selection change to trigger Refresh")
+	}
+
+	dial := newDialFaceWidget(0, nil, nil)
+	dialRenderer := test.TempWidgetRenderer(t, dial).(*dialFaceRenderer)
+	dial.Resize(fyne.NewSize(120, 90))
+
+	dialSlot := &app.RenderedSlot{
+		Config: &deck.SlotConfig{ActionUUID: "core.volume"},
+		Visual: app.SlotVisual{
+			Title:    "Volume",
+			Subtitle: "75%",
+			Color:    "#38BDF8",
+			Feedback: map[string]any{"indicator": 75},
+		},
+	}
+	dial.ApplySlot(dialSlot, false)
+	if dialRenderer.titleTxt.Text != "Volume" {
+		t.Fatalf("expected initial dial title 'Volume', got %q", dialRenderer.titleTxt.Text)
+	}
+	dialRenderer.titleTxt.Text = "SENTINEL"
+	dial.ApplySlot(dialSlot, false)
+	if dialRenderer.titleTxt.Text != "SENTINEL" {
+		t.Fatalf("expected identical dial ApplySlot to skip Refresh, but title changed to %q", dialRenderer.titleTxt.Text)
+	}
+	dialSlotChanged := *dialSlot
+	dialSlotChanged.Visual.Subtitle = "80%"
+	dial.ApplySlot(&dialSlotChanged, false)
+	if dialRenderer.titleTxt.Text == "SENTINEL" {
+		t.Fatal("expected dial subtitle change to trigger Refresh")
+	}
+}

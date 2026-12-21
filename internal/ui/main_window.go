@@ -407,6 +407,9 @@ func (mw *MainWindow) Window() fyne.Window {
 
 // ShowAndRun displays the main window and starts the Fyne event loop.
 func (mw *MainWindow) ShowAndRun() {
+	if mw.surface != nil {
+		mw.surface.SetPaused(false)
+	}
 	mw.win.ShowAndRun()
 }
 
@@ -1953,6 +1956,9 @@ func (mw *MainWindow) hideToTray() {
 	dismissActiveHotkeyCapture(mw.win)
 	if mw.multiEditor != nil {
 		mw.multiEditor.StopTestRun()
+	}
+	if mw.surface != nil {
+		mw.surface.SetPaused(true)
 	}
 	mw.win.Hide()
 }

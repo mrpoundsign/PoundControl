@@ -82,6 +82,7 @@ type deckTileWidget struct {
 	dropTarget   bool
 	moveSource   bool
 	showCoords   bool
+	initialized  bool
 	renderer     *deckTileRenderer
 
 	dragAccumX  float32
@@ -134,65 +135,93 @@ func (t *deckTileWidget) setShimmerPhase(phase float64) {
 }
 
 func (t *deckTileWidget) ApplySlot(rendered *app.RenderedSlot, selected bool) {
+	var (
+		title        string
+		subtitle     string
+		hotkey       string
+		accentHex    string
+		bgColorHex   string
+		bgURI        string
+		flash        string
+		uri          string
+		state        int
+		assigned     bool
+		autoBack     bool
+		fullBleedArt bool
+	)
 	if rendered == nil {
-		t.title = "Empty"
-		t.subtitle = ""
-		t.hotkey = ""
-		t.accentHex = ""
-		t.bgColorHex = ""
-		t.bgImageURI = ""
-		t.decodedBgImg = nil
-		t.flash = ""
-		t.imageURI = ""
-		t.decodedImg = nil
-		t.state = 0
-		t.assigned = false
-		t.autoBack = false
-		t.fullBleedArt = false
+		title = "Empty"
 	} else {
-		t.title = rendered.Visual.Title
-		t.subtitle = rendered.Visual.Subtitle
+		title = rendered.Visual.Title
+		subtitle = rendered.Visual.Subtitle
 		if rendered.Config != nil {
-			t.hotkey = rendered.Config.Hotkey
-		} else {
-			t.hotkey = ""
+			hotkey = rendered.Config.Hotkey
 		}
-		t.accentHex = rendered.Visual.Color
-		t.bgColorHex = strings.TrimSpace(rendered.Visual.BackgroundColor)
-		bgURI := strings.TrimSpace(rendered.Visual.BackgroundImage)
-		if bgURI != t.bgImageURI {
-			t.bgImageURI = bgURI
-			if bgURI == "" {
-				t.decodedBgImg = nil
-			} else if decoded, err := sharedTileCache.GetOrDecode(bgURI, 192); err == nil {
-				t.decodedBgImg = tile.CropSquare(decoded)
-			} else {
-				t.decodedBgImg = nil
-			}
-		}
-		t.flash = rendered.Visual.Flash
-		uri := strings.TrimSpace(rendered.Visual.ImageURI)
-		if uri != t.imageURI {
-			t.imageURI = uri
-			if uri == "" {
-				t.decodedImg = nil
-			} else if decoded, err := sharedTileCache.GetOrDecode(uri, 144); err == nil {
-				t.decodedImg = decoded
-			} else {
-				t.decodedImg = nil
-			}
-		}
-		t.state = rendered.Visual.State
-		t.assigned = rendered.Config != nil
-		t.autoBack = rendered.AutoBack
-		t.fullBleedArt = rendered.Action != nil &&
+		accentHex = rendered.Visual.Color
+		bgColorHex = strings.TrimSpace(rendered.Visual.BackgroundColor)
+		bgURI = strings.TrimSpace(rendered.Visual.BackgroundImage)
+		flash = rendered.Visual.Flash
+		uri = strings.TrimSpace(rendered.Visual.ImageURI)
+		state = rendered.Visual.State
+		assigned = rendered.Config != nil
+		autoBack = rendered.AutoBack
+		fullBleedArt = rendered.Action != nil &&
 			rendered.Action.Provider == plugin.ProviderStreamDeck &&
 			!rendered.Visual.UserIcon &&
 			uri != "" &&
-			strings.TrimSpace(t.title) == "" &&
-			strings.TrimSpace(t.subtitle) == ""
+			strings.TrimSpace(title) == "" &&
+			strings.TrimSpace(subtitle) == ""
 	}
+
+	if t.initialized &&
+		t.title == title &&
+		t.subtitle == subtitle &&
+		t.hotkey == hotkey &&
+		t.accentHex == accentHex &&
+		t.bgColorHex == bgColorHex &&
+		t.bgImageURI == bgURI &&
+		t.flash == flash &&
+		t.imageURI == uri &&
+		t.state == state &&
+		t.assigned == assigned &&
+		t.autoBack == autoBack &&
+		t.fullBleedArt == fullBleedArt &&
+		t.selected == selected {
+		return
+	}
+
+	t.title = title
+	t.subtitle = subtitle
+	t.hotkey = hotkey
+	t.accentHex = accentHex
+	t.bgColorHex = bgColorHex
+	if bgURI != t.bgImageURI {
+		t.bgImageURI = bgURI
+		if bgURI == "" {
+			t.decodedBgImg = nil
+		} else if decoded, err := sharedTileCache.GetOrDecode(bgURI, 192); err == nil {
+			t.decodedBgImg = tile.CropSquare(decoded)
+		} else {
+			t.decodedBgImg = nil
+		}
+	}
+	t.flash = flash
+	if uri != t.imageURI {
+		t.imageURI = uri
+		if uri == "" {
+			t.decodedImg = nil
+		} else if decoded, err := sharedTileCache.GetOrDecode(uri, 144); err == nil {
+			t.decodedImg = decoded
+		} else {
+			t.decodedImg = nil
+		}
+	}
+	t.state = state
+	t.assigned = assigned
+	t.autoBack = autoBack
+	t.fullBleedArt = fullBleedArt
 	t.selected = selected
+	t.initialized = true
 	t.Refresh()
 }
 
@@ -812,6 +841,7 @@ type dialFaceWidget struct {
 	hovered      bool
 	dropTarget   bool
 	moveSource   bool
+	initialized  bool
 
 	dragAccumX  float32
 	dragAccumY  float32
@@ -846,38 +876,61 @@ func newDialFaceWidget(index int, onTapped func(int), onScroll func(int, int)) *
 }
 
 func (d *dialFaceWidget) ApplySlot(rendered *app.RenderedSlot, selected bool) {
+	var (
+		title        string
+		value        string
+		accentHex    string
+		bgColorHex   string
+		hasIndicator bool
+		indicatorPct float64
+		assigned     bool
+	)
 	if rendered == nil {
-		d.title = fmt.Sprintf("Dial %d", d.index+1)
-		d.value = "Empty"
-		d.accentHex = ""
-		d.bgColorHex = ""
-		d.hasIndicator = false
-		d.indicatorPct = 0
-		d.assigned = false
+		title = fmt.Sprintf("Dial %d", d.index+1)
+		value = "Empty"
 	} else {
-		d.title = rendered.Visual.Title
-		d.value = rendered.Visual.Subtitle
-		if d.value == "" {
+		title = rendered.Visual.Title
+		value = rendered.Visual.Subtitle
+		if value == "" {
 			if raw, ok := rendered.Visual.Feedback["value"]; ok {
-				d.value = fmt.Sprint(raw)
+				value = fmt.Sprint(raw)
 			}
 		}
-		if d.value == "" {
-			d.value = "Ready"
+		if value == "" {
+			value = "Ready"
 		}
-		d.hasIndicator = false
-		d.indicatorPct = 0
 		if rawInd, ok := rendered.Visual.Feedback["indicator"]; ok {
 			if pct, valid := parseDialIndicator(rawInd); valid {
-				d.hasIndicator = true
-				d.indicatorPct = pct
+				hasIndicator = true
+				indicatorPct = pct
 			}
 		}
-		d.accentHex = rendered.Visual.Color
-		d.bgColorHex = strings.TrimSpace(rendered.Visual.BackgroundColor)
-		d.assigned = rendered.Config != nil
+		accentHex = rendered.Visual.Color
+		bgColorHex = strings.TrimSpace(rendered.Visual.BackgroundColor)
+		assigned = rendered.Config != nil
 	}
+
+	if d.initialized &&
+		d.title == title &&
+		d.value == value &&
+		d.accentHex == accentHex &&
+		d.bgColorHex == bgColorHex &&
+		d.hasIndicator == hasIndicator &&
+		d.indicatorPct == indicatorPct &&
+		d.assigned == assigned &&
+		d.selected == selected {
+		return
+	}
+
+	d.title = title
+	d.value = value
+	d.accentHex = accentHex
+	d.bgColorHex = bgColorHex
+	d.hasIndicator = hasIndicator
+	d.indicatorPct = indicatorPct
+	d.assigned = assigned
 	d.selected = selected
+	d.initialized = true
 	d.Refresh()
 }
 
@@ -1208,6 +1261,7 @@ type deckSurfaceView struct {
 	shimmerAnim    *fyne.Animation
 	shimmerRunning bool
 	showCoords     bool
+	paused         bool
 	closed         bool
 }
 
@@ -1385,8 +1439,27 @@ func (v *deckSurfaceView) Object() fyne.CanvasObject {
 	return v.root
 }
 
+func (v *deckSurfaceView) SetPaused(paused bool) {
+	if v.paused == paused {
+		return
+	}
+	v.paused = paused
+	if v.paused || v.closed {
+		v.syncShimmer(false)
+		return
+	}
+	anyActive := false
+	for _, tile := range v.tiles {
+		if tile != nil && tile.isActive() {
+			anyActive = true
+			break
+		}
+	}
+	v.syncShimmer(anyActive)
+}
+
 func (v *deckSurfaceView) syncShimmer(anyActive bool) {
-	if v.closed || !anyActive {
+	if v.closed || v.paused || !anyActive {
 		if v.shimmerRunning && v.shimmerAnim != nil {
 			v.shimmerAnim.Stop()
 			v.shimmerRunning = false
@@ -1395,7 +1468,7 @@ func (v *deckSurfaceView) syncShimmer(anyActive bool) {
 	}
 	if v.shimmerAnim == nil {
 		v.shimmerAnim = fyne.NewAnimation(2600*time.Millisecond, func(done float32) {
-			if v.closed {
+			if v.closed || v.paused {
 				return
 			}
 			for _, tile := range v.tiles {
