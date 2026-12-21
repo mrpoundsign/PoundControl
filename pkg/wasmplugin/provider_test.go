@@ -1945,3 +1945,183 @@ func main() {}
 		t.Fatalf("unexpected ws error event on pc_ws_close: %q", sub)
 	}
 }
+
+func TestDisabledWasmPluginUnloadsRuntimeAndReloadsOnEnable(t *testing.T) {
+	tmp := t.TempDir()
+	defaultDir := filepath.Join(tmp, "wasm")
+	srcDir := filepath.Join(tmp, "src")
+	if err := os.MkdirAll(defaultDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll(defaultDir) error = %v", err)
+	}
+	if err := os.MkdirAll(srcDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll(srcDir) error = %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(srcDir, "go.mod"), []byte("module testwasm\n\ngo 1.24\n"), 0o600); err != nil {
+		t.Fatalf("WriteFile(go.mod) error = %v", err)
+	}
+
+	const guestCode = `package main
+
+import (
+	"encoding/json"
+	"unsafe"
+)
+
+//go:wasmimport poundcontrol pc_update_visual
+func pcUpdateVisual(ctxPtr, ctxLen, patchPtr, patchLen uint32) int32
+
+//go:wasmimport poundcontrol pc_set_dynamic_options
+func pcSetDynamicOptions(keyPtr, keyLen, optsPtr, optsLen uint32) int32
+
+//go:wasmexport pc_alloc
+func pcAlloc(n uint32) uint32 {
+	if n == 0 {
+		n = 1
+	}
+	buf := make([]byte, n)
+	return uint32(uintptr(unsafe.Pointer(&buf[0])))
+}
+
+//go:wasmexport pc_free
+func pcFree(uint32) {}
+
+func retStr(s string) uint64 {
+	b := []byte(s)
+	p := pcAlloc(uint32(len(b)))
+	dst := unsafe.Slice((*byte)(unsafe.Pointer(uintptr(p))), len(b))
+	copy(dst, b)
+	return (uint64(p) << 32) | uint64(len(b))
+}
+
+//go:wasmexport pc_manifest
+func pcManifest() uint64 {
+	return retStr(` + "`" + `{"uuid":"com.test.wasm.lazy","name":"Lazy Plugin","version":"1.0.0","actions":[{"uuid":"com.test.wasm.lazy.ping","name":"Ping","controllers":["Keypad"]}]}` + "`" + `)
+}
+
+//go:wasmexport pc_on_start
+func pcOnStart() int32 {
+	k := []byte("lazy.opts")
+	opts, _ := json.Marshal([]map[string]string{{"label":"Started","value":"started"}})
+	pcSetDynamicOptions(
+		uint32(uintptr(unsafe.Pointer(&k[0]))), uint32(len(k)),
+		uint32(uintptr(unsafe.Pointer(&opts[0]))), uint32(len(opts)),
+	)
+	c := []byte("ctx-lazy")
+	p, _ := json.Marshal(map[string]any{"subtitle":"started"})
+	pcUpdateVisual(
+		uint32(uintptr(unsafe.Pointer(&c[0]))), uint32(len(c)),
+		uint32(uintptr(unsafe.Pointer(&p[0]))), uint32(len(p)),
+	)
+	return 0
+}
+
+//go:wasmexport pc_handle_event
+func pcHandleEvent(uint32, uint32) int32 {
+	c := []byte("ctx-lazy")
+	p, _ := json.Marshal(map[string]any{"subtitle":"pong"})
+	pcUpdateVisual(
+		uint32(uintptr(unsafe.Pointer(&c[0]))), uint32(len(c)),
+		uint32(uintptr(unsafe.Pointer(&p[0]))), uint32(len(p)),
+	)
+	return 0
+}
+
+func main() {}
+`
+
+	if err := os.WriteFile(filepath.Join(srcDir, "main.go"), []byte(guestCode), 0o600); err != nil {
+		t.Fatalf("WriteFile(main.go) error = %v", err)
+	}
+	compileWasmFixture(t, srcDir, filepath.Join(defaultDir, "lazy_test.wasm"))
+
+	const pid = "com.test.wasm.lazy"
+	const actID = "com.test.wasm.lazy.ping"
+
+	host := newFakeHostAPI()
+	prov := NewProvider(Options{DefaultPluginsDir: defaultDir})
+	prov.BindHost(host)
+	t.Cleanup(func() { _ = prov.Close() })
+
+	// 1. Pre-disabled before Start(): metadata preserved, runtime unloaded, pc_on_start skipped.
+	prov.SetDisabledPlugins([]string{pid})
+	if err := prov.Start(); err != nil {
+		t.Fatalf("Start() error = %v", err)
+	}
+
+	manifests := prov.Manifests()
+	if len(manifests) != 1 || manifests[0].UUID != pid {
+		t.Fatalf("expected disabled plugin manifest preserved, got %+v", manifests)
+	}
+	statuses := prov.Plugins()
+	if len(statuses) != 1 || statuses[0].State != StatusStopped {
+		t.Fatalf("expected disabled plugin StatusStopped, got %+v", statuses)
+	}
+	prov.mu.RLock()
+	inst := prov.instances[pid]
+	prov.mu.RUnlock()
+	if inst == nil || inst.rt != nil {
+		t.Fatalf("expected disabled plugin runtime unloaded (rt==nil), got inst=%+v", inst)
+	}
+	if err := prov.Dispatch(context.Background(), plugin.ActionEvent{
+		Type:       plugin.EventKeyDown,
+		Context:    "ctx-lazy",
+		ActionUUID: actID,
+	}); err == nil {
+		t.Fatal("expected Dispatch to fail while disabled plugin is stopped")
+	}
+	time.Sleep(150 * time.Millisecond)
+	if sub, ok := host.latestSubtitle("ctx-lazy"); ok && sub == "started" {
+		t.Fatalf("expected pc_on_start not to run while pre-disabled, got subtitle=%q", sub)
+	}
+
+	// 2. Enabling reloads runtime, invokes pc_on_start, and allows Dispatch.
+	if err := prov.SetPluginEnabled(context.Background(), pid, true); err != nil {
+		t.Fatalf("SetPluginEnabled(true) error = %v", err)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if opts := prov.DynamicOptions(context.Background(), "lazy.opts", nil); len(opts) == 1 && opts[0].Value == "started" {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if opts := prov.DynamicOptions(context.Background(), "lazy.opts", nil); len(opts) != 1 || opts[0].Value != "started" {
+		t.Fatalf("expected dynamic options from pc_on_start after enable, got %+v", opts)
+	}
+	prov.mu.RLock()
+	reloaded := prov.instances[pid]
+	prov.mu.RUnlock()
+	if reloaded == nil || reloaded.rt == nil {
+		t.Fatal("expected active wazero runtime after enabling plugin")
+	}
+	if err := prov.Dispatch(context.Background(), plugin.ActionEvent{
+		Type:       plugin.EventKeyDown,
+		Context:    "ctx-lazy",
+		ActionUUID: actID,
+	}); err != nil {
+		t.Fatalf("Dispatch() after enable error = %v", err)
+	}
+	if sub, ok := host.latestSubtitle("ctx-lazy"); !ok || sub != "pong" {
+		t.Fatalf("expected subtitle pong after Dispatch, got %q (ok=%v)", sub, ok)
+	}
+
+	// 3. Disabling unloads runtime, clears dynamic options, and retains manifest metadata.
+	if err := prov.SetPluginEnabled(context.Background(), pid, false); err != nil {
+		t.Fatalf("SetPluginEnabled(false) error = %v", err)
+	}
+	prov.mu.RLock()
+	afterDisable := prov.instances[pid]
+	prov.mu.RUnlock()
+	if afterDisable == nil || afterDisable.rt != nil {
+		t.Fatal("expected wazero runtime unloaded after disabling plugin")
+	}
+	if opts := prov.DynamicOptions(context.Background(), "lazy.opts", nil); len(opts) != 0 {
+		t.Fatalf("expected dynamic options cleared on disable, got %+v", opts)
+	}
+	if statuses = prov.Plugins(); len(statuses) != 1 || statuses[0].State != StatusStopped {
+		t.Fatalf("expected StatusStopped after disable, got %+v", statuses)
+	}
+	if manifests = prov.Manifests(); len(manifests) != 1 || manifests[0].UUID != pid {
+		t.Fatalf("expected manifest retained after disable, got %+v", manifests)
+	}
+}

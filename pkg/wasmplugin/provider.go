@@ -410,6 +410,7 @@ func (p *Provider) Reload() error {
 func (p *Provider) reloadLocked() error {
 	p.mu.RLock()
 	closed := p.closed
+	disabledCopy := maps.Clone(p.disabled)
 	p.mu.RUnlock()
 	if closed {
 		return errors.New("wasm plugin provider is closed")
@@ -432,6 +433,9 @@ func (p *Provider) reloadLocked() error {
 			inst.closeInstance()
 			continue
 		}
+		if inst.state == StatusRunning && disabledCopy[inst.manifest.UUID] {
+			inst.unloadRuntime()
+		}
 		newInstances[key] = inst
 		if inst.state == StatusRunning && inst.startFn != nil {
 			startList = append(startList, inst)
@@ -443,7 +447,7 @@ func (p *Provider) reloadLocked() error {
 	p.extraPluginHosts = cloneExtraHostsMap(cfg.ExtraPluginHosts)
 	p.rebuildCatalogLocked()
 	cb := p.opts.OnStatusChange
-	disabledCopy := maps.Clone(p.disabled)
+	disabledCopy = maps.Clone(p.disabled)
 	p.mu.Unlock()
 
 	now := time.Now()
@@ -492,7 +496,9 @@ func (p *Provider) rebuildCatalogLocked() {
 		if inst == nil {
 			continue
 		}
-		if curState, _ := inst.snapshotState(); curState != StatusRunning {
+		curState, _ := inst.snapshotState()
+		keepDisabled := curState == StatusStopped && p.disabled[key] && inst.manifest.UUID != ""
+		if curState != StatusRunning && !keepDisabled {
 			continue
 		}
 		newManifests = append(newManifests, inst.manifest)
@@ -680,40 +686,160 @@ func (p *Provider) DynamicOptions(_ context.Context, optionsKey string, _ map[st
 	return nil
 }
 
-// SetPluginEnabled implements plugin.PluginLifecycleListener by tearing down active timers
-// and WebSocket connections when disabled, and re-running pc_on_start when re-enabled.
+// SetDisabledPlugins replaces the provider's disabled plugin set and unloads any
+// currently active runtimes belonging to newly disabled plugins while preserving
+// their manifest metadata so the UI can display and re-enable them.
+func (p *Provider) SetDisabledPlugins(uuids []string) {
+	p.reloadMu.Lock()
+	defer p.reloadMu.Unlock()
+
+	next := make(map[string]bool, len(uuids))
+	for _, raw := range uuids {
+		if id := strings.TrimSpace(raw); id != "" {
+			next[id] = true
+		}
+	}
+
+	p.mu.Lock()
+	p.disabled = next
+	var toUnload []*wasmInstance
+	toCancel := make([]string, 0, len(next))
+	for pid := range next {
+		toCancel = append(toCancel, pid)
+		if inst := p.instances[pid]; inst != nil {
+			toUnload = append(toUnload, inst)
+		}
+	}
+	statusCB := p.opts.OnStatusChange
+	dynCB := p.opts.OnDynamicOptionsChanged
+	p.mu.Unlock()
+
+	for _, pid := range toCancel {
+		p.cancelRestart(pid)
+	}
+	var hadDyn bool
+	for _, inst := range toUnload {
+		if inst.unloadRuntime() {
+			hadDyn = true
+		}
+	}
+
+	p.mu.Lock()
+	p.rebuildCatalogLocked()
+	p.mu.Unlock()
+
+	if len(toUnload) > 0 {
+		if statusCB != nil {
+			go statusCB()
+		}
+		if hadDyn && dynCB != nil {
+			go dynCB()
+		}
+	}
+}
+
+// SetPluginEnabled implements plugin.PluginLifecycleListener by unloading the wazero
+// runtime when disabled (preserving manifest metadata) and reloading + running
+// pc_on_start when re-enabled.
 func (p *Provider) SetPluginEnabled(_ context.Context, pluginUUID string, enabled bool) error {
 	pid := strings.TrimSpace(pluginUUID)
 	if pid == "" {
 		return nil
 	}
 
-	p.mu.Lock()
-	if enabled {
-		delete(p.disabled, pid)
-	} else {
+	p.reloadMu.Lock()
+	defer p.reloadMu.Unlock()
+
+	if !enabled {
+		p.cancelRestart(pid)
+
+		p.mu.Lock()
 		p.disabled[pid] = true
+		inst := p.instances[pid]
+		statusCB := p.opts.OnStatusChange
+		dynCB := p.opts.OnDynamicOptionsChanged
+		p.mu.Unlock()
+
+		var hadDyn bool
+		if inst != nil {
+			hadDyn = inst.unloadRuntime()
+			p.mu.Lock()
+			p.rebuildCatalogLocked()
+			p.mu.Unlock()
+			if statusCB != nil {
+				go statusCB()
+			}
+			if hadDyn && dynCB != nil {
+				go dynCB()
+			}
+		}
+		return nil
 	}
+
+	p.mu.Lock()
+	delete(p.disabled, pid)
 	inst := p.instances[pid]
+	closed := p.closed
 	p.mu.Unlock()
 
-	if inst == nil {
-		return nil
-	}
-	if !enabled {
-		inst.stopTimers()
-		inst.closeAllWS()
+	if closed || inst == nil {
 		return nil
 	}
 
-	if st, _ := inst.snapshotState(); st == StatusRunning && inst.startFn != nil {
-		go func(in *wasmInstance) {
-			if _, err := in.callNoArgsTimeout(in.startFn, p.callTimeout); err != nil {
-				p.logHost(in.manifest.UUID, "pc_on_start error after enable: "+err.Error())
-			}
-		}(inst)
+	if st, _ := inst.snapshotState(); st == StatusRunning {
+		if inst.startFn != nil {
+			go func(in *wasmInstance) {
+				if _, err := in.callNoArgsTimeout(in.startFn, p.callTimeout); err != nil {
+					p.logHost(in.manifest.UUID, "pc_on_start error after enable: "+err.Error())
+				}
+			}(inst)
+		}
+		return nil
 	}
-	return nil
+
+	newInst := p.loadInstance(inst.path)
+	if newInst.manifest.UUID == "" {
+		newInst.manifest = inst.manifest
+		newInst.allowedHosts = slices.Clone(inst.allowedHosts)
+	}
+
+	p.mu.Lock()
+	if p.closed || p.instances[pid] != inst || p.disabled[pid] {
+		p.mu.Unlock()
+		newInst.closeInstance()
+		return nil
+	}
+	p.instances[pid] = newInst
+	p.rebuildCatalogLocked()
+	statusCB := p.opts.OnStatusChange
+	actionsCB := p.opts.OnActionsChanged
+	p.mu.Unlock()
+
+	st, errMsg := newInst.snapshotState()
+	if st == StatusRunning {
+		p.restartMu.Lock()
+		p.lastStartAt[pid] = time.Now()
+		p.restartMu.Unlock()
+
+		if statusCB != nil {
+			go statusCB()
+		}
+		if actionsCB != nil {
+			go actionsCB()
+		}
+		if newInst.startFn != nil {
+			go func(in *wasmInstance) {
+				if _, err := in.callNoArgsTimeout(in.startFn, p.callTimeout); err != nil {
+					p.logHost(in.manifest.UUID, "pc_on_start error after enable: "+err.Error())
+				}
+			}(newInst)
+		}
+		return nil
+	}
+	if statusCB != nil {
+		go statusCB()
+	}
+	return fmt.Errorf("wasmplugin: failed to start %s: %s", newInst.manifest.Name, errMsg)
 }
 
 // Close implements plugin.Provider, canceling timers and closing all wazero runtimes.
@@ -747,6 +873,15 @@ func (p *Provider) stopAllInstances() {
 	for _, inst := range old {
 		inst.closeInstance()
 	}
+}
+
+func (p *Provider) cancelRestart(key string) {
+	p.restartMu.Lock()
+	if cancel := p.restartCancels[key]; cancel != nil {
+		cancel()
+		delete(p.restartCancels, key)
+	}
+	p.restartMu.Unlock()
 }
 
 func (p *Provider) cancelAllRestarts(resetAttempts bool) {
@@ -799,8 +934,9 @@ func (p *Provider) scheduleRestart(key, path string, failedInst *wasmInstance) {
 	p.mu.RLock()
 	closed := p.closed
 	cur := p.instances[key]
+	disabled := p.disabled[key]
 	p.mu.RUnlock()
-	if closed || cur != failedInst {
+	if closed || cur != failedInst || disabled {
 		return
 	}
 
@@ -850,8 +986,9 @@ func (p *Provider) restartInstance(key, path string, failedInst *wasmInstance) {
 	p.mu.RLock()
 	closed := p.closed
 	cur := p.instances[key]
+	disabled := p.disabled[key]
 	p.mu.RUnlock()
-	if closed || cur != failedInst {
+	if closed || cur != failedInst || disabled {
 		return
 	}
 
@@ -861,7 +998,7 @@ func (p *Provider) restartInstance(key, path string, failedInst *wasmInstance) {
 	newInst := p.loadInstance(path)
 
 	p.mu.Lock()
-	if p.closed || p.instances[key] != failedInst {
+	if p.closed || p.instances[key] != failedInst || p.disabled[key] {
 		p.mu.Unlock()
 		newInst.closeInstance()
 		return
@@ -1536,6 +1673,37 @@ func (inst *wasmInstance) stopTimers() {
 		delete(inst.timers, id)
 	}
 	inst.timersMu.Unlock()
+}
+
+func (inst *wasmInstance) unloadRuntime() bool {
+	inst.stopTimers()
+	inst.closeAllWS()
+
+	inst.dynOptMu.Lock()
+	hadDyn := len(inst.dynamicOptions) > 0
+	clear(inst.dynamicOptions)
+	inst.dynOptMu.Unlock()
+
+	if inst.lifeCancel != nil {
+		inst.lifeCancel()
+	}
+	inst.callMu.Lock()
+	inst.setState(StatusStopped, "")
+	if inst.rt != nil {
+		_ = inst.rt.Close(context.Background())
+		inst.rt = nil
+	}
+	inst.mod = nil
+	inst.allocFn = nil
+	inst.freeFn = nil
+	inst.eventFn = nil
+	inst.timerFn = nil
+	inst.globalSettingsFn = nil
+	inst.configActionFn = nil
+	inst.startFn = nil
+	inst.wsEventFn = nil
+	inst.callMu.Unlock()
+	return hadDyn
 }
 
 func (inst *wasmInstance) closeInstance() {

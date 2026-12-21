@@ -5,7 +5,10 @@ import (
 	"flag"
 	"fmt"
 	"log"
+	"os"
 	"path/filepath"
+	"runtime/debug"
+	"strings"
 
 	"fyne.io/fyne/v2"
 	fyneapp "fyne.io/fyne/v2/app"
@@ -31,11 +34,18 @@ import (
 )
 
 func main() {
+	configureRuntimeGC()
 	startMinimized := flag.Bool("minimized", false, "Start PoundControl minimized to the system tray")
 	flag.Parse()
 
 	if err := run(*startMinimized); err != nil {
 		log.Fatalf("%v", err)
+	}
+}
+
+func configureRuntimeGC() {
+	if strings.TrimSpace(os.Getenv("GOGC")) == "" {
+		debug.SetGCPercent(50)
 	}
 }
 
@@ -126,6 +136,7 @@ func run(startMinimized bool) error {
 			log.Printf("close wasmplugin host: %v", closeErr)
 		}
 	}()
+	wasmHost.SetDisabledPlugins(eng.DisabledPlugins())
 	if startErr := wasmHost.Start(); startErr != nil {
 		log.Printf("start wasmplugin host: %v", startErr)
 	} else {

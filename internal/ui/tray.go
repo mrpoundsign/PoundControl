@@ -49,6 +49,9 @@ func (mw *MainWindow) ShowAndFocus() {
 	if mw.win == nil {
 		return
 	}
+	if mw.surface != nil {
+		mw.surface.SetPaused(false)
+	}
 	mw.win.Show()
 	restoreWindowIfMinimized(mw.win)
 	mw.win.RequestFocus()
@@ -103,6 +106,9 @@ func (mw *MainWindow) RunMinimized() {
 	if !mw.canHideToTray() || mw.app == nil {
 		mw.ShowAndRun()
 		return
+	}
+	if mw.surface != nil {
+		mw.surface.SetPaused(true)
 	}
 	mw.app.Run()
 }
