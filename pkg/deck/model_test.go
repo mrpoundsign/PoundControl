@@ -2,6 +2,7 @@ package deck
 
 import (
 	"encoding/json"
+	"path/filepath"
 	"slices"
 	"testing"
 )
@@ -242,5 +243,31 @@ func TestConfigMigrateLegacyOBSVolumeSettings(t *testing.T) {
 	// Idempotency check.
 	if cfg.MigrateLegacySettings() {
 		t.Fatal("expected second MigrateLegacySettings() call to report false")
+	}
+}
+
+func TestAllowActionsWhileLockedDefaultsCloneAndPersistence(t *testing.T) {
+	cfg := DefaultConfig()
+	if cfg.AllowActionsWhileLocked {
+		t.Fatal("expected AllowActionsWhileLocked to default to false")
+	}
+
+	cp := cfg.Clone()
+	cp.AllowActionsWhileLocked = true
+	if cfg.AllowActionsWhileLocked {
+		t.Fatal("expected Clone() isolation for AllowActionsWhileLocked")
+	}
+
+	cfgPath := filepath.Join(t.TempDir(), "config.json")
+	store := NewFileStore(cfgPath)
+	if err := store.Save(cp); err != nil {
+		t.Fatalf("Save() error = %v", err)
+	}
+	loaded, err := store.Load()
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if !loaded.AllowActionsWhileLocked {
+		t.Fatal("expected AllowActionsWhileLocked=true to persist across FileStore roundtrip")
 	}
 }

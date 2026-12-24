@@ -97,6 +97,9 @@ type Snapshot struct {
 	HistoryRevision   uint64                  `json:"historyRevision"`
 }
 
+// ErrScreenLocked is returned when an action is blocked because the OS screen/session is locked.
+var ErrScreenLocked = errors.New("action blocked while OS screen is locked")
+
 const (
 	maxHistoryEntries    = 50
 	actionFolderOpenUUID = "com.github.mrpoundsign.poundcontrol.core.folder.open"
@@ -143,6 +146,9 @@ type Engine struct {
 	undoStack  []historyEntry
 	redoStack  []historyEntry
 	historyRev uint64
+
+	lockChecker     func() (bool, error)
+	lockCheckWarned bool
 
 	subs   map[uint64]func(Snapshot)
 	subSeq uint64
@@ -208,6 +214,87 @@ func (e *Engine) SetSecretStore(store secrets.Store) {
 	e.mu.Lock()
 	e.secretStore = store
 	e.mu.Unlock()
+}
+
+// SetLockStateChecker registers the function used to query whether the OS session screen is locked.
+// Passing nil disables lock-state checks (actions are allowed unconditionally).
+func (e *Engine) SetLockStateChecker(fn func() (bool, error)) {
+	e.mu.Lock()
+	e.lockChecker = fn
+	e.lockCheckWarned = false
+	e.mu.Unlock()
+}
+
+// AllowActionsWhileLocked reports whether actions may execute while the OS screen is locked.
+func (e *Engine) AllowActionsWhileLocked() bool {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	if e.cfg == nil {
+		return false
+	}
+	return e.cfg.AllowActionsWhileLocked
+}
+
+// SetAllowActionsWhileLocked persists whether actions may execute while the OS screen is locked.
+func (e *Engine) SetAllowActionsWhileLocked(allow bool) error {
+	e.opMu.Lock()
+	e.mu.Lock()
+	if e.cfg == nil || e.cfg.AllowActionsWhileLocked == allow {
+		e.mu.Unlock()
+		e.opMu.Unlock()
+		return nil
+	}
+	prev := e.cfg.AllowActionsWhileLocked
+	e.cfg.AllowActionsWhileLocked = allow
+	cfgCopy := e.cfg.Clone()
+	e.mu.Unlock()
+
+	if err := e.store.Save(cfgCopy); err != nil {
+		e.mu.Lock()
+		e.cfg.AllowActionsWhileLocked = prev
+		e.mu.Unlock()
+		e.opMu.Unlock()
+		return err
+	}
+	e.opMu.Unlock()
+	e.notifySubscribers()
+	return nil
+}
+
+func (e *Engine) checkLockGate(actionDesc string) error {
+	e.mu.RLock()
+	allow := e.cfg != nil && e.cfg.AllowActionsWhileLocked
+	checker := e.lockChecker
+	e.mu.RUnlock()
+
+	if allow || checker == nil {
+		return nil
+	}
+
+	locked, err := checker()
+	if err != nil {
+		e.mu.Lock()
+		shouldWarn := !e.lockCheckWarned
+		e.lockCheckWarned = true
+		e.mu.Unlock()
+		if shouldWarn {
+			log.Printf("[Security] OS screen lock detection unavailable (%v); allowing actions", err)
+		}
+		return nil
+	}
+	if !locked {
+		return nil
+	}
+
+	line := fmt.Sprintf("[security] Blocked %s while OS screen is locked", actionDesc)
+	e.mu.Lock()
+	e.logs = append(e.logs, line)
+	if len(e.logs) > 200 {
+		e.logs = e.logs[len(e.logs)-200:]
+	}
+	e.mu.Unlock()
+	log.Printf("[Security] Blocked %s while OS screen is locked", actionDesc)
+	return ErrScreenLocked
 }
 
 // Close shuts down the plugin registry and clears active subscribers.
@@ -2926,6 +3013,9 @@ func (e *Engine) ViewportPressKey(ctx context.Context, viewportID string, c deck
 		}
 		return nil
 	}
+	if err := e.checkLockGate("keyDown " + ev.ActionUUID); err != nil {
+		return err
+	}
 
 	return e.registry.Dispatch(plugin.WithViewport(ctx, id), ev)
 }
@@ -2966,6 +3056,9 @@ func (e *Engine) ViewportReleaseKey(ctx context.Context, viewportID string, c de
 		State:       slot.State,
 	}
 	e.mu.RUnlock()
+	if err := e.checkLockGate("keyUp " + ev.ActionUUID); err != nil {
+		return err
+	}
 
 	return e.registry.Dispatch(plugin.WithViewport(ctx, id), ev)
 }
@@ -3010,6 +3103,9 @@ func (e *Engine) ViewportRotateDial(ctx context.Context, viewportID string, dial
 		Ticks:      ticks,
 	}
 	e.mu.RUnlock()
+	if err := e.checkLockGate("dialRotate " + ev.ActionUUID); err != nil {
+		return err
+	}
 
 	return e.registry.Dispatch(plugin.WithViewport(ctx, id), ev)
 }
@@ -3050,12 +3146,18 @@ func (e *Engine) ViewportPressDial(ctx context.Context, viewportID string, dialI
 		State:      slot.State,
 	}
 	e.mu.RUnlock()
+	if err := e.checkLockGate("dialPress " + ev.ActionUUID); err != nil {
+		return err
+	}
 
 	return e.registry.Dispatch(plugin.WithViewport(ctx, id), ev)
 }
 
 // TriggerAction executes an arbitrary action with settings (used by Multi-Action steps and Inspector tests).
 func (e *Engine) TriggerAction(ctx context.Context, actionUUID string, settings map[string]any) error {
+	if err := e.checkLockGate("triggerAction " + actionUUID); err != nil {
+		return err
+	}
 	return e.registry.Dispatch(ctx, plugin.ActionEvent{
 		Type:       plugin.EventKeyDown,
 		Context:    deck.NewUUID(),

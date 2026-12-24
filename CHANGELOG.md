@@ -2,22 +2,53 @@
 
 ## [Unreleased]
 
+## v0.2.0 — 2026-12-24
+
 ### Added
 - **System Tray Support, Start Minimized & Single-Instance Lock (`cmd/poundcontrol`, `internal/singleinstance`, `internal/ui`)**:
   - Added desktop system tray icon and menu (`Show PoundControl`, `Open Pop-Out Pad`, `Quit`, plus left-click restore) keeping global hotkeys, plugins, and the LAN Web/Mobile Deck running when the Studio window is closed.
   - Added **Keep in system tray on close** (enabled by default) and **Start minimized to system tray** settings under **Settings → General**, plus a `--minimized` CLI flag.
   - Added OS-enforced single-instance locking (`internal/singleinstance`) so re-launching PoundControl restores and focuses the existing Studio window (whether hidden in the tray or minimized to the taskbar) instead of starting a duplicate instance or tray icon.
+- **Lock-Screen Action Gating (`internal/screenlock`, `pkg/deck`, `internal/app`, `internal/ui`) (#12)**:
+  - Added an **Allow actions while OS screen is locked** setting (default **off**) under **Settings → General** (in **System Tray, Startup & Security**), persisted in `deck.Config.AllowActionsWhileLocked`.
+  - Added cross-platform OS session lock detection (`internal/screenlock`) using `WTSQuerySessionInformationW` / `OpenInputDesktop` on Windows, CoreGraphics `CGSessionCopyCurrentDictionary` on macOS, and `org.freedesktop.login1` / screensaver D-Bus queries on Linux (failing open when unavailable).
+  - Blocked keypad press/release, dial rotate/press, and `TriggerAction` execution with `app.ErrScreenLocked` while the OS screen is locked and the setting is off, while still allowing AutoBack and viewport navigation commands.
+- **Persistent `wazero` WebAssembly Compilation Cache & Automatic Pruning (`pkg/wasmplugin`, `pkg/deck`, `cmd/poundcontrol`, `cmd/installer`) (#15, #16)**:
+  - Wired a shared `wazero.NewCompilationCacheWithDir` into `wasmplugin.Provider` backed by the machine-local cache directory (`%LOCALAPPDATA%\PoundControl\cache\wasm` on Windows, `~/.cache/PoundControl/cache/wasm` on Linux, `~/Library/Caches/PoundControl/cache/wasm` on macOS, falling back to `<configDir>/cache/wasm` or in-memory when unavailable).
+  - Eliminates redundant WASM-to-native recompilation across restarts, hot reloads, disable/enable cycles, auto-restarts, and plugin install probes, tracks and releases `CompiledModule` references cleanly on unload/shutdown, automatically prunes stale `wazero-*` version directories, orphaned wazero `*.tmp` files, and oldest entries over 256 MiB / 64 entries, and includes `<UserCacheDir>/PoundControl` in the installer's uninstall purge list.
 - **WebAssembly WebSocket Client, User-Approved Extra Hosts & Dynamic Inspector Options (`pkg/wasmplugin`, `internal/ui`)**:
   - Added sandboxed outbound `ws://`/`wss://` WebSocket client host imports (`pc_ws_connect`, `pc_ws_send`, `pc_ws_close`) and guest event callback (`pc_on_ws_event`) to the WebAssembly plugin ABI, capped at 4 connections and 1 MiB frames per plugin with automatic teardown on reload, failure, or disable.
   - Added per-plugin user-approved network host overrides (`HostConfig.ExtraPluginHosts` and **Settings → Plugins → Allowed Hosts**) applied live across both `pc_http_request` and `pc_ws_connect` for dual-PC / LAN setups.
   - Added `pc_set_dynamic_options` host import and `plugin.DynamicOptionsProvider` / `plugin.PluginLifecycleListener` (`SetPluginEnabled`) implementations on `wasmplugin.Provider`, wired to live Action Inspector combobox refreshes (`MainWindow.RefreshDynamicOptions`).
   - Documented the new exports, imports, limits, and host approval workflow in [docs/WASM_PLUGIN_ABI.md](docs/WASM_PLUGIN_ABI.md) and `docs/wasm-abi.html`.
   - Synced the `Streamer.bot` WebAssembly plugin entry into the embedded curated catalog fallback (`pkg/pluginmgr/curated_fallback.json`).
+- **Searchable Dynamic Select Picker (`internal/ui`) (#13)**:
+  - Upgraded `OptionsKey`-backed `FieldSelect` fields in the Action Inspector (`dynamicSelectControl`) with multi-word live filtering across option labels and values, plus a magnifying-glass button opening a searchable modal list picker.
+
+### Changed
+- **Async UI Plugin Reloads, Toggles & Uninstalls (`internal/ui`)**:
+  - Moved Plugins tab reloads, enable/disable toggles (including Action Inspector re-enable buttons), and `.sdPlugin`/`.wasm` uninstalls off the Fyne UI thread with panic recovery, busy-state button/checkbox locking, and main-thread UI synchronization so reloading or toggling plugins never freezes the Studio UI.
+- **Action Catalog Starts Collapsed (`internal/ui`)**:
+  - Collapsed all Action Catalog plugin/action categories by default on startup (and for newly discovered categories) so large plugin sets stay clean and scannable while searching continues to auto-expand matching categories.
+- **Human-Readable Dynamic Select Labels (`internal/ui`)**:
+  - `OptionsKey` dropdowns now display `Label` (e.g., `Group / Name`) while persisting `Value` (action ID), and automatically upgrade raw saved IDs to labels when `RefreshDynamicOptions()` runs.
+- **Memory & Idle Render Optimizations (`cmd/poundcontrol`, `internal/ui`)**:
+  - Set a default Go garbage collector target of `GOGC=50` when the `GOGC` environment variable is unset to reduce idle heap headroom.
+  - Skipped redundant tile and dial `Refresh()` calls in `deckTileWidget.ApplySlot` and `dialFaceWidget.ApplySlot` when rendered state and selection are unchanged.
+
+### Fixed
+- **Disabled WebAssembly Runtime Unloading & Tray Shimmer Pausing (`pkg/wasmplugin`, `internal/ui`)**:
+  - Unloaded `wazero.Runtime` instances for disabled WebAssembly plugins (both at startup and when toggled off in Settings → Plugins) while preserving manifest metadata so disabled plugins remain visible and reload cleanly when re-enabled.
+  - Paused active tile shimmer animations while PoundControl is hidden in the system tray or launched with `--minimized`, resuming automatically when the window is restored.
+- **System Tray Hover Tooltip & Left-Click Restore (`internal/ui`)**:
+  - Explicitly set the system tray icon tooltip to `PoundControl` via `systray.SetTooltip` (working around Fyne's desktop driver leaving Windows/macOS tray hover tooltips blank) and wired tray left-click through `ShowAndFocus` so restoring from the tray also resumes tile shimmer and focuses minimized windows.
 
 ### Security
 - **Ed25519 Signed Curated Plugin & Icon Pack Catalogs (`pkg/pluginmgr`, `pkg/iconpack`)**:
   - Updated `CuratedClient` and `iconpack.CatalogClient` to fetch approved signed catalogs from `mrpoundsign/PoundControl-Plugins` `releases/latest/download/{catalog,iconpacks}.json` and fail closed unless the Ed25519 signature verifies against the embedded `public.key`.
   - Updated the embedded offline `curated_fallback.json` snapshots to signed envelopes (including the curated **NVIDIA Broadcast** Wasm plugin).
+
+---
 
 ## v0.1.6 — 2026-12-02
 

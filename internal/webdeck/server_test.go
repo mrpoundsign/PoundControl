@@ -1337,3 +1337,57 @@ func TestBuildClientSnapshotLabelAndSublabelFallback(t *testing.T) {
 		t.Fatalf("expected DefaultTitle fallback label & FullBleedArt on sdPlugin tile, got %+v", cs.Slots["0,1"])
 	}
 }
+
+func TestServerBlocksKeyDownWhileScreenLockedButAllowsNavigation(t *testing.T) {
+	eng, prov, srv := newTestEngineAndServer(t)
+
+	if _, err := eng.AddPage("Page 2"); err != nil {
+		t.Fatalf("AddPage() error = %v", err)
+	}
+	if err := eng.GoToPage(1); err != nil {
+		t.Fatalf("GoToPage(1) error = %v", err)
+	}
+	c0 := deck.Coordinates{Row: 0, Col: 0}
+	if _, err := eng.AssignKeypadAction(c0, "test.webdeck.key"); err != nil {
+		t.Fatalf("AssignKeypadAction(0,0) error = %v", err)
+	}
+
+	eng.SetLockStateChecker(func() (bool, error) {
+		return true, nil
+	})
+
+	id := performTestPairing(t, srv, "Phone")
+	ws := dialAuthenticatedWS(t, id)
+	defer func() { _ = ws.conn.Close() }()
+
+	// Initial snapshot arrives on connect.
+	initMsg := ws.recvSigned(t, 3*time.Second)
+	if initMsg.Type != "snapshot" {
+		t.Fatalf("expected initial snapshot, got %q", initMsg.Type)
+	}
+
+	prov.mu.Lock()
+	prov.events = nil
+	prov.mu.Unlock()
+
+	// keyDown while locked must return an error message containing ErrScreenLocked.
+	ws.sendSigned(t, ClientCommand{Type: "keyDown", Row: 0, Col: 0})
+	errMsg := ws.recvSigned(t, 3*time.Second)
+	if errMsg.Type != "error" || !strings.Contains(errMsg.Message, app.ErrScreenLocked.Error()) {
+		t.Fatalf("expected error containing %q, got type=%q msg=%q", app.ErrScreenLocked.Error(), errMsg.Type, errMsg.Message)
+	}
+
+	prov.mu.Lock()
+	dispatched := len(prov.events)
+	prov.mu.Unlock()
+	if dispatched != 0 {
+		t.Fatalf("expected 0 dispatched plugin events while locked, got %d", dispatched)
+	}
+
+	// nextPage navigation remains allowed while locked.
+	ws.sendSigned(t, ClientCommand{Type: "nextPage"})
+	navMsg := ws.recvSigned(t, 3*time.Second)
+	if navMsg.Type != "snapshot" || navMsg.Snapshot == nil || navMsg.Snapshot.PageIndex != 1 {
+		t.Fatalf("expected nextPage snapshot on page 1 while locked, got type=%q snap=%+v", navMsg.Type, navMsg.Snapshot)
+	}
+}
