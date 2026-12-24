@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 )
 
@@ -161,4 +162,25 @@ func DefaultConfigPath() (string, error) {
 		return "", fmt.Errorf("resolve user config dir: %w", err)
 	}
 	return filepath.Join(base, "PoundControl", "config.json"), nil
+}
+
+// DefaultCacheDir returns the machine-local PoundControl cache directory
+// (%LOCALAPPDATA%\PoundControl\cache on Windows, ~/.cache/PoundControl/cache on Linux,
+// ~/Library/Caches/PoundControl/cache on macOS), falling back to a sibling cache
+// directory alongside configPath if os.UserCacheDir is unavailable.
+// Tests must NOT call this helper; pass an explicit t.TempDir() path instead.
+func DefaultCacheDir(configPath string) string {
+	return defaultCacheDir(configPath, os.UserCacheDir)
+}
+
+func defaultCacheDir(configPath string, userCacheDirFn func() (string, error)) string {
+	if userCacheDirFn != nil {
+		if base, err := userCacheDirFn(); err == nil && strings.TrimSpace(base) != "" {
+			return filepath.Join(base, "PoundControl", "cache")
+		}
+	}
+	if strings.TrimSpace(configPath) != "" {
+		return filepath.Join(filepath.Dir(configPath), "cache")
+	}
+	return ""
 }

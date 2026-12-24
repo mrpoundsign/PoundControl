@@ -3,6 +3,7 @@ package ui
 import (
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/driver/desktop"
+	"fyne.io/systray"
 
 	"github.com/mrpoundsign/PoundControl/internal/version"
 )
@@ -11,6 +12,25 @@ const (
 	prefKeepInTrayOnClose    = "KeepInTrayOnClose"
 	prefStartMinimizedToTray = "StartMinimizedToTray"
 )
+
+var (
+	setSystemTrayOnTappedFunc = systray.SetOnTapped
+	setSystemTrayTooltipFunc  = systray.SetTooltip
+)
+
+// SetSystemTrayOnTapped registers the desktop tray icon left-click callback.
+func SetSystemTrayOnTapped(fn func()) {
+	if setSystemTrayOnTappedFunc != nil {
+		setSystemTrayOnTappedFunc(fn)
+	}
+}
+
+// SetSystemTrayTooltip sets the hover tooltip text shown on the desktop system tray icon.
+func SetSystemTrayTooltip(tooltip string) {
+	if setSystemTrayTooltipFunc != nil {
+		setSystemTrayTooltipFunc(tooltip)
+	}
+}
 
 // KeepInTrayOnClose reports whether closing the main window hides it to the system tray instead of quitting.
 func (mw *MainWindow) KeepInTrayOnClose() bool {
@@ -83,6 +103,10 @@ func (mw *MainWindow) SetupSystemTray(icon fyne.Resource) bool {
 	}
 	desk.SetSystemTrayWindow(mw.win)
 	desk.SetSystemTrayMenu(menu)
+	SetSystemTrayTooltip(version.AppName)
+	SetSystemTrayOnTapped(func() {
+		dispatchUI(mw.ShowAndFocus)
+	})
 
 	// Re-bind close intercept after SetSystemTrayWindow, which overwrites it with win.Hide.
 	mw.win.SetCloseIntercept(mw.handleCloseRequest)

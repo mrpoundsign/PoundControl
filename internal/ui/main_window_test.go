@@ -86,6 +86,13 @@ func newTestStudio(t *testing.T) (*app.Engine, *obs.Provider, *MainWindow) {
 	return eng, obsProv, mw
 }
 
+func expandAllCatalogCategories(mw *MainWindow) {
+	for cat := range mw.catalogGroupHeaders {
+		mw.catalogExpanded[cat] = true
+	}
+	mw.RefreshActionCatalog()
+}
+
 func newTestStudioWithApps(t *testing.T) (*app.Engine, *obs.Provider, *fakeAppsDriver, *MainWindow) {
 	t.Helper()
 	drainUI()
@@ -118,6 +125,7 @@ func newTestStudioWithApps(t *testing.T) (*app.Engine, *obs.Provider, *fakeAppsD
 	})
 
 	mw := NewMainWindow(testApp, eng)
+	expandAllCatalogCategories(mw)
 	return eng, obsProv, appsDrv, mw
 }
 
@@ -803,6 +811,7 @@ func TestMainWindowSDPluginArtworkDialFeedbackAndPI(t *testing.T) {
 		t.Fatalf("ReloadExternalPlugins() error = %v", err)
 	}
 	drainUI()
+	expandAllCatalogCategories(mw)
 
 	demoBtn := mw.catalogButtons["com.example.demo.status"]
 	if demoBtn == nil {
@@ -1089,6 +1098,7 @@ func TestMainWindowWasmPluginReloadAndSettings(t *testing.T) {
 		t.Fatalf("ReloadExternalPlugins() error = %v", err)
 	}
 	drainUI()
+	expandAllCatalogCategories(mw)
 
 	pomoBtn := mw.catalogButtons["com.poundcontrol.examples.pomodoro"]
 	if pomoBtn == nil {
@@ -1519,6 +1529,7 @@ func TestMainWindowCustomPaletteBackgroundsAndSchemaWidgets(t *testing.T) {
 	mw := NewMainWindow(testApp, eng)
 	mw.SetConfigPath(filepath.Join(cfgDir, "config.json"))
 	drainUI()
+	expandAllCatalogCategories(mw)
 
 	btn := mw.catalogButtons["test.ui.widgets"]
 	if btn == nil {
@@ -1705,6 +1716,7 @@ func TestMainWindowInspectorSectionGroupingAndPersistence(t *testing.T) {
 
 	mw := NewMainWindow(testApp, eng)
 	drainUI()
+	expandAllCatalogCategories(mw)
 
 	c00 := deck.Coordinates{Row: 0, Col: 0}
 	c01 := deck.Coordinates{Row: 0, Col: 1}
@@ -1849,18 +1861,37 @@ func TestActionCatalogFoldingIconsAndSearch(t *testing.T) {
 	if hdr == nil {
 		t.Fatalf("expected header button for category %q", coreCat)
 	}
-	if hdr.Icon == nil || !strings.HasPrefix(hdr.Text, "▾ ") {
-		t.Fatalf("expected expanded header with icon, got text=%q icon=%v", hdr.Text, hdr.Icon)
+	// Action Catalog starts with all categories collapsed by default.
+	if len(mw.catalogButtons) != 0 {
+		t.Fatalf("expected all categories collapsed on startup, found %d visible action buttons", len(mw.catalogButtons))
+	}
+	for cat, h := range mw.catalogGroupHeaders {
+		if h == nil || !strings.HasPrefix(h.Text, "▸ ") {
+			t.Fatalf("expected collapsed startup header for %q, got %+v", cat, h)
+		}
+	}
+	if hdr.Icon == nil {
+		t.Fatalf("expected header icon for category %q", coreCat)
+	}
+
+	// Tap header to expand the category -> its actions appear in catalogButtons with icons.
+	test.Tap(hdr)
+	if !mw.catalogExpanded[coreCat] {
+		t.Fatalf("expected category %q to be expanded after tap", coreCat)
+	}
+	expandedHdr := mw.catalogGroupHeaders[coreCat]
+	if expandedHdr == nil || expandedHdr.Icon == nil || !strings.HasPrefix(expandedHdr.Text, "▾ ") {
+		t.Fatalf("expected expanded header with icon, got %+v", expandedHdr)
 	}
 	folderBtn := mw.catalogButtons[core.ActionFolderOpen]
 	if folderBtn == nil || folderBtn.Icon == nil {
 		t.Fatalf("expected folder action button with icon, got %+v", folderBtn)
 	}
 
-	// Tap header to fold the category -> its actions disappear from catalogButtons.
-	test.Tap(hdr)
-	if !mw.catalogCollapsed[coreCat] {
-		t.Fatalf("expected category %q to be collapsed after tap", coreCat)
+	// Tap header again to fold the category -> its actions disappear from catalogButtons.
+	test.Tap(expandedHdr)
+	if mw.catalogExpanded[coreCat] {
+		t.Fatalf("expected category %q to be collapsed after second tap", coreCat)
 	}
 	if _, visible := mw.catalogButtons[core.ActionFolderOpen]; visible {
 		t.Fatal("expected folder action to be hidden while its category is folded")
@@ -2062,6 +2093,7 @@ func TestSettingsPluginsOpenActionDiagnosticsAndMarketplace(t *testing.T) {
 	if err := mw.ReloadExternalPlugins(); err != nil {
 		t.Fatalf("ReloadExternalPlugins() error = %v", err)
 	}
+	expandAllCatalogCategories(mw)
 	if _, ok := mw.catalogButtons["com.example.uiinstall.ping"]; !ok {
 		t.Fatal("expected newly installed OpenAction Marketplace action in Action Catalog")
 	}
@@ -2392,11 +2424,12 @@ func TestMainWindowEnableDisablePluginsAndPreserveButtonSettings(t *testing.T) {
 
 	obsChk.SetChecked(false)
 	sbChk.SetChecked(false)
-	drainUI()
+	waitForCondition(t, 2*time.Second, func() bool {
+		return !mw.obsBtn.Visible() &&
+			!eng.IsPluginEnabled(obs.PluginUUID) &&
+			!eng.IsPluginEnabled(soundboard.PluginUUID)
+	})
 
-	if mw.obsBtn.Visible() {
-		t.Fatal("expected OBS header badge hidden when OBS disabled")
-	}
 	if _, has := mw.catalogButtons[soundboard.ActionPlaySound]; has {
 		t.Fatal("expected Soundboard actions removed from catalog when disabled")
 	}
@@ -2444,6 +2477,7 @@ func TestMainWindowEnableDisablePluginsAndPreserveButtonSettings(t *testing.T) {
 	if !mw.obsBtn.Visible() {
 		t.Fatal("expected OBS header badge restored when re-enabled")
 	}
+	expandAllCatalogCategories(mw)
 	if _, has := mw.catalogButtons[soundboard.ActionPlaySound]; !has {
 		t.Fatal("expected Soundboard actions restored in catalog")
 	}
@@ -2494,6 +2528,7 @@ func TestActionCatalogWasmIconsAndUniqueResourceCache(t *testing.T) {
 		t.Fatalf("RegisterProvider() error = %v", err)
 	}
 	mw.RefreshActionCatalog()
+	expandAllCatalogCategories(mw)
 
 	hdr := mw.catalogGroupHeaders["Wasm Icons"]
 	btn1 := mw.catalogButtons[wasmPluginUUID+".one"]
@@ -2569,6 +2604,7 @@ func TestMainWindowWasmDynamicOptionsAndExtraHostsConfig(t *testing.T) {
 		t.Fatalf("RegisterProvider() error = %v", err)
 	}
 	mw.RefreshActionCatalog()
+	expandAllCatalogCategories(mw)
 
 	btn := mw.catalogButtons[wasmUUID+".run"]
 	if btn == nil {
@@ -2668,6 +2704,7 @@ func TestSchemaFormDynamicSelectSearchAndLabelValueRoundTrip(t *testing.T) {
 		t.Fatalf("RegisterProvider() error = %v", err)
 	}
 	mw.RefreshActionCatalog()
+	expandAllCatalogCategories(mw)
 
 	// Assign action before dynamic options are populated, saving raw ID directly.
 	mw.SelectSlot(deck.Coordinates{Row: 0, Col: 0})

@@ -40,6 +40,7 @@ type ActionInspector struct {
 	onOpenPluginsSettings   func()
 	onOpenPaletteSettings   func()
 	onSetPluginEnabled      func(string, bool) error
+	onSetPluginEnabledAsync func(string, bool, func(error))
 	onMoveSelected          func()
 	onCopySelected          func()
 	onEditMultiAction       func()
@@ -228,6 +229,12 @@ func (ins *ActionInspector) SetOnOpenPaletteSettings(fn func()) {
 // SetOnSetPluginEnabled registers a callback invoked when the user clicks Enable on a disabled plugin's slot.
 func (ins *ActionInspector) SetOnSetPluginEnabled(fn func(string, bool) error) {
 	ins.onSetPluginEnabled = fn
+}
+
+// SetOnSetPluginEnabledAsync registers an asynchronous enable/disable callback so enabling
+// a disabled plugin from the Action Inspector does not block the Fyne UI thread.
+func (ins *ActionInspector) SetOnSetPluginEnabledAsync(fn func(string, bool, func(error))) {
+	ins.onSetPluginEnabledAsync = fn
 }
 
 // SetAssetsDir configures the directory where imported custom button images are stored.
@@ -543,9 +550,21 @@ func (ins *ActionInspector) rebuildForm(rendered *app.RenderedSlot) {
 		warnLbl.Wrapping = fyne.TextWrapWord
 		warnLbl.Importance = widget.WarningImportance
 		items = append(items, warnLbl)
-		if ins.onSetPluginEnabled != nil && rendered.PluginUUID != "" {
+		if (ins.onSetPluginEnabledAsync != nil || ins.onSetPluginEnabled != nil) && rendered.PluginUUID != "" {
 			pid := rendered.PluginUUID
-			enableBtn := widget.NewButton("Enable "+label, func() {
+			var enableBtn *widget.Button
+			enableBtn = widget.NewButton("Enable "+label, func() {
+				if ins.onSetPluginEnabledAsync != nil {
+					enableBtn.Disable()
+					ins.reportStatus("Enabling " + label + "...")
+					ins.onSetPluginEnabledAsync(pid, true, func(err error) {
+						if err != nil {
+							enableBtn.Enable()
+							ins.reportStatus("Enable failed: " + err.Error())
+						}
+					})
+					return
+				}
 				if err := ins.onSetPluginEnabled(pid, true); err != nil {
 					ins.reportStatus("Enable failed: " + err.Error())
 				}

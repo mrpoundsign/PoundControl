@@ -36,12 +36,15 @@ func buildAppSpec() installer.AppSpec {
 		PayloadFS:     payloadFS,
 		PayloadSubdir: "payload",
 		DataDirsToPurge: func() []string {
-			dirs := make([]string, 0, 3)
+			dirs := make([]string, 0, 4)
 			if cfgDir, err := os.UserConfigDir(); err == nil && cfgDir != "" {
 				dirs = append(dirs,
 					filepath.Join(cfgDir, version.AppName),
 					filepath.Join(cfgDir, "fyne", version.AppID),
 				)
+			}
+			if cacheDir, err := os.UserCacheDir(); err == nil && cacheDir != "" {
+				dirs = append(dirs, filepath.Join(cacheDir, version.AppName))
 			}
 			if localApp := os.Getenv("LOCALAPPDATA"); localApp != "" {
 				dirs = append(dirs, filepath.Join(localApp, version.AppID))

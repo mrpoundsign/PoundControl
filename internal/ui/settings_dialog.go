@@ -5,7 +5,9 @@ import (
 	"context"
 	"fmt"
 	"image"
+	"log"
 	"maps"
+	"runtime/debug"
 	"slices"
 	"strings"
 	"sync"
@@ -415,6 +417,28 @@ func buildPaletteSettingsSection(
 	return section, unsub
 }
 
+// runAsyncPluginOp executes op on a background goroutine with panic recovery and dispatches
+// onDone back onto the Fyne UI thread with any returned or recovered error.
+func runAsyncPluginOp(op func() error, onDone func(error)) {
+	go func() {
+		var opErr error
+		defer func() {
+			if r := recover(); r != nil {
+				opErr = fmt.Errorf("recovered panic: %v", r)
+				log.Printf("[PluginsUI] %v\n%s", opErr, debug.Stack())
+			}
+			if onDone != nil {
+				dispatchUI(func() {
+					onDone(opErr)
+				})
+			}
+		}()
+		if op != nil {
+			opErr = op()
+		}
+	}()
+}
+
 func buildPluginsSettingsTab(
 	win fyne.Window,
 	engine *app.Engine,
@@ -423,14 +447,36 @@ func buildPluginsSettingsTab(
 	catalogueClient *sdplugin.CatalogueClient,
 	pluginMgr *pluginmgr.Manager,
 	piViewer PIViewer,
-	onReloadPlugins func() error,
+	onReloadProviders func() error,
 	onSyncPlugins func() error,
 	onConfigurePlugin func(string),
 	onSetPluginEnabled func(string, bool) error,
+	onPluginEnabledUI func(string, bool),
 	onStatus func(string),
 ) (fyne.CanvasObject, func()) {
+	var (
+		tabClosed   atomic.Bool
+		reloadOps   atomic.Int32
+		busyPlugins = make(map[string]int) // UI-thread only: in-flight enable/disable ops per plugin UUID
+		refreshes   []func()
+		cleanups    []func()
+	)
+	isReloadBusy := func() bool {
+		return reloadOps.Load() > 0
+	}
+
 	providersBox := container.NewVBox()
 	var rebuildProviders func()
+	refreshTabUI := func() {
+		if tabClosed.Load() {
+			return
+		}
+		rebuildProviders()
+		for _, fn := range refreshes {
+			fn()
+		}
+	}
+
 	rebuildProviders = func() {
 		providersBox.Objects = nil
 		manifests := engine.Registry().AllManifests()
@@ -449,6 +495,7 @@ func buildPluginsSettingsTab(
 			return cmp.Compare(a.UUID, b.UUID)
 		})
 
+		globalBusy := isReloadBusy()
 		for _, m := range manifests {
 			curEnabled := engine.IsPluginEnabled(m.UUID)
 			chips := []fyne.CanvasObject{
@@ -464,31 +511,59 @@ func buildPluginsSettingsTab(
 				chips = append(chips, newTagChip("Required", ColorSuccess, ColorSuccessTint, rgbaWithAlpha(ColorSuccess, 140)))
 				leftTitle = container.NewHBox(append([]fyne.CanvasObject{chk}, chips...)...)
 			} else {
-				var chk *widget.Check
-				reverting := false
-				chk = widget.NewCheck(m.Name, nil)
+				chk := widget.NewCheck(m.Name, nil)
 				chk.SetChecked(curEnabled)
 				pid := m.UUID
+				pluginName := m.Name
+				if pluginName == "" {
+					pluginName = pid
+				}
+				rowBusy := globalBusy || busyPlugins[pid] > 0
+				if rowBusy {
+					chk.Disable()
+				}
 				chk.OnChanged = func(checked bool) {
-					if reverting {
+					if tabClosed.Load() || isReloadBusy() || busyPlugins[pid] > 0 {
 						return
 					}
-					var err error
-					if onSetPluginEnabled != nil {
-						err = onSetPluginEnabled(pid, checked)
-					} else {
-						err = engine.SetPluginEnabled(pid, checked)
-					}
-					if err != nil {
-						reverting = true
-						chk.SetChecked(!checked)
-						reverting = false
-						if onStatus != nil {
-							onStatus(err.Error())
+					busyPlugins[pid]++
+					chk.Disable()
+					if onStatus != nil {
+						if checked {
+							onStatus("Enabling " + pluginName + "...")
+						} else {
+							onStatus("Disabling " + pluginName + "...")
 						}
-						return
 					}
-					rebuildProviders()
+					runAsyncPluginOp(func() error {
+						if onSetPluginEnabled != nil {
+							return onSetPluginEnabled(pid, checked)
+						}
+						return engine.SetPluginEnabled(pid, checked)
+					}, func(err error) {
+						if busyPlugins[pid] <= 1 {
+							delete(busyPlugins, pid)
+						} else {
+							busyPlugins[pid]--
+						}
+						if err != nil {
+							if onStatus != nil {
+								onStatus(err.Error())
+							}
+							refreshTabUI()
+							return
+						}
+						if onPluginEnabledUI != nil {
+							onPluginEnabledUI(pid, checked)
+						} else if onStatus != nil {
+							if checked {
+								onStatus("Enabled " + pluginName)
+							} else {
+								onStatus("Disabled " + pluginName)
+							}
+						}
+						refreshTabUI()
+					})
 				}
 				leftTitle = container.NewHBox(append([]fyne.CanvasObject{chk}, chips...)...)
 
@@ -496,6 +571,9 @@ func buildPluginsSettingsTab(
 					cfgBtn := widget.NewButtonWithIcon("Configure", theme.SettingsIcon(), func() {
 						onConfigurePlugin(pid)
 					})
+					if rowBusy {
+						cfgBtn.Disable()
+					}
 					rightCtrl = cfgBtn
 				}
 			}
@@ -517,40 +595,61 @@ func buildPluginsSettingsTab(
 	}
 	rebuildProviders()
 
-	var (
-		refreshes []func()
-		cleanups  []func()
-	)
-
-	applySyncOrReload := func(reason string, rescan bool) {
+	syncAll := func(reason string) {
 		var err error
-		switch {
-		case !rescan && onSyncPlugins != nil:
+		if onSyncPlugins != nil {
 			err = onSyncPlugins()
-		case rescan && onReloadPlugins != nil:
-			err = onReloadPlugins()
-		case rescan:
-			if sdCtrl != nil {
-				err = sdCtrl.Reload()
-			}
-			if err == nil && wasmCtrl != nil {
-				err = wasmCtrl.Reload()
-			}
 		}
 		if err != nil {
 			if onStatus != nil {
-				onStatus(fmt.Sprintf("Plugin reload failed: %v", err))
+				onStatus(fmt.Sprintf("Plugin sync failed: %v", err))
 			}
 		} else if reason != "" && onStatus != nil {
 			onStatus(reason)
 		}
-		rebuildProviders()
-		for _, fn := range refreshes {
-			fn()
-		}
+		refreshTabUI()
 	}
-	reloadAll := func(reason string) { applySyncOrReload(reason, true) }
-	syncAll := func(reason string) { applySyncOrReload(reason, false) }
+
+	reloadAll := func(reason string) {
+		if tabClosed.Load() {
+			return
+		}
+		reloadOps.Add(1)
+		if onStatus != nil {
+			onStatus("Reloading external plugins...")
+		}
+		refreshTabUI()
+
+		runAsyncPluginOp(func() error {
+			if onReloadProviders != nil {
+				return onReloadProviders()
+			}
+			if sdCtrl != nil {
+				if err := sdCtrl.Reload(); err != nil {
+					return err
+				}
+			}
+			if wasmCtrl != nil {
+				if err := wasmCtrl.Reload(); err != nil {
+					return err
+				}
+			}
+			return nil
+		}, func(err error) {
+			if err == nil && onSyncPlugins != nil {
+				err = onSyncPlugins()
+			}
+			reloadOps.Add(-1)
+			if err != nil {
+				if onStatus != nil {
+					onStatus(fmt.Sprintf("Plugin reload failed: %v", err))
+				}
+			} else if reason != "" && onStatus != nil {
+				onStatus(reason)
+			}
+			refreshTabUI()
+		})
+	}
 
 	if pluginMgr == nil && sdCtrl == nil && wasmCtrl == nil {
 		msg := widget.NewLabel("External plugin host controllers are not attached in this mode.")
@@ -561,7 +660,9 @@ func buildPluginsSettingsTab(
 			providersBox,
 			msg,
 		)
-		return newSettingsPageContainer(1060, featuresCard), nil
+		return newSettingsPageContainer(1060, featuresCard), func() {
+			tabClosed.Store(true)
+		}
 	}
 
 	effectiveCatalogueClient := catalogueClient
@@ -590,7 +691,7 @@ func buildPluginsSettingsTab(
 	}
 
 	if sdCtrl != nil {
-		sdObj, sdRefresh, sdCleanup := buildSDPluginSection(win, sdCtrl, pluginMgr, reloadAll, syncAll, onStatus)
+		sdObj, sdRefresh, sdCleanup := buildSDPluginSection(win, sdCtrl, pluginMgr, reloadAll, syncAll, isReloadBusy, onStatus)
 		sections = append(sections, sdObj)
 		if sdRefresh != nil {
 			refreshes = append(refreshes, sdRefresh)
@@ -601,7 +702,7 @@ func buildPluginsSettingsTab(
 	}
 
 	if wasmCtrl != nil {
-		wasmObj, wasmRefresh, wasmCleanup := buildWasmPluginSection(win, wasmCtrl, pluginMgr, reloadAll, syncAll, onConfigurePlugin, onStatus)
+		wasmObj, wasmRefresh, wasmCleanup := buildWasmPluginSection(win, wasmCtrl, pluginMgr, reloadAll, syncAll, isReloadBusy, onConfigurePlugin, onStatus)
 		sections = append(sections, wasmObj)
 		if wasmRefresh != nil {
 			refreshes = append(refreshes, wasmRefresh)
@@ -612,6 +713,7 @@ func buildPluginsSettingsTab(
 	}
 
 	cleanup := func() {
+		tabClosed.Store(true)
 		for _, fn := range cleanups {
 			fn()
 		}
@@ -968,11 +1070,13 @@ func buildSDPluginSection(
 	pluginMgr *pluginmgr.Manager,
 	reloadAll func(string),
 	syncAll func(string),
+	isReloadBusy func() bool,
 	onStatus func(string),
 ) (fyne.CanvasObject, func(), func()) {
 	var (
 		closed         atomic.Bool
 		updBusy        atomic.Bool
+		uninstalling   = make(map[string]bool) // UI-thread only
 		dlMu           sync.Mutex
 		dlCancel       context.CancelFunc
 		nodeStatus     *widget.Label
@@ -1165,6 +1269,12 @@ func buildSDPluginSection(
 	})
 
 	refreshState = func() {
+		globalBusy := isReloadBusy != nil && isReloadBusy()
+		if globalBusy {
+			reloadBtn.Disable()
+		} else {
+			reloadBtn.Enable()
+		}
 		curCfg := sdCtrl.HostConfig()
 		if scanElgatoCh.Checked != curCfg.ScanElgato {
 			scanElgatoCh.SetChecked(curCfg.ScanElgato)
@@ -1270,19 +1380,39 @@ func buildSDPluginSection(
 						updBtn.Importance = widget.HighImportance
 						btns = append(btns, updBtn)
 					}
-					uninstBtn := widget.NewButtonWithIcon("Uninstall", theme.DeleteIcon(), func() {
-						if err := sdCtrl.UninstallPlugin(pluginUUID); err != nil {
-							if onStatus != nil {
-								onStatus(fmt.Sprintf("Uninstall %s failed: %v", pluginName, err))
-							}
-							dialog.ShowError(err, win)
+					var uninstBtn *widget.Button
+					uninstBtn = widget.NewButtonWithIcon("Uninstall", theme.DeleteIcon(), func() {
+						if closed.Load() || uninstalling[pluginUUID] || (isReloadBusy != nil && isReloadBusy()) {
 							return
 						}
-						if pluginMgr != nil {
-							pluginMgr.NotifyPluginRemoved(pluginUUID)
+						uninstalling[pluginUUID] = true
+						uninstBtn.Disable()
+						if onStatus != nil {
+							onStatus("Uninstalling plugin " + pluginName + "...")
 						}
-						syncAll("Uninstalled plugin " + pluginName)
+						runAsyncPluginOp(func() error {
+							return sdCtrl.UninstallPlugin(pluginUUID)
+						}, func(err error) {
+							delete(uninstalling, pluginUUID)
+							if err != nil {
+								if onStatus != nil {
+									onStatus(fmt.Sprintf("Uninstall %s failed: %v", pluginName, err))
+								}
+								if !closed.Load() {
+									dialog.ShowError(err, win)
+									refreshState()
+								}
+								return
+							}
+							if pluginMgr != nil {
+								pluginMgr.NotifyPluginRemoved(pluginUUID)
+							}
+							syncAll("Uninstalled plugin " + pluginName)
+						})
 					})
+					if globalBusy || uninstalling[pluginUUID] {
+						uninstBtn.Disable()
+					}
 					btns = append(btns, uninstBtn)
 					headerRow = container.NewBorder(nil, nil, nil, container.NewHBox(btns...), titleLbl)
 				}
@@ -1597,12 +1727,14 @@ func buildWasmPluginSection(
 	pluginMgr *pluginmgr.Manager,
 	reloadAll func(string),
 	syncAll func(string),
+	isReloadBusy func() bool,
 	onConfigurePlugin func(string),
 	onStatus func(string),
 ) (fyne.CanvasObject, func(), func()) {
 	var (
-		closed  atomic.Bool
-		updBusy atomic.Bool
+		closed       atomic.Bool
+		updBusy      atomic.Bool
+		uninstalling = make(map[string]bool) // UI-thread only
 	)
 	updCtx, updCancel := context.WithCancel(context.Background())
 
@@ -1705,6 +1837,12 @@ func buildWasmPluginSection(
 
 	var refreshState func()
 	refreshState = func() {
+		globalBusy := isReloadBusy != nil && isReloadBusy()
+		if globalBusy {
+			reloadBtn.Disable()
+		} else {
+			reloadBtn.Enable()
+		}
 		curCfg := wasmCtrl.HostConfig()
 		extraContainer.Objects = nil
 		if len(curCfg.ExtraPaths) == 0 {
@@ -1803,19 +1941,40 @@ func buildWasmPluginSection(
 				if managed && st.UUID != "" {
 					pluginUUID := st.UUID
 					pluginName := st.Name
-					btns = append(btns, widget.NewButtonWithIcon("Uninstall", theme.DeleteIcon(), func() {
-						if err := wasmCtrl.UninstallPlugin(pluginUUID); err != nil {
-							if onStatus != nil {
-								onStatus(fmt.Sprintf("Uninstall %s failed: %v", pluginName, err))
-							}
-							dialog.ShowError(err, win)
+					var uninstBtn *widget.Button
+					uninstBtn = widget.NewButtonWithIcon("Uninstall", theme.DeleteIcon(), func() {
+						if closed.Load() || uninstalling[pluginUUID] || (isReloadBusy != nil && isReloadBusy()) {
 							return
 						}
-						if pluginMgr != nil {
-							pluginMgr.NotifyPluginRemoved(pluginUUID)
+						uninstalling[pluginUUID] = true
+						uninstBtn.Disable()
+						if onStatus != nil {
+							onStatus("Uninstalling WebAssembly plugin " + pluginName + "...")
 						}
-						syncAll("Uninstalled WebAssembly plugin " + pluginName)
-					}))
+						runAsyncPluginOp(func() error {
+							return wasmCtrl.UninstallPlugin(pluginUUID)
+						}, func(err error) {
+							delete(uninstalling, pluginUUID)
+							if err != nil {
+								if onStatus != nil {
+									onStatus(fmt.Sprintf("Uninstall %s failed: %v", pluginName, err))
+								}
+								if !closed.Load() {
+									dialog.ShowError(err, win)
+									refreshState()
+								}
+								return
+							}
+							if pluginMgr != nil {
+								pluginMgr.NotifyPluginRemoved(pluginUUID)
+							}
+							syncAll("Uninstalled WebAssembly plugin " + pluginName)
+						})
+					})
+					if globalBusy || uninstalling[pluginUUID] {
+						uninstBtn.Disable()
+					}
+					btns = append(btns, uninstBtn)
 				}
 
 				var headerRow fyne.CanvasObject = titleLbl

@@ -136,7 +136,7 @@ type MainWindow struct {
 	catalogButtons       map[string]*widget.Button
 	catalogGroupHeaders  map[string]*widget.Button
 	catalogConfigButtons map[string]*widget.Button
-	catalogCollapsed     map[string]bool
+	catalogExpanded      map[string]bool
 	catalogIconCache    map[string]fyne.Resource
 	surface             *deckSurfaceView
 	deckCenterObj       fyne.CanvasObject
@@ -212,7 +212,7 @@ func NewMainWindow(a fyne.App, engine *app.Engine) *MainWindow {
 		catalogButtons:       make(map[string]*widget.Button),
 		catalogGroupHeaders:  make(map[string]*widget.Button),
 		catalogConfigButtons: make(map[string]*widget.Button),
-		catalogCollapsed:     make(map[string]bool),
+		catalogExpanded:      make(map[string]bool),
 		catalogIconCache:    make(map[string]fyne.Resource),
 		hoverPageIdx:        -1,
 	}
@@ -225,6 +225,7 @@ func NewMainWindow(a fyne.App, engine *app.Engine) *MainWindow {
 		mw.ShowSettingsTab(settingsTabGeneral)
 	})
 	mw.inspector.SetOnSetPluginEnabled(mw.SetPluginEnabled)
+	mw.inspector.SetOnSetPluginEnabledAsync(mw.SetPluginEnabledAsync)
 	mw.inspector.SetOnMoveSelected(mw.StartMoveSelected)
 	mw.inspector.SetOnCopySelected(mw.CopySelected)
 	mw.inspector.SetOnEditMultiAction(mw.openSelectedMultiActionEditor)
@@ -598,6 +599,28 @@ func (mw *MainWindow) SetPluginEnabled(pluginUUID string, enabled bool) error {
 		mw.setStatus(err.Error())
 		return err
 	}
+	mw.applyPluginEnabledUI(pluginUUID, enabled)
+	return nil
+}
+
+// SetPluginEnabledAsync enables or disables pluginUUID on a background goroutine and updates
+// Studio UI state on the Fyne main thread once complete.
+func (mw *MainWindow) SetPluginEnabledAsync(pluginUUID string, enabled bool, onDone func(error)) {
+	runAsyncPluginOp(func() error {
+		return mw.engine.SetPluginEnabled(pluginUUID, enabled)
+	}, func(err error) {
+		if err != nil {
+			mw.setStatus(err.Error())
+		} else {
+			mw.applyPluginEnabledUI(pluginUUID, enabled)
+		}
+		if onDone != nil {
+			onDone(err)
+		}
+	})
+}
+
+func (mw *MainWindow) applyPluginEnabledUI(pluginUUID string, enabled bool) {
 	label := pluginUUID
 	if m, ok := mw.engine.Registry().Manifest(pluginUUID); ok && m.Name != "" {
 		label = m.Name
@@ -613,7 +636,6 @@ func (mw *MainWindow) SetPluginEnabled(pluginUUID string, enabled bool) error {
 		mw.inspector.InvalidateBinding()
 	}
 	mw.applySnapshot(mw.engine.Snapshot())
-	return nil
 }
 
 func (mw *MainWindow) rebuildPluginsTab() {
@@ -632,10 +654,11 @@ func (mw *MainWindow) rebuildPluginsTab() {
 		mw.catalogueClient,
 		mw.pluginMgr,
 		mw.piViewer,
-		mw.ReloadExternalPlugins,
+		mw.reloadExternalProviders,
 		mw.SyncExternalPlugins,
 		mw.ShowPluginConfigTab,
-		mw.SetPluginEnabled,
+		mw.engine.SetPluginEnabled,
+		mw.applyPluginEnabledUI,
 		mw.setStatus,
 	)
 	mw.pluginsCleanup = cleanup
@@ -831,8 +854,7 @@ func (mw *MainWindow) SyncExternalPlugins() error {
 	return nil
 }
 
-// ReloadExternalPlugins rescans .sdPlugin and .wasm plugins, refreshes the catalog, and updates visible tiles.
-func (mw *MainWindow) ReloadExternalPlugins() error {
+func (mw *MainWindow) reloadExternalProviders() error {
 	if mw.sdCtrl != nil {
 		if err := mw.sdCtrl.Reload(); err != nil {
 			return err
@@ -842,6 +864,14 @@ func (mw *MainWindow) ReloadExternalPlugins() error {
 		if err := mw.wasmCtrl.Reload(); err != nil {
 			return err
 		}
+	}
+	return nil
+}
+
+// ReloadExternalPlugins rescans .sdPlugin and .wasm plugins, refreshes the catalog, and updates visible tiles.
+func (mw *MainWindow) ReloadExternalPlugins() error {
+	if err := mw.reloadExternalProviders(); err != nil {
+		return err
 	}
 	return mw.SyncExternalPlugins()
 }
@@ -1680,7 +1710,7 @@ func (mw *MainWindow) RefreshActionCatalog() {
 		}
 
 		catName := g.category
-		collapsed := query == "" && mw.catalogCollapsed[catName]
+		collapsed := query == "" && !mw.catalogExpanded[catName]
 		chevron := "▾"
 		if collapsed {
 			chevron = "▸"
@@ -1691,7 +1721,7 @@ func (mw *MainWindow) RefreshActionCatalog() {
 			if query != "" {
 				return
 			}
-			mw.catalogCollapsed[catName] = !mw.catalogCollapsed[catName]
+			mw.catalogExpanded[catName] = !mw.catalogExpanded[catName]
 			mw.RefreshActionCatalog()
 		})
 		headerBtn.Alignment = widget.ButtonAlignLeading
