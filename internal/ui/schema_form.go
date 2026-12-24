@@ -66,6 +66,7 @@ func groupSchemaFields(schema []plugin.SettingField) groupedSchemaFields {
 
 type schemaFieldBinding struct {
 	schema           plugin.SettingField
+	rowBox           fyne.CanvasObject
 	widget           fyne.CanvasObject
 	control          any
 	getValue         func() any
@@ -76,14 +77,15 @@ type schemaFieldBinding struct {
 }
 
 type schemaFormOptions struct {
-	win              fyne.Window
-	engine           *app.Engine
-	assetsDir        func() string
-	palette          func() []deck.ColorSwatch
-	onStatus         func(string)
-	onCaptureHotkey  func(title string, target *widget.Entry)
-	onConfigAction   func(actionKey string, settings map[string]any) error
-	secretPluginUUID string // when non-empty, FieldPassword fields use engine's keyring secret store
+	win                 fyne.Window
+	engine              *app.Engine
+	assetsDir           func() string
+	palette             func() []deck.ColorSwatch
+	onStatus            func(string)
+	onCaptureHotkey     func(title string, target *widget.Entry)
+	onConfigAction      func(actionKey string, settings map[string]any) error
+	onVisibilityChanged func()
+	secretPluginUUID    string // when non-empty, FieldPassword fields use engine's keyring secret store
 }
 
 type schemaFormState struct {
@@ -137,11 +139,13 @@ func (s *schemaFormState) buildField(field plugin.SettingField, settings map[str
 	}
 
 	var out []fyne.CanvasObject
+	var binding schemaFieldBinding
 	switch field.Type {
 	case plugin.FieldBool:
 		chk := widget.NewCheck(field.Label, nil)
 		chk.SetChecked(toBoolValue(val))
-		s.fields[field.Key] = schemaFieldBinding{schema: field, widget: chk}
+		chk.OnChanged = func(bool) { s.applyVisibility() }
+		binding = schemaFieldBinding{schema: field, widget: chk}
 		out = append(out, chk)
 
 	case plugin.FieldSelect:
@@ -150,9 +154,13 @@ func (s *schemaFormState) buildField(field plugin.SettingField, settings map[str
 			if s.opts.engine != nil {
 				opts = s.opts.engine.DynamicOptions(context.Background(), field.OptionsKey, settings)
 			}
+			if len(opts) == 0 && len(field.Options) > 0 {
+				opts = append([]plugin.SelectOption(nil), field.Options...)
+			}
 			ctrl := newDynamicSelectControl(s.opts.win, field.Label, field.Placeholder, opts)
 			ctrl.SetValue(val)
-			s.fields[field.Key] = schemaFieldBinding{
+			ctrl.onChanged = func() { s.applyVisibility() }
+			binding = schemaFieldBinding{
 				schema:      field,
 				widget:      ctrl.se,
 				control:     ctrl,
@@ -179,7 +187,8 @@ func (s *schemaFormState) buildField(field plugin.SettingField, settings map[str
 			if selLabel != "" {
 				sel.SetSelected(selLabel)
 			}
-			s.fields[field.Key] = schemaFieldBinding{schema: field, widget: sel, optMap: optMap}
+			sel.OnChanged = func(string) { s.applyVisibility() }
+			binding = schemaFieldBinding{schema: field, widget: sel, optMap: optMap}
 			out = append(out, widget.NewLabel(field.Label), sel)
 		}
 
@@ -190,7 +199,8 @@ func (s *schemaFormState) buildField(field plugin.SettingField, settings map[str
 		if val != nil {
 			entry.SetText(fmt.Sprint(val))
 		}
-		s.fields[field.Key] = schemaFieldBinding{schema: field, widget: entry}
+		entry.OnChanged = func(string) { s.applyVisibility() }
+		binding = schemaFieldBinding{schema: field, widget: entry}
 		out = append(out, widget.NewLabel(field.Label), entry)
 
 	case plugin.FieldPassword:
@@ -208,7 +218,7 @@ func (s *schemaFormState) buildField(field plugin.SettingField, settings map[str
 				entry.SetPlaceHolder(placeholder)
 				clearChk.Disable()
 			}
-			s.fields[field.Key] = schemaFieldBinding{
+			binding = schemaFieldBinding{
 				schema:           field,
 				widget:           entry,
 				secretEntry:      entry,
@@ -220,7 +230,7 @@ func (s *schemaFormState) buildField(field plugin.SettingField, settings map[str
 			if val != nil {
 				entry.SetText(fmt.Sprint(val))
 			}
-			s.fields[field.Key] = schemaFieldBinding{schema: field, widget: entry}
+			binding = schemaFieldBinding{schema: field, widget: entry}
 			out = append(out, widget.NewLabel(field.Label), entry)
 		}
 
@@ -230,13 +240,14 @@ func (s *schemaFormState) buildField(field plugin.SettingField, settings map[str
 		if val != nil {
 			entry.SetText(fmt.Sprint(val))
 		}
+		entry.OnChanged = func(string) { s.applyVisibility() }
 		capBtn := widget.NewButton("Capture", func() {
 			if s.opts.onCaptureHotkey != nil {
 				s.opts.onCaptureHotkey("Capture "+field.Label, entry)
 			}
 		})
 		s.hotkeyFieldButtons[field.Key] = capBtn
-		s.fields[field.Key] = schemaFieldBinding{schema: field, widget: entry}
+		binding = schemaFieldBinding{schema: field, widget: entry}
 		out = append(out, widget.NewLabel(field.Label), container.NewBorder(nil, nil, nil, capBtn, entry))
 
 	case plugin.FieldColor:
@@ -249,7 +260,7 @@ func (s *schemaFormState) buildField(field plugin.SettingField, settings map[str
 			addSwatch = s.opts.engine.AddColorSwatch
 		}
 		ctrl := newColorFieldControl(s.opts.win, field.Label, valStr, s.currentPalette(), addSwatch, s.opts.onStatus)
-		s.fields[field.Key] = schemaFieldBinding{
+		binding = schemaFieldBinding{
 			schema:   field,
 			widget:   ctrl.entry,
 			control:  ctrl,
@@ -263,7 +274,7 @@ func (s *schemaFormState) buildField(field plugin.SettingField, settings map[str
 			valStr = fmt.Sprint(val)
 		}
 		ctrl := newImageFieldControl(s.opts.win, valStr, s.currentAssetsDir, s.opts.onStatus)
-		s.fields[field.Key] = schemaFieldBinding{
+		binding = schemaFieldBinding{
 			schema:   field,
 			widget:   ctrl.entry,
 			control:  ctrl,
@@ -277,7 +288,7 @@ func (s *schemaFormState) buildField(field plugin.SettingField, settings map[str
 			valStr = fmt.Sprint(val)
 		}
 		ctrl := newFileFieldControl(s.opts.win, valStr, field.Placeholder, field.FileExtensions)
-		s.fields[field.Key] = schemaFieldBinding{
+		binding = schemaFieldBinding{
 			schema:   field,
 			widget:   ctrl.entry,
 			control:  ctrl,
@@ -287,12 +298,15 @@ func (s *schemaFormState) buildField(field plugin.SettingField, settings map[str
 
 	case plugin.FieldInfo:
 		out = append(out, s.buildInfoField(field, val))
+		binding = s.fields[field.Key]
 
 	case plugin.FieldLink:
 		out = append(out, s.buildLinkField(field, val))
+		binding = s.fields[field.Key]
 
 	case plugin.FieldButton:
 		out = append(out, s.buildButtonField(field, val))
+		binding = s.fields[field.Key]
 
 	default: // FieldText, FieldNumber
 		entry := widget.NewEntry()
@@ -300,7 +314,8 @@ func (s *schemaFormState) buildField(field plugin.SettingField, settings map[str
 		if val != nil {
 			entry.SetText(fmt.Sprint(val))
 		}
-		s.fields[field.Key] = schemaFieldBinding{schema: field, widget: entry}
+		entry.OnChanged = func(string) { s.applyVisibility() }
+		binding = schemaFieldBinding{schema: field, widget: entry}
 		out = append(out, widget.NewLabel(field.Label), entry)
 	}
 
@@ -309,7 +324,10 @@ func (s *schemaFormState) buildField(field plugin.SettingField, settings map[str
 		helpLbl.Wrapping = fyne.TextWrapWord
 		out = append(out, helpLbl)
 	}
-	return out
+	rowBox := container.NewVBox(out...)
+	binding.rowBox = rowBox
+	s.fields[field.Key] = binding
+	return []fyne.CanvasObject{rowBox}
 }
 
 func (s *schemaFormState) buildInfoField(field plugin.SettingField, val any) fyne.CanvasObject {
@@ -500,10 +518,83 @@ func (s *schemaFormState) buildButtonField(field plugin.SettingField, val any) f
 	return rowBox
 }
 
+func (s *schemaFormState) fieldValueString(key string) string {
+	binding, ok := s.fields[key]
+	if !ok {
+		return ""
+	}
+	if binding.getValue != nil {
+		if v := binding.getValue(); v != nil {
+			return strings.TrimSpace(fmt.Sprint(v))
+		}
+		return ""
+	}
+	switch w := binding.widget.(type) {
+	case *widget.Check:
+		return strconv.FormatBool(w.Checked)
+	case *widget.Select:
+		if v, ok := binding.optMap[w.Selected]; ok {
+			return strings.TrimSpace(v)
+		}
+		return strings.TrimSpace(w.Selected)
+	case *widget.SelectEntry:
+		return strings.TrimSpace(w.Text)
+	case *widget.Entry:
+		return strings.TrimSpace(w.Text)
+	default:
+		return ""
+	}
+}
+
+func (s *schemaFormState) isFieldVisible(key string) bool {
+	binding, ok := s.fields[key]
+	if !ok || binding.schema.VisibleWhen == nil {
+		return true
+	}
+	cond := binding.schema.VisibleWhen
+	cur := s.fieldValueString(cond.Key)
+	if len(cond.In) > 0 {
+		for _, candidate := range cond.In {
+			if cur == strings.TrimSpace(candidate) {
+				return true
+			}
+		}
+		return false
+	}
+	return cur == strings.TrimSpace(cond.Equals)
+}
+
+func (s *schemaFormState) applyVisibility() {
+	changed := false
+	for key, binding := range s.fields {
+		if binding.rowBox == nil || binding.schema.VisibleWhen == nil {
+			continue
+		}
+		wantVisible := s.isFieldVisible(key)
+		if wantVisible {
+			if !binding.rowBox.Visible() {
+				binding.rowBox.Show()
+				changed = true
+			}
+		} else {
+			if binding.rowBox.Visible() {
+				binding.rowBox.Hide()
+				changed = true
+			}
+		}
+	}
+	if changed && s.opts.onVisibilityChanged != nil {
+		s.opts.onVisibilityChanged()
+	}
+}
+
 func (s *schemaFormState) collectSettings() map[string]any {
 	out := make(map[string]any, len(s.fields))
 	for key, binding := range s.fields {
 		if isDisplayOnlyFieldType(binding.schema.Type) {
+			continue
+		}
+		if !s.isFieldVisible(key) {
 			continue
 		}
 		if binding.secretEntry != nil {
@@ -547,7 +638,11 @@ func (s *schemaFormState) collectAndValidate() (map[string]any, error) {
 		if binding.schema.Type != plugin.FieldColor {
 			continue
 		}
-		raw, _ := settings[key].(string)
+		rawAny, ok := settings[key]
+		if !ok {
+			continue
+		}
+		raw, _ := rawAny.(string)
 		trimmed := strings.TrimSpace(raw)
 		if trimmed == "" {
 			settings[key] = ""
@@ -616,6 +711,7 @@ func (s *schemaFormState) refreshDynamicFields(settings map[string]any) {
 		}
 		binding.updateValue(val)
 	}
+	s.applyVisibility()
 }
 
 func (s *schemaFormState) setFieldValues(settings map[string]any) {
@@ -697,6 +793,7 @@ func (s *schemaFormState) setFieldValues(settings map[string]any) {
 			}
 		}
 	}
+	s.applyVisibility()
 }
 
 func isDisplayOnlyFieldType(t plugin.FieldType) bool {
@@ -829,6 +926,9 @@ func (s *schemaFormState) refreshDynamicOptions() {
 			continue
 		}
 		opts := s.opts.engine.DynamicOptions(context.Background(), binding.schema.OptionsKey, cur)
+		if len(opts) == 0 && len(binding.schema.Options) > 0 {
+			opts = append([]plugin.SelectOption(nil), binding.schema.Options...)
+		}
 		if ctrl, ok := binding.control.(*dynamicSelectControl); ok && ctrl != nil {
 			ctrl.SetOptions(opts)
 			continue
@@ -843,6 +943,7 @@ func (s *schemaFormState) refreshDynamicOptions() {
 		}
 		se.SetOptions(choices)
 	}
+	s.applyVisibility()
 }
 
 type dynamicSelectControl struct {
@@ -853,6 +954,7 @@ type dynamicSelectControl struct {
 	opts       []plugin.SelectOption
 	allDisplay []string
 	syncing    bool
+	onChanged  func()
 }
 
 func optionDisplayLabel(opt plugin.SelectOption) string {
@@ -896,6 +998,9 @@ func newDynamicSelectControl(win fyne.Window, fieldLabel, placeholder string, op
 			return
 		}
 		se.SetOptions(ctrl.filteredDisplays(query))
+		if ctrl.onChanged != nil {
+			ctrl.onChanged()
+		}
 	}
 	ctrl.SetOptions(opts)
 	return ctrl

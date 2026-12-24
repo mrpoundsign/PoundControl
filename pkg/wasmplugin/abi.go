@@ -80,6 +80,7 @@ type GuestAction struct {
 	DefaultColor   string                `json:"defaultColor,omitempty"`
 	DefaultImage   string                `json:"defaultImage,omitempty"`
 	HideTitle      bool                  `json:"hideTitle,omitempty"`
+	Hidden         bool                  `json:"hidden,omitempty"`
 	Controllers    []deck.ControllerType `json:"controllers,omitempty"`
 	SettingsSchema []plugin.SettingField `json:"settingsSchema,omitempty"`
 }
@@ -163,6 +164,7 @@ func (ga GuestAction) toPluginAction(pluginUUID, defaultCategory, pluginDir stri
 		DefaultColor:   strings.TrimSpace(ga.DefaultColor),
 		DefaultImage:   sanitizeWasmImageURI(ga.DefaultImage, pluginDir),
 		HideTitle:      ga.HideTitle,
+		Hidden:         ga.Hidden,
 		Controllers:    ctrls,
 		SettingsSchema: schema,
 		Provider:       plugin.ProviderWasm,

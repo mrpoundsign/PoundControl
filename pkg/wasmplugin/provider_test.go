@@ -2,6 +2,7 @@ package wasmplugin
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"maps"
 	"net/http"
@@ -1245,6 +1246,57 @@ func main() {}
 		ActionUUID: "com.test.dyn.one",
 	}); err != nil {
 		t.Fatalf("Dispatch on dynamically registered action failed: %v", err)
+	}
+}
+
+func TestGuestActionHiddenAndVisibleWhenConversion(t *testing.T) {
+	raw := []byte(`{
+		"uuid": "com.test.legacy",
+		"name": "Legacy",
+		"hidden": true,
+		"controllers": ["Keypad", "Encoder"],
+		"settingsSchema": [
+			{
+				"key": "actionId",
+				"label": "Action",
+				"type": "select",
+				"optionsKey": "dyn.plugin.actions",
+				"options": [{"label": "Set Mode", "value": "set_mode"}]
+			},
+			{
+				"key": "param.set_mode.mode",
+				"label": "Mode",
+				"type": "select",
+				"options": [{"label": "On", "value": "on"}],
+				"visibleWhen": {"key": "actionId", "equals": "set_mode"}
+			},
+			{
+				"key": "param.shared.note",
+				"label": "Note",
+				"type": "text",
+				"visibleWhen": {"key": "actionId", "in": ["set_mode", "other"]}
+			}
+		]
+	}`)
+
+	var ga GuestAction
+	if err := json.Unmarshal(raw, &ga); err != nil {
+		t.Fatalf("json.Unmarshal(GuestAction) error = %v", err)
+	}
+	act := ga.toPluginAction("com.test.pkg", "Test", "")
+	if !act.Hidden {
+		t.Fatalf("expected Hidden=true on converted ActionDescriptor, got false")
+	}
+	if len(act.SettingsSchema) != 3 {
+		t.Fatalf("expected 3 schema fields, got %d", len(act.SettingsSchema))
+	}
+	cond1 := act.SettingsSchema[1].VisibleWhen
+	if cond1 == nil || cond1.Key != "actionId" || cond1.Equals != "set_mode" || len(cond1.In) != 0 {
+		t.Fatalf("unexpected VisibleWhen on field 1: %+v", cond1)
+	}
+	cond2 := act.SettingsSchema[2].VisibleWhen
+	if cond2 == nil || cond2.Key != "actionId" || !slices.Equal(cond2.In, []string{"set_mode", "other"}) {
+		t.Fatalf("unexpected VisibleWhen on field 2: %+v", cond2)
 	}
 }
 

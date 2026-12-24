@@ -437,6 +437,7 @@ Returned as JSON from `pc_manifest`:
       "defaultColor": "#9146FF",
       "defaultImage": "data:image/svg+xml;base64,...",
       "hideTitle": false,
+      "hidden": false,
       "controllers": ["Keypad"],
       "settingsSchema": [
         {
@@ -453,6 +454,7 @@ Returned as JSON from `pc_manifest`:
 ```
 
 - **`controllers`:** Array of `"Keypad"` and/or `"Encoder"`. Defaults to `["Keypad"]` when omitted.
+- **`hidden`:** Optional boolean (`json:"hidden,omitempty"`). Hidden actions stay registered for rendering and dispatch on existing deck slots (for example legacy action UUIDs), while being omitted from the Action Catalog palette, search, and Plugins tab action counts.
 - **Icon fallback & URI sanitization (`icon`, `categoryIcon`, `defaultImage`):**
   - If an action omits `icon` (or leaves it empty), Studio falls back to that action's `defaultImage` in the Action Catalog.
   - Category icons in the Action Catalog resolve in order: `categoryIcon` → `icon` → the first action's `icon` / `defaultImage`.
@@ -466,7 +468,7 @@ Both slot `settingsSchema` and plugin-level `globalSettingsSchema` group fields 
 
 ### 5.3 Declarative `SettingField` Types
 
-Each field object supports: `key`, `label`, `type`, `section`, `default`, `placeholder`, `help`, `options` (`[{"label","value"}]`), `optionsKey`, `fileExtensions`, and `required`.
+Each field object supports: `key`, `label`, `type`, `section`, `default`, `placeholder`, `help`, `options` (`[{"label","value"}]`), `optionsKey`, `fileExtensions`, `required`, and `visibleWhen` (`{"key": "...", "equals": "..."}` or `{"key": "...", "in": ["a", "b"]}`). Fields with `visibleWhen` are hidden live in the Action Inspector and omitted from collected/validated settings whenever their condition is not satisfied. For `"select"` fields with `"optionsKey"`, static `"options"` also serve as a fallback before `pc_set_dynamic_options` arrives.
 
 | `type` | UI Control | JSON Value / Shape | Notes |
 | --- | --- | --- | --- |

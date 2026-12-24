@@ -128,6 +128,14 @@ func NewActionInspector(win fyne.Window, engine *app.Engine, onStatus func(strin
 		onCaptureHotkey: func(title string, target *widget.Entry) {
 			ins.openHotkeyCapture(title, target, captureModeChord)
 		},
+		onVisibilityChanged: func() {
+			if ins.accordion != nil {
+				ins.accordion.Refresh()
+			}
+			if ins.formBox != nil {
+				ins.formBox.Refresh()
+			}
+		},
 	})
 	ins.fields = ins.schemaForm.fields
 	ins.hotkeyFieldButtons = ins.schemaForm.hotkeyFieldButtons
@@ -653,6 +661,7 @@ func (ins *ActionInspector) rebuildForm(rendered *app.RenderedSlot) {
 
 	ins.accordion = widget.NewAccordion(accItems...)
 	ins.accordion.MultiOpen = true
+	ins.schemaForm.applyVisibility()
 	items = append(items, ins.accordion)
 
 	if _, ok := ins.engine.PropertyInspectorSession(ins.selCtrl, ins.selCoords, ins.selDial); ok {
@@ -1149,6 +1158,7 @@ func (ins *ActionInspector) SetStepSelection(
 		}
 		ins.accordion = widget.NewAccordion(accItems...)
 		ins.accordion.MultiOpen = true
+		ins.schemaForm.applyVisibility()
 		items = append(items, ins.accordion)
 
 	case desc.Provider == plugin.ProviderStreamDeck:

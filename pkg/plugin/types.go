@@ -36,6 +36,7 @@ type ActionDescriptor struct {
 	DefaultColor   string                `json:"defaultColor,omitempty"`
 	DefaultImage   string                `json:"defaultImage,omitempty"`
 	HideTitle      bool                  `json:"hideTitle,omitempty"`
+	Hidden         bool                  `json:"hidden,omitempty"` // Omit from Action Catalog palette while staying registered for existing deck slots.
 	Controllers    []deck.ControllerType `json:"controllers,omitempty"`
 	SettingsSchema []SettingField        `json:"settingsSchema,omitempty"`
 	Provider       ProviderKind          `json:"provider"`

@@ -518,9 +518,15 @@ func buildPluginsSettingsTab(
 		globalBusy := isReloadBusy()
 		for _, m := range manifests {
 			curEnabled := engine.IsPluginEnabled(m.UUID)
+			visibleActions := 0
+			for _, a := range m.Actions {
+				if !a.Hidden {
+					visibleActions++
+				}
+			}
 			chips := []fyne.CanvasObject{
 				providerKindChip(m.Provider),
-				newTagChip(fmt.Sprintf("%d actions", len(m.Actions)), ColorSecondarySlate, ColorCardSurface, ColorCardBorder),
+				newTagChip(fmt.Sprintf("%d actions", visibleActions), ColorSecondarySlate, ColorCardSurface, ColorCardBorder),
 			}
 			var leftTitle fyne.CanvasObject
 			var rightCtrl fyne.CanvasObject

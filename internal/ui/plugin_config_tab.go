@@ -53,6 +53,11 @@ func buildPluginConfigTab(
 		onConfigAction: func(actionKey string, settings map[string]any) error {
 			return engine.InvokePluginConfigAction(context.Background(), manifest.UUID, actionKey, settings)
 		},
+		onVisibilityChanged: func() {
+			if view.formHost != nil {
+				view.formHost.Refresh()
+			}
+		},
 		onCaptureHotkey: func(title string, target *widget.Entry) {
 			if win == nil || target == nil {
 				return
@@ -116,6 +121,7 @@ func buildPluginConfigTab(
 			acc.MultiOpen = true
 			view.formHost.Objects = []fyne.CanvasObject{acc}
 		}
+		view.form.applyVisibility()
 		view.formHost.Refresh()
 	}
 
