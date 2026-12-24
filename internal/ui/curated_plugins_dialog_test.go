@@ -527,8 +527,12 @@ func TestCuratedPluginsDialogSearchInstallAndUpdate(t *testing.T) {
 	waitForUIConditionLong(t, 12*time.Second, "Twitch v0.1.0 install", topOverlay, func() bool {
 		return findUIButton(topOverlay, "Reinstall") != nil &&
 			countUILabelsContaining(topOverlay, "Installed") >= 1 &&
-			mw.catalogButtons[twitchUUID+".action"] != nil
+			mw.catalogGroupHeaders["Twitch"] != nil
 	})
+	expandAllCatalogCategories(mw)
+	if mw.catalogButtons[twitchUUID+".action"] == nil {
+		t.Fatal("expected installed Twitch action visible after expanding its Action Catalog category")
+	}
 
 	// Close modal, publish v0.2.0 on mock server, trigger Check Updates -> badge updates to "(1 update)".
 	topOverlay.Hide()

@@ -81,7 +81,7 @@ func (p *Provider) InstallFile(srcPath string, meta *InstallRecord) (PluginStatu
 		return PluginStatus{}, err
 	}
 
-	manifest, err := validateWasmBytes(wasmBytes, baseDir, p.callTimeout)
+	manifest, err := p.validateWasmBytes(wasmBytes, baseDir)
 	if err != nil {
 		return PluginStatus{}, fmt.Errorf("validate wasm plugin: %w", err)
 	}
@@ -372,13 +372,14 @@ func readBoundedWasmFile(srcPath string) ([]byte, error) {
 	return data, nil
 }
 
-func validateWasmBytes(wasmBytes []byte, baseDir string, callTimeout time.Duration) (plugin.Manifest, error) {
+func (p *Provider) validateWasmBytes(wasmBytes []byte, baseDir string) (plugin.Manifest, error) {
 	if len(wasmBytes) == 0 {
 		return plugin.Manifest{}, errors.New("wasm binary is empty")
 	}
 	if len(wasmBytes) > maxWasmFileBytes {
 		return plugin.Manifest{}, fmt.Errorf("wasm binary exceeds %d MiB limit", maxWasmFileBytes/(1024*1024))
 	}
+	callTimeout := p.callTimeout
 	if callTimeout <= 0 {
 		callTimeout = defaultCallTimeout
 	}
@@ -400,10 +401,20 @@ func validateWasmBytes(wasmBytes []byte, baseDir string, callTimeout time.Durati
 	rtCfg := wazero.NewRuntimeConfig().
 		WithMemoryLimitPages(maxMemoryPages).
 		WithCloseOnContextDone(true)
+	cache, releaseCache := p.acquireWasmCompilationCache()
+	if cache == nil {
+		return plugin.Manifest{}, errors.New("wasm plugin provider is closed")
+	}
+	rtCfg = rtCfg.WithCompilationCache(cache)
+	tmpInst.releaseCache = releaseCache
+
+	primeWazeroOnce()
 	rt := wazero.NewRuntimeWithConfig(lifeCtx, rtCfg)
 	tmpInst.rt = rt
 
-	wasi_snapshot_preview1.MustInstantiate(lifeCtx, rt)
+	if _, err := wasi_snapshot_preview1.Instantiate(lifeCtx, rt); err != nil {
+		return plugin.Manifest{}, fmt.Errorf("wasi init failed: %w", err)
+	}
 	if err := tmpProv.instantiateHostModule(lifeCtx, rt, tmpInst); err != nil {
 		return plugin.Manifest{}, fmt.Errorf("host module init failed: %w", err)
 	}
@@ -412,6 +423,7 @@ func validateWasmBytes(wasmBytes []byte, baseDir string, callTimeout time.Durati
 	if err != nil {
 		return plugin.Manifest{}, fmt.Errorf("compile wasm: %w", err)
 	}
+	tmpInst.compiled = compiled
 
 	modCfg := wazero.NewModuleConfig().
 		WithName("validate.wasm").

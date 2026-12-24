@@ -101,8 +101,13 @@ func run(startMinimized bool) error {
 	if err := reg.RegisterProvider(sdHost); err != nil {
 		return fail("register sdplugin host", err)
 	}
+	wasmCacheDir := ""
+	if cacheDir := deck.DefaultCacheDir(cfgPath); cacheDir != "" {
+		wasmCacheDir = filepath.Join(cacheDir, "wasm")
+	}
 	wasmHost := wasmplugin.NewProvider(wasmplugin.Options{
 		DefaultPluginsDir: filepath.Join(filepath.Dir(cfgPath), "wasm"),
+		WasmCacheDir:      wasmCacheDir,
 	})
 	if err := reg.RegisterProvider(wasmHost); err != nil {
 		return fail("register wasmplugin host", err)

@@ -108,3 +108,31 @@ func TestFileStoreAtomicSaveAndLoad(t *testing.T) {
 		t.Error("expected error loading corrupted JSON")
 	}
 }
+
+func TestDefaultCacheDirResolutionAndFallback(t *testing.T) {
+	t.Parallel()
+
+	baseCache := filepath.Join(t.TempDir(), "user-cache")
+	cfgPath := filepath.Join(t.TempDir(), "cfg", "config.json")
+
+	// Uses UserCacheDir/PoundControl/cache when available.
+	got := defaultCacheDir(cfgPath, func() (string, error) { return baseCache, nil })
+	want := filepath.Join(baseCache, "PoundControl", "cache")
+	if got != want {
+		t.Fatalf("defaultCacheDir() = %q, want %q", got, want)
+	}
+
+	// Falls back to sibling <configDir>/cache when UserCacheDir fails or is empty.
+	wantFallback := filepath.Join(filepath.Dir(cfgPath), "cache")
+	if got := defaultCacheDir(cfgPath, func() (string, error) { return "", os.ErrNotExist }); got != wantFallback {
+		t.Fatalf("defaultCacheDir(err) = %q, want %q", got, wantFallback)
+	}
+	if got := defaultCacheDir(cfgPath, func() (string, error) { return "   ", nil }); got != wantFallback {
+		t.Fatalf("defaultCacheDir(blank) = %q, want %q", got, wantFallback)
+	}
+
+	// Returns empty when both UserCacheDir and configPath are unavailable.
+	if got := defaultCacheDir("", func() (string, error) { return "", os.ErrNotExist }); got != "" {
+		t.Fatalf("defaultCacheDir(empty, err) = %q, want empty", got)
+	}
+}

@@ -63,6 +63,7 @@ type HostConfig struct {
 // Options configures a WebAssembly plugin Provider.
 type Options struct {
 	DefaultPluginsDir       string
+	WasmCacheDir            string // Optional directory for persistent wazero native compilation cache; empty uses an in-memory cache only.
 	HTTPClient              *http.Client
 	CallTimeout             time.Duration
 	DisableAutoRestart      bool
@@ -98,6 +99,8 @@ type wasmInstance struct {
 
 	callMu           sync.Mutex
 	rt               wazero.Runtime
+	compiled         wazero.CompiledModule
+	releaseCache     func()
 	mod              api.Module
 	allocFn          api.Function
 	freeFn           api.Function
@@ -147,6 +150,11 @@ type Provider struct {
 	callTimeout time.Duration
 	host        plugin.HostAPI
 	closed      bool
+
+	wasmCacheMu     sync.Mutex
+	wasmCache       wazero.CompilationCache
+	wasmCacheClosed bool
+	wasmCacheWG     sync.WaitGroup
 
 	instances        map[string]*wasmInstance // key: manifest UUID or file path on load error
 	actionToPlugin   map[string]string        // action UUID -> instance key
@@ -206,6 +214,11 @@ func (p *Provider) Name() string {
 // DefaultPluginsDir returns the per-user folder scanned automatically for .wasm plugins.
 func (p *Provider) DefaultPluginsDir() string {
 	return p.opts.DefaultPluginsDir
+}
+
+// WasmCacheDir returns the configured persistent WASM compilation cache directory (empty if in-memory only).
+func (p *Provider) WasmCacheDir() string {
+	return p.opts.WasmCacheDir
 }
 
 // Manifests implements plugin.Provider.
@@ -842,7 +855,8 @@ func (p *Provider) SetPluginEnabled(_ context.Context, pluginUUID string, enable
 	return fmt.Errorf("wasmplugin: failed to start %s: %s", newInst.manifest.Name, errMsg)
 }
 
-// Close implements plugin.Provider, canceling timers and closing all wazero runtimes.
+// Close implements plugin.Provider, canceling timers, closing all wazero runtimes,
+// and closing the shared compilation cache once active runtimes drain.
 func (p *Provider) Close() error {
 	p.reloadMu.Lock()
 	defer p.reloadMu.Unlock()
@@ -855,8 +869,9 @@ func (p *Provider) Close() error {
 	p.closed = true
 	p.mu.Unlock()
 
+	p.markWasmCacheClosed()
 	p.stopAllInstances()
-	return nil
+	return p.closeWasmCompilationCache()
 }
 
 func (p *Provider) stopAllInstances() {
@@ -1060,10 +1075,23 @@ func (p *Provider) loadInstance(path string) *wasmInstance {
 	rtCfg := wazero.NewRuntimeConfig().
 		WithMemoryLimitPages(maxMemoryPages).
 		WithCloseOnContextDone(true)
+	cache, releaseCache := p.acquireWasmCompilationCache()
+	if cache == nil {
+		inst.errMsg = "wasm plugin provider is closed"
+		return inst
+	}
+	rtCfg = rtCfg.WithCompilationCache(cache)
+	inst.releaseCache = releaseCache
+
+	primeWazeroOnce()
 	rt := wazero.NewRuntimeWithConfig(lifeCtx, rtCfg)
 	inst.rt = rt
 
-	wasi_snapshot_preview1.MustInstantiate(lifeCtx, rt)
+	if _, err := wasi_snapshot_preview1.Instantiate(lifeCtx, rt); err != nil {
+		inst.errMsg = fmt.Sprintf("wasi init failed: %v", err)
+		inst.closeInstance()
+		return inst
+	}
 	if err := p.instantiateHostModule(lifeCtx, rt, inst); err != nil {
 		inst.errMsg = fmt.Sprintf("host module init failed: %v", err)
 		inst.closeInstance()
@@ -1076,6 +1104,7 @@ func (p *Provider) loadInstance(path string) *wasmInstance {
 		inst.closeInstance()
 		return inst
 	}
+	inst.compiled = compiled
 
 	modCfg := wazero.NewModuleConfig().
 		WithName(filepath.Base(path)).
@@ -1675,6 +1704,14 @@ func (inst *wasmInstance) stopTimers() {
 	inst.timersMu.Unlock()
 }
 
+func (inst *wasmInstance) releaseWasmCacheLocked() {
+	if inst.releaseCache != nil {
+		release := inst.releaseCache
+		inst.releaseCache = nil
+		release()
+	}
+}
+
 func (inst *wasmInstance) unloadRuntime() bool {
 	inst.stopTimers()
 	inst.closeAllWS()
@@ -1693,6 +1730,11 @@ func (inst *wasmInstance) unloadRuntime() bool {
 		_ = inst.rt.Close(context.Background())
 		inst.rt = nil
 	}
+	if inst.compiled != nil {
+		_ = inst.compiled.Close(context.Background())
+		inst.compiled = nil
+	}
+	inst.releaseWasmCacheLocked()
 	inst.mod = nil
 	inst.allocFn = nil
 	inst.freeFn = nil
@@ -1720,6 +1762,11 @@ func (inst *wasmInstance) closeInstance() {
 		_ = inst.rt.Close(context.Background())
 		inst.rt = nil
 	}
+	if inst.compiled != nil {
+		_ = inst.compiled.Close(context.Background())
+		inst.compiled = nil
+	}
+	inst.releaseWasmCacheLocked()
 	inst.mod = nil
 	inst.callMu.Unlock()
 }

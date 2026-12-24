@@ -439,7 +439,7 @@ func TestSettingsPluginInstallRunsOffUIThread(t *testing.T) {
 		statusMu.Unlock()
 	}
 
-	sdObj, _, sdCleanup := buildSDPluginSection(win, sdCtrl, nil, func(string) {}, syncAll, onStatus)
+	sdObj, _, sdCleanup := buildSDPluginSection(win, sdCtrl, nil, func(string) {}, syncAll, nil, onStatus)
 	t.Cleanup(sdCleanup)
 
 	installArchiveBtn := findUIButton(sdObj, "Install Archive")
@@ -488,7 +488,7 @@ func TestSettingsPluginInstallRunsOffUIThread(t *testing.T) {
 	}
 
 	// Verify Wasm local install runs off UI thread and folder Browse populates entry.
-	wasmObj, _, wasmCleanup := buildWasmPluginSection(win, wasmCtrl, nil, func(string) {}, syncAll, nil, onStatus)
+	wasmObj, _, wasmCleanup := buildWasmPluginSection(win, wasmCtrl, nil, func(string) {}, syncAll, nil, nil, onStatus)
 	t.Cleanup(wasmCleanup)
 
 	installWasmBtn := findUIButton(wasmObj, "Install Local .wasm")

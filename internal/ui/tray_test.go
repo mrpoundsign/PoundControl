@@ -11,6 +11,7 @@ import (
 
 	"github.com/mrpoundsign/PoundControl/assets"
 	"github.com/mrpoundsign/PoundControl/internal/app"
+	"github.com/mrpoundsign/PoundControl/internal/version"
 	"github.com/mrpoundsign/PoundControl/pkg/builtin/apps"
 	"github.com/mrpoundsign/PoundControl/pkg/builtin/core"
 	"github.com/mrpoundsign/PoundControl/pkg/deck"
@@ -59,12 +60,14 @@ func (w *fakeInterceptWindow) RequestFocus() {
 
 type fakeDesktopApp struct {
 	fyne.App
-	windows    []*fakeInterceptWindow
-	trayIcon   fyne.Resource
-	trayWindow fyne.Window
-	trayMenu   *fyne.Menu
-	runCount   int
-	quitCount  int
+	windows     []*fakeInterceptWindow
+	trayIcon    fyne.Resource
+	trayWindow  fyne.Window
+	trayMenu    *fyne.Menu
+	trayTooltip string
+	trayTapped  func()
+	runCount    int
+	quitCount   int
 }
 
 func (a *fakeDesktopApp) NewWindow(title string) fyne.Window {
@@ -106,7 +109,17 @@ func newTestDesktopStudioWithApps(t *testing.T) (*fakeDesktopApp, *fakeIntercept
 	drainUI()
 	baseApp := test.NewApp()
 	deskApp := &fakeDesktopApp{App: baseApp}
+	prevSetOnTapped := setSystemTrayOnTappedFunc
+	prevSetTooltip := setSystemTrayTooltipFunc
+	setSystemTrayOnTappedFunc = func(fn func()) {
+		deskApp.trayTapped = fn
+	}
+	setSystemTrayTooltipFunc = func(tip string) {
+		deskApp.trayTooltip = tip
+	}
 	t.Cleanup(func() {
+		setSystemTrayOnTappedFunc = prevSetOnTapped
+		setSystemTrayTooltipFunc = prevSetTooltip
 		drainUI()
 		baseApp.Quit()
 	})
@@ -190,6 +203,12 @@ func TestSetupSystemTrayRegistersMenuAndRestoresCloseIntercept(t *testing.T) {
 	}
 	if deskApp.trayMenu == nil {
 		t.Fatal("expected SetSystemTrayMenu to be called")
+	}
+	if deskApp.trayTooltip != version.AppName {
+		t.Fatalf("expected tray tooltip %q, got %q", version.AppName, deskApp.trayTooltip)
+	}
+	if deskApp.trayTapped == nil {
+		t.Fatal("expected tray left-click tap handler to be registered")
 	}
 
 	showItem := findTrayMenuItem(deskApp.trayMenu, "Show PoundControl")
@@ -404,6 +423,7 @@ func TestCloseToTrayDismissesActiveHotkeyCaptureAndResumesHotkeys(t *testing.T) 
 	})
 
 	mw.SelectSlot(deck.Coordinates{Row: 0, Col: 0})
+	expandAllCatalogCategories(mw)
 	test.Tap(mw.catalogButtons[apps.ActionHotkey])
 	drainUI()
 	if mw.inspector.hotkeyCaptureBtn == nil {
@@ -431,6 +451,7 @@ func TestCloseToTrayStopsActiveMultiActionTestRun(t *testing.T) {
 	mw.SetupSystemTray(assets.AppIcon)
 
 	mw.SelectSlot(deck.Coordinates{Row: 0, Col: 0})
+	expandAllCatalogCategories(mw)
 	test.Tap(mw.catalogButtons[core.ActionMultiAction])
 	drainUI()
 	mw.openSelectedMultiActionEditor()
@@ -505,7 +526,7 @@ func TestUnavailableSystemTrayFallsBackToVisibleStartupAndNormalClose(t *testing
 }
 
 func TestTrayHideAndRunMinimizedPauseShimmer(t *testing.T) {
-	_, win, eng, mw := newTestDesktopStudio(t)
+	deskApp, win, eng, mw := newTestDesktopStudio(t)
 	mw.SetupSystemTray(assets.AppIcon)
 
 	// Force an active tile on the surface to start shimmer.
@@ -537,10 +558,17 @@ func TestTrayHideAndRunMinimizedPauseShimmer(t *testing.T) {
 		t.Fatalf("expected shimmer to stay paused on ApplySnapshot while hidden (running=%v paused=%v)", mw.surface.shimmerRunning, mw.surface.paused)
 	}
 
-	// ShowAndFocus resumes shimmer.
-	mw.ShowAndFocus()
+	// ShowAndFocus via tray left-click resumes shimmer, shows, and focuses window.
+	if deskApp.trayTapped == nil {
+		t.Fatal("expected tray left-click handler")
+	}
+	deskApp.trayTapped()
+	drainUI()
 	if mw.surface.paused || !mw.surface.shimmerRunning {
-		t.Fatalf("expected shimmer resumed after ShowAndFocus (running=%v paused=%v)", mw.surface.shimmerRunning, mw.surface.paused)
+		t.Fatalf("expected shimmer resumed after tray left-click (running=%v paused=%v)", mw.surface.shimmerRunning, mw.surface.paused)
+	}
+	if win.showCount != 1 || win.focusCount != 1 {
+		t.Fatalf("expected tray left-click to show and focus window (show=%d focus=%d)", win.showCount, win.focusCount)
 	}
 
 	// RunMinimized pauses shimmer before running the event loop.
