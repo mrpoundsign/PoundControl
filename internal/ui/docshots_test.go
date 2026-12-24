@@ -608,10 +608,6 @@ func startMockCuratedCatalogServer(t *testing.T) (*httptest.Server, string) {
 	townCrierSVG := `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" rx="14" fill="#0F172A" stroke="#38BDF8" stroke-width="3"/><path fill="#38BDF8" d="M16 26h10l14-10v32L26 38H16V26zm28-4c4.4 3.2 4.4 16.8 0 20l-2.8-3.2c2.5-2.1 2.5-11.5 0-13.6L44 22z"/></svg>`
 	obsNotesSVG := `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" rx="14" fill="#1E293B" stroke="#34D399" stroke-width="3"/><circle cx="32" cy="32" r="14" fill="none" stroke="#34D399" stroke-width="4"/><circle cx="32" cy="32" r="5" fill="#34D399"/></svg>`
 
-	catPub, catPriv, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatalf("GenerateKey(iconpack) error = %v", err)
-	}
 	var srv *httptest.Server
 	mux := http.NewServeMux()
 	mux.HandleFunc("/icons/twitch.svg", func(w http.ResponseWriter, _ *http.Request) {
