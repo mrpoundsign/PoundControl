@@ -395,6 +395,24 @@ func TestSettingsGeneralTrayCheckboxesPersistPreferences(t *testing.T) {
 	if !mw.StartMinimizedToTray() {
 		t.Fatal("expected checking Start minimized to system tray to update preference")
 	}
+
+	allowLockedChk := findUICheck(mw.settingsTabs, "Allow actions while OS screen is locked")
+	if allowLockedChk == nil {
+		t.Fatal("expected Allow actions while OS screen is locked checkbox in Settings -> General")
+	}
+	if allowLockedChk.Checked {
+		t.Fatal("expected Allow actions while OS screen is locked checkbox to default to unchecked")
+	}
+	test.Tap(allowLockedChk)
+	drainUI()
+	if !mw.engine.AllowActionsWhileLocked() {
+		t.Fatal("expected checking Allow actions while OS screen is locked to update engine config")
+	}
+	test.Tap(allowLockedChk)
+	drainUI()
+	if mw.engine.AllowActionsWhileLocked() {
+		t.Fatal("expected unchecking Allow actions while OS screen is locked to update engine config")
+	}
 }
 
 func TestNonDesktopAppDoesNotHideToNonExistentTray(t *testing.T) {

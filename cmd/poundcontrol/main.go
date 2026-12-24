@@ -16,6 +16,7 @@ import (
 	"github.com/mrpoundsign/PoundControl/assets"
 	"github.com/mrpoundsign/PoundControl/internal/app"
 	"github.com/mrpoundsign/PoundControl/internal/hotkey"
+	"github.com/mrpoundsign/PoundControl/internal/screenlock"
 	"github.com/mrpoundsign/PoundControl/internal/singleinstance"
 	"github.com/mrpoundsign/PoundControl/internal/ui"
 	"github.com/mrpoundsign/PoundControl/internal/version"
@@ -118,6 +119,7 @@ func run(startMinimized bool) error {
 		return fail("initialize deck engine", err)
 	}
 	eng.SetSecretStore(secretStore)
+	eng.SetLockStateChecker(screenlock.IsLocked)
 	defer func() {
 		if closeErr := eng.Close(); closeErr != nil {
 			log.Printf("close engine: %v", closeErr)

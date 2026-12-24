@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"errors"
 	"maps"
 	"path/filepath"
 	"slices"
@@ -1706,4 +1707,214 @@ func TestUserIconPreservesPluginDefaultTitleWhenHideTitleSet(t *testing.T) {
 	if vis.Title != "" {
 		t.Fatalf("expected explicit HideTitle=true to hide title, got %q", vis.Title)
 	}
+}
+
+func TestEngineLockScreenActionGating(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "config.json")
+	store := deck.NewFileStore(cfgPath)
+
+	const (
+		keyAction  = "com.test.lockgate.key"
+		dialAction = "com.test.lockgate.dial"
+	)
+
+	prov := &lockGateTestProvider{}
+	eventCount := func() int {
+		prov.mu.Lock()
+		defer prov.mu.Unlock()
+		return len(prov.events)
+	}
+	resetEvents := func() {
+		prov.mu.Lock()
+		prov.events = nil
+		prov.mu.Unlock()
+	}
+
+	reg := plugin.NewRegistry()
+	if err := reg.RegisterProvider(core.New()); err != nil {
+		t.Fatalf("RegisterProvider(core) error = %v", err)
+	}
+	if err := reg.RegisterProvider(prov); err != nil {
+		t.Fatalf("RegisterProvider(toggleable) error = %v", err)
+	}
+	eng, err := NewEngine(store, reg)
+	if err != nil {
+		t.Fatalf("NewEngine() error = %v", err)
+	}
+
+	if eng.AllowActionsWhileLocked() {
+		t.Fatal("expected AllowActionsWhileLocked() to default to false")
+	}
+
+	c := deck.Coordinates{Row: 0, Col: 0}
+	if _, err := eng.AssignKeypadAction(c, keyAction); err != nil {
+		t.Fatalf("AssignKeypadAction(key) error = %v", err)
+	}
+	if _, err := eng.AssignDialAction(0, dialAction); err != nil {
+		t.Fatalf("AssignDialAction(dial) error = %v", err)
+	}
+	if _, err := eng.AddPage("Page 2"); err != nil {
+		t.Fatalf("AddPage() error = %v", err)
+	}
+	if err := eng.GoToPage(1); err != nil {
+		t.Fatalf("GoToPage(1) error = %v", err)
+	}
+	// Open a folder before locking so we can verify AutoBack still works while locked.
+	if err := eng.OpenFolder("locked-folder", "LockedFolder"); err != nil {
+		t.Fatalf("OpenFolder() error = %v", err)
+	}
+
+	var (
+		locked atomic.Bool
+		chkMu  sync.Mutex
+		chkErr error
+	)
+	locked.Store(true)
+	eng.SetLockStateChecker(func() (bool, error) {
+		chkMu.Lock()
+		e := chkErr
+		chkMu.Unlock()
+		if e != nil {
+			return false, e
+		}
+		return locked.Load(), nil
+	})
+
+	ctx := context.Background()
+
+	// AutoBack at (0,0) inside folder works while locked.
+	if err := eng.PressKey(ctx, deck.Coordinates{Row: 0, Col: 0}); err != nil {
+		t.Fatalf("expected AutoBack to succeed while locked, got %v", err)
+	}
+	if eng.Snapshot().InFolder {
+		t.Fatal("expected folder closed after AutoBack while locked")
+	}
+
+	// Viewport navigation works while locked.
+	if err := eng.ViewportNextPage("", true); err != nil {
+		t.Fatalf("ViewportNextPage while locked error = %v", err)
+	}
+	if err := eng.ViewportPrevPage("", true); err != nil {
+		t.Fatalf("ViewportPrevPage while locked error = %v", err)
+	}
+
+	resetEvents()
+
+	// All 5 action entry points must be blocked while locked and setting is false.
+	if err := eng.PressKey(ctx, c); !errors.Is(err, ErrScreenLocked) {
+		t.Fatalf("PressKey err = %v, want ErrScreenLocked", err)
+	}
+	if err := eng.ReleaseKey(ctx, c); !errors.Is(err, ErrScreenLocked) {
+		t.Fatalf("ReleaseKey err = %v, want ErrScreenLocked", err)
+	}
+	if err := eng.RotateDial(ctx, 0, 2); !errors.Is(err, ErrScreenLocked) {
+		t.Fatalf("RotateDial err = %v, want ErrScreenLocked", err)
+	}
+	if err := eng.PressDial(ctx, 0); !errors.Is(err, ErrScreenLocked) {
+		t.Fatalf("PressDial err = %v, want ErrScreenLocked", err)
+	}
+	if err := eng.TriggerAction(ctx, keyAction, nil); !errors.Is(err, ErrScreenLocked) {
+		t.Fatalf("TriggerAction err = %v, want ErrScreenLocked", err)
+	}
+	if got := eventCount(); got != 0 {
+		t.Fatalf("expected 0 dispatched events while locked, got %d", got)
+	}
+
+	// Fail-open when lock detector returns an error.
+	chkMu.Lock()
+	chkErr = errors.New("dbus unavailable")
+	chkMu.Unlock()
+	if err := eng.PressKey(ctx, c); err != nil {
+		t.Fatalf("expected fail-open PressKey on checker error, got %v", err)
+	}
+	if got := eventCount(); got != 1 {
+		t.Fatalf("expected 1 dispatched event on fail-open, got %d", got)
+	}
+	chkMu.Lock()
+	chkErr = nil
+	chkMu.Unlock()
+
+	// Enabling AllowActionsWhileLocked allows all 5 entry points while locked and persists to disk.
+	if err := eng.SetAllowActionsWhileLocked(true); err != nil {
+		t.Fatalf("SetAllowActionsWhileLocked(true) error = %v", err)
+	}
+	resetEvents()
+
+	if err := eng.PressKey(ctx, c); err != nil {
+		t.Fatalf("PressKey allowed err = %v", err)
+	}
+	if err := eng.ReleaseKey(ctx, c); err != nil {
+		t.Fatalf("ReleaseKey allowed err = %v", err)
+	}
+	if err := eng.RotateDial(ctx, 0, 1); err != nil {
+		t.Fatalf("RotateDial allowed err = %v", err)
+	}
+	if err := eng.PressDial(ctx, 0); err != nil {
+		t.Fatalf("PressDial allowed err = %v", err)
+	}
+	if err := eng.TriggerAction(ctx, keyAction, nil); err != nil {
+		t.Fatalf("TriggerAction allowed err = %v", err)
+	}
+	if got := eventCount(); got != 5 {
+		t.Fatalf("expected 5 dispatched events when allowed while locked, got %d", got)
+	}
+
+	_ = eng.Close()
+
+	// Verify persistence across reload.
+	reg2 := plugin.NewRegistry()
+	if err := reg2.RegisterProvider(core.New()); err != nil {
+		t.Fatalf("RegisterProvider(core) reload error = %v", err)
+	}
+	eng2, err := NewEngine(store, reg2)
+	if err != nil {
+		t.Fatalf("NewEngine() reload error = %v", err)
+	}
+	defer func() { _ = eng2.Close() }()
+	if !eng2.AllowActionsWhileLocked() {
+		t.Fatal("expected AllowActionsWhileLocked=true to persist across Engine reload")
+	}
+}
+
+type lockGateTestProvider struct {
+	mu     sync.Mutex
+	events []plugin.ActionEvent
+}
+
+func (p *lockGateTestProvider) Kind() plugin.ProviderKind { return plugin.ProviderBuiltin }
+func (p *lockGateTestProvider) Name() string              { return "Lock Gate Test" }
+func (p *lockGateTestProvider) BindHost(plugin.HostAPI)   {}
+func (p *lockGateTestProvider) Close() error              { return nil }
+func (p *lockGateTestProvider) Manifests() []plugin.Manifest {
+	return []plugin.Manifest{{
+		UUID:     "com.test.lockgate",
+		Name:     "Lock Gate Test",
+		Version:  "1.0.0",
+		Provider: plugin.ProviderBuiltin,
+		Actions: []plugin.ActionDescriptor{
+			{
+				UUID:        "com.test.lockgate.key",
+				PluginUUID:  "com.test.lockgate",
+				Name:        "Key",
+				Controllers: []deck.ControllerType{deck.ControllerKeypad},
+				Provider:    plugin.ProviderBuiltin,
+			},
+			{
+				UUID:        "com.test.lockgate.dial",
+				PluginUUID:  "com.test.lockgate",
+				Name:        "Dial",
+				Controllers: []deck.ControllerType{deck.ControllerEncoder},
+				Provider:    plugin.ProviderBuiltin,
+			},
+		},
+	}}
+}
+func (p *lockGateTestProvider) Actions() []plugin.ActionDescriptor {
+	return p.Manifests()[0].Actions
+}
+func (p *lockGateTestProvider) Dispatch(_ context.Context, ev plugin.ActionEvent) error {
+	p.mu.Lock()
+	p.events = append(p.events, ev)
+	p.mu.Unlock()
+	return nil
 }

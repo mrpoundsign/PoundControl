@@ -174,10 +174,30 @@ func buildSettingsTabsView(
 		}
 	}
 
+	allowWhileLockedCheck := widget.NewCheck("Allow actions while OS screen is locked", nil)
+	allowWhileLockedCheck.Checked = engine.AllowActionsWhileLocked()
+	allowWhileLockedCheck.OnChanged = func(checked bool) {
+		if err := engine.SetAllowActionsWhileLocked(checked); err != nil {
+			allowWhileLockedCheck.Checked = !checked
+			allowWhileLockedCheck.Refresh()
+			if onStatus != nil {
+				onStatus("Failed to save lock-screen setting: " + err.Error())
+			}
+			return
+		}
+		if onStatus != nil {
+			if checked {
+				onStatus("Actions while OS screen is locked enabled")
+			} else {
+				onStatus("Actions blocked while OS screen is locked")
+			}
+		}
+	}
+
 	trayCard := newCardSection(
-		"System Tray & Startup",
-		"Closing the window keeps hotkeys, plugins, and Web/Mobile Deck running in the background. Use the tray icon menu to quit (or pass --minimized on launch).",
-		container.NewVBox(keepInTrayCheck, startMinimizedCheck),
+		"System Tray, Startup & Security",
+		"Closing the window keeps hotkeys, plugins, and Web/Mobile Deck running in the background. Use the tray icon menu to quit (or pass --minimized on launch). Actions from hotkeys and Web/Mobile/Wear OS clients are blocked while the OS screen is locked unless enabled below.",
+		container.NewVBox(keepInTrayCheck, startMinimizedCheck, allowWhileLockedCheck),
 	)
 
 	paletteSection, generalCleanup := buildPaletteSettingsSection(win, engine, onStatus)

@@ -197,12 +197,13 @@ func (p *Profile) Clone() *Profile {
 
 // Config is the top-level persisted PoundControl configuration document.
 type Config struct {
-	SchemaVersion   int                       `json:"schemaVersion"`
-	ActiveProfileID string                    `json:"activeProfileId"`
-	Profiles        []*Profile                `json:"profiles"`
-	ColorPalette    []ColorSwatch             `json:"colorPalette"`
-	PluginSettings  map[string]map[string]any `json:"pluginSettings,omitempty"`
-	DisabledPlugins []string                  `json:"disabledPlugins,omitempty"`
+	SchemaVersion           int                       `json:"schemaVersion"`
+	ActiveProfileID         string                    `json:"activeProfileId"`
+	Profiles                []*Profile                `json:"profiles"`
+	ColorPalette            []ColorSwatch             `json:"colorPalette"`
+	PluginSettings          map[string]map[string]any `json:"pluginSettings,omitempty"`
+	DisabledPlugins         []string                  `json:"disabledPlugins,omitempty"`
+	AllowActionsWhileLocked bool                      `json:"allowActionsWhileLocked,omitempty"`
 }
 
 // NormalizeDisabledPlugins trims, deduplicates, and sorts disabled plugin UUIDs cleanly.
@@ -272,12 +273,13 @@ func (c *Config) Clone() *Config {
 		pluginSettings[pid] = cloneAnyMap(settings)
 	}
 	return &Config{
-		SchemaVersion:   c.SchemaVersion,
-		ActiveProfileID: c.ActiveProfileID,
-		Profiles:        profiles,
-		ColorPalette:    slices.Clone(c.ColorPalette),
-		PluginSettings:  pluginSettings,
-		DisabledPlugins: slices.Clone(c.DisabledPlugins),
+		SchemaVersion:           c.SchemaVersion,
+		ActiveProfileID:         c.ActiveProfileID,
+		Profiles:                profiles,
+		ColorPalette:            slices.Clone(c.ColorPalette),
+		PluginSettings:          pluginSettings,
+		DisabledPlugins:         slices.Clone(c.DisabledPlugins),
+		AllowActionsWhileLocked: c.AllowActionsWhileLocked,
 	}
 }
 
