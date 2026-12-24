@@ -2,6 +2,7 @@ package ui
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"errors"
@@ -1619,7 +1620,11 @@ func (mw *MainWindow) RefreshActionCatalog() {
 		name string
 	}
 	type catalogGroup struct {
+		pluginUUID   string
+		pluginName   string
+		provider     plugin.ProviderKind
 		category     string
+		displayName  string
 		pluginNames  []string
 		pluginUUIDs  map[string]struct{}
 		configurable []configurablePlugin
@@ -1631,16 +1636,35 @@ func (mw *MainWindow) RefreshActionCatalog() {
 	var groups []catalogGroup
 
 	for _, act := range actions {
+		if act.Hidden {
+			continue
+		}
 		cat := strings.TrimSpace(act.Category)
 		if cat == "" {
 			cat = "General"
 		}
-		idx, ok := groupIndex[cat]
+		groupKey := cat
+		if act.PluginUUID != "" {
+			groupKey = act.PluginUUID + "\x00" + cat
+		}
+		idx, ok := groupIndex[groupKey]
 		if !ok {
 			idx = len(groups)
-			groupIndex[cat] = idx
+			groupIndex[groupKey] = idx
+			prov := act.Provider
+			pName := ""
+			if m, hasM := manifestByUUID[act.PluginUUID]; hasM {
+				if prov == "" {
+					prov = m.Provider
+				}
+				pName = strings.TrimSpace(m.Name)
+			}
 			groups = append(groups, catalogGroup{
+				pluginUUID:  act.PluginUUID,
+				pluginName:  pName,
+				provider:    prov,
 				category:    cat,
+				displayName: cat,
 				pluginUUIDs: make(map[string]struct{}),
 			})
 		}
@@ -1670,6 +1694,83 @@ func (mw *MainWindow) RefreshActionCatalog() {
 		}
 	}
 
+	providerLabel := func(pk plugin.ProviderKind) string {
+		switch pk {
+		case plugin.ProviderBuiltin:
+			return "Built-in"
+		case plugin.ProviderWasm:
+			return "WASM"
+		case plugin.ProviderStreamDeck:
+			return "Stream Deck"
+		default:
+			return string(pk)
+		}
+	}
+	providerRank := func(pk plugin.ProviderKind) int {
+		switch pk {
+		case plugin.ProviderBuiltin:
+			return 0
+		case plugin.ProviderWasm:
+			return 1
+		case plugin.ProviderStreamDeck:
+			return 2
+		default:
+			return 3
+		}
+	}
+
+	catCount := make(map[string]int, len(groups))
+	catProvCount := make(map[string]int, len(groups))
+	for _, g := range groups {
+		lowCat := strings.ToLower(g.category)
+		catCount[lowCat]++
+		catProvCount[lowCat+"\x00"+string(g.provider)]++
+	}
+	labelCount := make(map[string]int, len(groups))
+	for i := range groups {
+		g := &groups[i]
+		lowCat := strings.ToLower(g.category)
+		if catCount[lowCat] > 1 {
+			provLbl := providerLabel(g.provider)
+			if catProvCount[lowCat+"\x00"+string(g.provider)] > 1 {
+				extra := g.pluginName
+				if extra == "" || strings.EqualFold(extra, g.category) {
+					extra = g.pluginUUID
+				}
+				switch {
+				case extra != "" && provLbl != "":
+					g.displayName = fmt.Sprintf("%s (%s • %s)", g.category, extra, provLbl)
+				case extra != "":
+					g.displayName = fmt.Sprintf("%s (%s)", g.category, extra)
+				case provLbl != "":
+					g.displayName = fmt.Sprintf("%s (%s)", g.category, provLbl)
+				}
+			} else if provLbl != "" {
+				g.displayName = fmt.Sprintf("%s (%s)", g.category, provLbl)
+			}
+		}
+		labelCount[strings.ToLower(g.displayName)]++
+	}
+	for i := range groups {
+		g := &groups[i]
+		if labelCount[strings.ToLower(g.displayName)] > 1 && g.pluginUUID != "" {
+			g.displayName = fmt.Sprintf("%s [%s]", g.displayName, g.pluginUUID)
+		}
+	}
+
+	slices.SortStableFunc(groups, func(a, b catalogGroup) int {
+		if !strings.EqualFold(a.category, b.category) {
+			return 0
+		}
+		if c := cmp.Compare(providerRank(a.provider), providerRank(b.provider)); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(strings.ToLower(a.displayName), strings.ToLower(b.displayName)); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.pluginUUID, b.pluginUUID)
+	})
+
 	query := ""
 	if mw.catalogSearch != nil {
 		query = strings.ToLower(strings.TrimSpace(mw.catalogSearch.Text))
@@ -1681,7 +1782,8 @@ func (mw *MainWindow) RefreshActionCatalog() {
 		if query == "" {
 			visibleActions = g.actions
 		} else {
-			catMatches := strings.Contains(strings.ToLower(g.category), query)
+			catMatches := strings.Contains(strings.ToLower(g.category), query) ||
+				strings.Contains(strings.ToLower(g.displayName), query)
 			if !catMatches {
 				for _, pn := range g.pluginNames {
 					if strings.Contains(strings.ToLower(pn), query) {
@@ -1710,23 +1812,24 @@ func (mw *MainWindow) RefreshActionCatalog() {
 		}
 
 		catName := g.category
-		collapsed := query == "" && !mw.catalogExpanded[catName]
+		displayName := g.displayName
+		collapsed := query == "" && !mw.catalogExpanded[displayName]
 		chevron := "▾"
 		if collapsed {
 			chevron = "▸"
 		}
-		headerLabel := fmt.Sprintf("%s %s (%d)", chevron, catName, len(visibleActions))
+		headerLabel := fmt.Sprintf("%s %s (%d)", chevron, displayName, len(visibleActions))
 		catIcon := mw.resolveCategoryIcon(catName, g.iconURI, visibleActions)
 		headerBtn := widget.NewButtonWithIcon(headerLabel, catIcon, func() {
 			if query != "" {
 				return
 			}
-			mw.catalogExpanded[catName] = !mw.catalogExpanded[catName]
+			mw.catalogExpanded[displayName] = !mw.catalogExpanded[displayName]
 			mw.RefreshActionCatalog()
 		})
 		headerBtn.Alignment = widget.ButtonAlignLeading
 		headerBtn.Importance = widget.LowImportance
-		mw.catalogGroupHeaders[catName] = headerBtn
+		mw.catalogGroupHeaders[displayName] = headerBtn
 		if len(g.configurable) > 0 {
 			cfgPlugins := g.configurable
 			var gearBtn *widget.Button
@@ -1751,7 +1854,7 @@ func (mw *MainWindow) RefreshActionCatalog() {
 				pop.ShowAtPosition(pos.Add(fyne.NewPos(0, gearBtn.Size().Height)))
 			})
 			gearBtn.Importance = widget.LowImportance
-			mw.catalogConfigButtons[catName] = gearBtn
+			mw.catalogConfigButtons[displayName] = gearBtn
 			items = append(items, container.NewBorder(nil, nil, nil, gearBtn, headerBtn))
 		} else {
 			items = append(items, headerBtn)

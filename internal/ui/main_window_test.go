@@ -2775,3 +2775,257 @@ func TestSchemaFormDynamicSelectSearchAndLabelValueRoundTrip(t *testing.T) {
 		t.Fatalf("expected reopened slot to display label 'Chat / Shoutout', got %q", reopened.Text)
 	}
 }
+
+func TestHiddenActionsOmittedFromCatalogButRenderAndDispatch(t *testing.T) {
+	eng, _, mw := newTestStudio(t)
+
+	const pluginUUID = "com.test.hidden"
+	const visibleUUID = pluginUUID + ".unified"
+	const hiddenUUID = pluginUUID + ".legacy"
+	prov := &fakeDynamicWasmProvider{
+		manifest: plugin.Manifest{
+			UUID:     pluginUUID,
+			Name:     "HiddenTest",
+			Version:  "1.0.0",
+			Provider: plugin.ProviderWasm,
+			Actions: []plugin.ActionDescriptor{
+				{
+					UUID:       visibleUUID,
+					PluginUUID: pluginUUID,
+					Name:       "Unified Plugin",
+					Category:   "HiddenTest",
+					Provider:   plugin.ProviderWasm,
+				},
+				{
+					UUID:       hiddenUUID,
+					PluginUUID: pluginUUID,
+					Name:       "Legacy Action",
+					Category:   "HiddenTest",
+					Hidden:     true,
+					Provider:   plugin.ProviderWasm,
+				},
+			},
+		},
+	}
+	if err := eng.Registry().RegisterProvider(prov); err != nil {
+		t.Fatalf("RegisterProvider() error = %v", err)
+	}
+
+	mw.RefreshActionCatalog()
+	expandAllCatalogCategories(mw)
+	if _, ok := mw.catalogButtons[visibleUUID]; !ok {
+		t.Fatalf("expected visible action %q in Action Catalog", visibleUUID)
+	}
+	if _, ok := mw.catalogButtons[hiddenUUID]; ok {
+		t.Fatalf("expected hidden action %q to be omitted from Action Catalog", hiddenUUID)
+	}
+
+	// Search must also omit hidden actions.
+	mw.catalogSearch.SetText("Legacy")
+	drainUI()
+	if _, ok := mw.catalogButtons[hiddenUUID]; ok {
+		t.Fatalf("expected hidden action %q to be omitted from catalog search", hiddenUUID)
+	}
+	mw.catalogSearch.SetText("")
+	drainUI()
+
+	// Hidden action remains resolvable in Registry and renders without MISSING PLUGIN.
+	if _, err := eng.AssignKeypadAction(deck.Coordinates{Row: 0, Col: 0}, hiddenUUID); err != nil {
+		t.Fatalf("AssignKeypadAction(hiddenUUID) error = %v", err)
+	}
+	slot := eng.Snapshot().Slots["0,0"]
+	if slot.Unavailable || slot.Visual.Subtitle == "MISSING PLUGIN" {
+		t.Fatalf("expected hidden action slot to remain available, got %+v", slot)
+	}
+}
+
+func TestSchemaFormVisibleWhenAndStaticFallback(t *testing.T) {
+	eng, _, mw := newTestStudio(t)
+
+	const wasmUUID = "com.test.wasm.conditional"
+	dynProv := &fakeDynamicWasmProvider{
+		manifest: plugin.Manifest{
+			UUID:     wasmUUID,
+			Name:     "Conditional Test",
+			Version:  "1.0.0",
+			Provider: plugin.ProviderWasm,
+			Actions: []plugin.ActionDescriptor{
+				{
+					UUID:       wasmUUID + ".plugin",
+					PluginUUID: wasmUUID,
+					Name:       "GoXLR",
+					Category:   "Conditional Test",
+					Provider:   plugin.ProviderWasm,
+					SettingsSchema: []plugin.SettingField{
+						{
+							Key:        "actionId",
+							Label:      "Action",
+							Type:       plugin.FieldSelect,
+							OptionsKey: "dyn.goxlr.actions",
+							Options: []plugin.SelectOption{
+								{Label: "Fader Mute", Value: "set_fader_mute"},
+								{Label: "Load Profile", Value: "load_profile"},
+								{Label: "Toggle FX", Value: "set_fx_enabled"},
+							},
+						},
+						{
+							Key:         "param.set_fader_mute.mode",
+							Label:       "Mute Mode",
+							Type:        plugin.FieldSelect,
+							Default:     "toggle",
+							Options:     []plugin.SelectOption{{Label: "Toggle", Value: "toggle"}, {Label: "Mute", Value: "MutedToAll"}},
+							VisibleWhen: &plugin.FieldCondition{Key: "actionId", Equals: "set_fader_mute"},
+						},
+						{
+							Key:         "param.load_profile.profile",
+							Label:       "Profile",
+							Type:        plugin.FieldText,
+							Default:     "Default",
+							VisibleWhen: &plugin.FieldCondition{Key: "actionId", Equals: "load_profile"},
+						},
+						{
+							Key:         "param.shared.note",
+							Label:       "Shared Note",
+							Type:        plugin.FieldText,
+							Default:     "hi",
+							VisibleWhen: &plugin.FieldCondition{Key: "actionId", In: []string{"set_fader_mute", "set_fx_enabled"}},
+						},
+					},
+				},
+			},
+		},
+		// Deliberately empty dynamic options to verify static Options fallback.
+		options: map[string][]plugin.SelectOption{},
+	}
+	if err := eng.Registry().RegisterProvider(dynProv); err != nil {
+		t.Fatalf("RegisterProvider() error = %v", err)
+	}
+	mw.RefreshActionCatalog()
+	expandAllCatalogCategories(mw)
+
+	mw.SelectSlot(deck.Coordinates{Row: 0, Col: 0})
+	test.Tap(mw.catalogButtons[wasmUUID+".plugin"])
+	drainUI()
+
+	actCtrl := mw.inspector.fields["actionId"].control.(*dynamicSelectControl)
+	if len(actCtrl.opts) != 3 {
+		t.Fatalf("expected static fallback options of length 3, got %+v", actCtrl.opts)
+	}
+
+	muteRow := mw.inspector.fields["param.set_fader_mute.mode"].rowBox
+	profRow := mw.inspector.fields["param.load_profile.profile"].rowBox
+	noteRow := mw.inspector.fields["param.shared.note"].rowBox
+
+	// Initially empty actionId: all conditional rows hidden.
+	if muteRow.Visible() || profRow.Visible() || noteRow.Visible() {
+		t.Fatalf("expected all conditional rows hidden when actionId is empty, got mute=%v prof=%v note=%v",
+			muteRow.Visible(), profRow.Visible(), noteRow.Visible())
+	}
+
+	// Selecting human label "Fader Mute" resolves to "set_fader_mute".
+	actEntry := mw.inspector.fields["actionId"].widget.(*widget.SelectEntry)
+	actEntry.SetText("Fader Mute")
+	drainUI()
+	if !muteRow.Visible() || profRow.Visible() || !noteRow.Visible() {
+		t.Fatalf("for Fader Mute expected mute=true prof=false note=true, got mute=%v prof=%v note=%v",
+			muteRow.Visible(), profRow.Visible(), noteRow.Visible())
+	}
+	gotSettings := mw.inspector.schemaForm.collectSettings()
+	if gotSettings["actionId"] != "set_fader_mute" {
+		t.Fatalf("expected collected actionId=set_fader_mute, got %v", gotSettings["actionId"])
+	}
+	if _, hasProf := gotSettings["param.load_profile.profile"]; hasProf {
+		t.Fatalf("expected hidden profile field omitted from collectSettings(), got %+v", gotSettings)
+	}
+	if _, hasMute := gotSettings["param.set_fader_mute.mode"]; !hasMute {
+		t.Fatalf("expected visible mute field present in collectSettings(), got %+v", gotSettings)
+	}
+
+	// Switching to "Load Profile" flips visibility and collected keys.
+	actEntry.SetText("Load Profile")
+	drainUI()
+	if muteRow.Visible() || !profRow.Visible() || noteRow.Visible() {
+		t.Fatalf("for Load Profile expected mute=false prof=true note=false, got mute=%v prof=%v note=%v",
+			muteRow.Visible(), profRow.Visible(), noteRow.Visible())
+	}
+	test.Tap(mw.inspector.saveBtn)
+	drainUI()
+	saved := eng.Snapshot().Slots["0,0"].Config.Settings
+	if saved["actionId"] != "load_profile" {
+		t.Fatalf("expected saved actionId=load_profile, got %+v", saved)
+	}
+	if saved["param.load_profile.profile"] != "Default" {
+		t.Fatalf("expected saved profile=Default, got %+v", saved)
+	}
+	if _, hasMute := saved["param.set_fader_mute.mode"]; hasMute {
+		t.Fatalf("expected hidden mute field excluded from saved settings, got %+v", saved)
+	}
+}
+
+func TestActionCatalogSeparatesPluginsSharingCategoryName(t *testing.T) {
+	eng, _, mw := newTestStudio(t)
+
+	wasmProv := &fakeDynamicWasmProvider{
+		manifest: plugin.Manifest{
+			UUID:     "com.test.towncrier.wasm",
+			Name:     "TownCrier & Plugins",
+			Version:  "1.0.0",
+			Provider: plugin.ProviderWasm,
+			Actions: []plugin.ActionDescriptor{
+				{
+					UUID:       "com.test.towncrier.wasm.bot_action",
+					PluginUUID: "com.test.towncrier.wasm",
+					Name:       "Run Bot Action",
+					Category:   "TownCrier",
+					Provider:   plugin.ProviderWasm,
+				},
+			},
+		},
+	}
+	sdProv := &fakeDynamicWasmProvider{
+		manifest: plugin.Manifest{
+			UUID:     "com.test.towncrier.sd",
+			Name:     "TownCrier",
+			Version:  "1.0.0",
+			Provider: plugin.ProviderStreamDeck,
+			Actions: []plugin.ActionDescriptor{
+				{
+					UUID:       "com.test.towncrier.sd.action",
+					PluginUUID: "com.test.towncrier.sd",
+					Name:       "Run Bot / Plugin Action",
+					Category:   "TownCrier",
+					Provider:   plugin.ProviderStreamDeck,
+				},
+			},
+		},
+	}
+	if err := eng.Registry().RegisterProvider(wasmProv); err != nil {
+		t.Fatalf("RegisterProvider(wasm) error = %v", err)
+	}
+	if err := eng.Registry().RegisterProvider(sdProv); err != nil {
+		t.Fatalf("RegisterProvider(sd) error = %v", err)
+	}
+
+	mw.RefreshActionCatalog()
+	const wasmHdrKey = "TownCrier (WASM)"
+	const sdHdrKey = "TownCrier (Stream Deck)"
+	if _, ok := mw.catalogGroupHeaders[wasmHdrKey]; !ok {
+		t.Fatalf("expected separate group header %q, got %v", wasmHdrKey, mw.catalogGroupHeaders)
+	}
+	if _, ok := mw.catalogGroupHeaders[sdHdrKey]; !ok {
+		t.Fatalf("expected separate group header %q, got %v", sdHdrKey, mw.catalogGroupHeaders)
+	}
+	if _, merged := mw.catalogGroupHeaders["TownCrier"]; merged {
+		t.Fatalf("expected plugins sharing category name not to be merged under 'TownCrier'")
+	}
+
+	// Expanding one group leaves the sibling group collapsed and shows only its own action.
+	test.Tap(mw.catalogGroupHeaders[wasmHdrKey])
+	drainUI()
+	if _, ok := mw.catalogButtons["com.test.towncrier.wasm.bot_action"]; !ok {
+		t.Fatalf("expected WASM action visible after expanding %q", wasmHdrKey)
+	}
+	if _, ok := mw.catalogButtons["com.test.towncrier.sd.action"]; ok {
+		t.Fatalf("expected Stream Deck action to stay hidden while %q is collapsed", sdHdrKey)
+	}
+}
