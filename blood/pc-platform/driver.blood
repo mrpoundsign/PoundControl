@@ -1,0 +1,283 @@
+namespace pc_platform
+
+// Cross-platform app/script launch, URL open, hotkey/text synthesis, and media controls.
+// Mirrors pkg/builtin/apps/driver*.go.
+
+@derive(Eq, Show)
+pub struct ExecRequest {
+    pub command: str
+    pub args: Vec<str>
+    pub working_dir: str
+    pub detached: bool
+    pub hide_window: bool
+}
+
+@derive(Eq, Show)
+pub struct DriverError {
+    pub message: str
+}
+
+// Validates that a URL uses an allowed safe scheme (http:// or https://).
+pub fn is_safe_http_url(url: str) -> bool {
+    let lower = ascii_lower_str(url.trim())
+    lower.starts_with("http://") || lower.starts_with("https://")
+}
+
+// Formats a command + arguments as a Windows-safe CreateProcessW command line string.
+pub fn format_windows_cmdline(command: str, args: [str]) -> str {
+    let parts: Vec<str> = []
+    parts.push(quote_win_arg(command))
+    for a in args {
+        parts.push(quote_win_arg(a))
+    }
+    std.text.join(parts, " ")
+}
+
+fn quote_win_arg(s: str) -> str {
+    if (!s.is_empty() && !s.contains(" ") && !s.contains("\t") && !s.contains("\"")) {
+        return s.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(s.len() + 4)
+    out.push_byte('"')
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if (b == '"') {
+            out.push_byte('\\')
+        }
+        out.push_byte(b)
+    }
+    out.push_byte('"')
+    out.to_str() ?? s.clone()
+}
+
+// Builds the Linux media control command argv for a MediaCommand.
+pub fn linux_media_command_argv(cmd: MediaCommand) -> (str, Vec<str>) {
+    match (cmd) {
+        .PlayPause => ("playerctl", ["play-pause"])
+        .Next => ("playerctl", ["next"])
+        .Prev => ("playerctl", ["previous"])
+        .Stop => ("playerctl", ["stop"])
+        .VolumeUp => ("wpctl", ["set-volume", "@DEFAULT_AUDIO_SINK@", "5%+"])
+        .VolumeDown => ("wpctl", ["set-volume", "@DEFAULT_AUDIO_SINK@", "5%-"])
+        .VolumeMute => ("wpctl", ["set-mute", "@DEFAULT_AUDIO_SINK@", "toggle"])
+    }
+}
+
+pub fn open_url(url: str) needs { PlatformDriverSys, std.sys.Process } fails { DriverError } {
+    let trimmed = url.trim()
+    if (trimmed.is_empty()) {
+        fail DriverError { message: "URL cannot be empty" }
+    }
+    let ub = std.bytes.of_str(trimmed)
+    let r = PlatformDriverSys.open_url(ub.view_of(), ub.len().to_i32())
+    if (r == 1) {
+        return
+    }
+    if (r == -2) {
+        // Linux fallback via xdg-open (argv-safe, no shell interpolation).
+        let cmd = std.sys.command("xdg-open")
+        cmd.args = [trimmed.clone()]
+        let _ = std.sys.Process.run(cmd) catch {
+            std.sys.IoError { .. } => fail DriverError { message: "xdg-open failed: I/O error" }
+            std.sys.Nonzero { .. } => fail DriverError { message: "xdg-open exited nonzero" }
+        }
+        return
+    }
+    fail DriverError { message: "failed to open URL '${trimmed}'" }
+}
+
+pub fn send_hotkey(ch: Chord) needs { PlatformDriverSys, std.sys.Process } fails { DriverError } {
+    let r = PlatformDriverSys.send_hotkey(
+        if (ch.ctrl) { 1 } else { 0 },
+        if (ch.shift) { 1 } else { 0 },
+        if (ch.alt) { 1 } else { 0 },
+        if (ch.win) { 1 } else { 0 },
+        ch.win_vk,
+        if (ch.win_ext) { 1 } else { 0 },
+    )
+    if (r == 1) {
+        return
+    }
+    if (r == -2) {
+        let spec = ch.to_xdotool()
+        let cmd = std.sys.command("xdotool")
+        cmd.args = ["key", "--clearmodifiers", spec]
+        let _ = std.sys.Process.run(cmd) catch {
+            std.sys.IoError { .. } => fail DriverError { message: "xdotool key failed: I/O error" }
+            std.sys.Nonzero { .. } => fail DriverError { message: "xdotool key exited nonzero" }
+        }
+        return
+    }
+    fail DriverError { message: "SendInput failed for hotkey '${ch.format()}'" }
+}
+
+pub fn type_text(text: str) needs { PlatformDriverSys, std.sys.Process } fails { DriverError } {
+    if (text.is_empty()) {
+        return
+    }
+    let tb = std.bytes.of_str(text)
+    let r = PlatformDriverSys.type_text(tb.view_of(), tb.len().to_i32())
+    if (r == 1) {
+        return
+    }
+    if (r == -2) {
+        let cmd = std.sys.command("xdotool")
+        cmd.args = ["type", "--clearmodifiers", "--delay", "0", text.clone()]
+        let _ = std.sys.Process.run(cmd) catch {
+            std.sys.IoError { .. } => fail DriverError { message: "xdotool type failed: I/O error" }
+            std.sys.Nonzero { .. } => fail DriverError { message: "xdotool type exited nonzero" }
+        }
+        return
+    }
+    fail DriverError { message: "failed to synthesize text input" }
+}
+
+pub fn send_media(cmd: MediaCommand) needs { PlatformDriverSys, std.sys.Process } fails { DriverError } {
+    let r = PlatformDriverSys.send_media(cmd.to_id())
+    if (r == 1) {
+        return
+    }
+    if (r == -2) {
+        let (prog, argv) = linux_media_command_argv(cmd)
+        let c = std.sys.command(prog)
+        c.args = argv
+        let _ = std.sys.Process.run(c) catch {
+            std.sys.IoError { .. } => fail DriverError { message: "media command ${prog} failed: I/O error" }
+            std.sys.Nonzero { .. } => fail DriverError { message: "media command ${prog} exited nonzero" }
+        }
+        return
+    }
+    fail DriverError { message: "failed to send media command '${cmd.to_wire()}'" }
+}
+
+pub fn clipboard_set(text: str) -> bool needs { PlatformDriverSys } {
+    let tb = std.bytes.of_str(text)
+    PlatformDriverSys.clipboard_set(tb.view_of(), tb.len().to_i32()) == 1
+}
+
+/// Parse newline-delimited `name\tip[\tprimary]\n` records returned by `pc_platform_list_lan_ipv4`.
+pub fn parse_lan_ipv4_entries(raw: str) -> Vec<(str, str, bool)> {
+    let out: Vec<(str, str, bool)> = []
+    let lines = raw.split("\n")
+    for line in lines {
+        let trimmed = line.trim()
+        if (trimmed.is_empty()) { continue }
+        let parts = trimmed.split("\t")
+        if (parts.len() < 2u64) { continue }
+        let name = parts[0u64].trim()
+        let ip = parts[1u64].trim()
+        if (ip.is_empty()) { continue }
+        let is_primary = parts.len() >= 3u64 && parts[2u64].trim() == "1"
+        out.push((if (name.is_empty()) { "LAN" } else { name }, ip, is_primary))
+    }
+    out
+}
+
+/// Parse newline-delimited `name\tip[\tprimary]\n` records as `(name, ip)` pairs.
+pub fn parse_lan_ipv4_lines(raw: str) -> Vec<(str, str)> {
+    let entries = parse_lan_ipv4_entries(raw)
+    let out: Vec<(str, str)> = []
+    for (name, ip, _is_primary) in move entries {
+        out.push((move name, move ip))
+    }
+    out
+}
+
+/// Enumerate active, non-loopback, non-link-local IPv4 LAN interfaces as `(name, ip, is_primary)`.
+pub fn list_lan_ipv4_entries() -> Vec<(str, str, bool)> needs { PlatformDriverSys } {
+    let b: buf<u8> = std.buf.filled<u8>(4096u64, 0u8)
+    let n = {
+        let s: [u8] = std.buf.slice_mut<u8>(mut b, 0u64, 4096u64)
+        PlatformDriverSys.list_lan_ipv4(mut s, 4096)
+    }
+    if (n <= 0) {
+        return []
+    }
+    let raw_res: Result<str, std.Malformed> = {
+        let v: [u8] = std.buf.slice<u8>(b, 0u64, 4096u64)
+        try { .Ok(decode_utf8_prefix(v, n)?) } catch { err => .Err(err) }
+    }
+    let .Ok(raw) = raw_res else {
+        return []
+    }
+    parse_lan_ipv4_entries(raw)
+}
+
+/// Enumerate active, non-loopback, non-link-local IPv4 LAN interfaces as `(name, ip)` pairs.
+pub fn list_lan_ipv4_interfaces() -> Vec<(str, str)> needs { PlatformDriverSys } {
+    let entries = list_lan_ipv4_entries()
+    let out: Vec<(str, str)> = []
+    for (name, ip, _is_primary) in move entries {
+        out.push((move name, move ip))
+    }
+    out
+}
+
+/// Redirect stderr to `path` on Windows GUI subsystem launches (no-op when console attached or on POSIX).
+pub fn redirect_gui_stderr_to(path: str) -> bool needs { PlatformDriverSys } {
+    let trimmed = path.trim()
+    if (trimmed.is_empty()) { return false }
+    let pb = std.bytes.of_str(trimmed)
+    PlatformDriverSys.redirect_gui_stderr(pb.view_of(), pb.len().to_i32()) == 1
+}
+
+/// Alpha-blend anti-aliased text onto an RGBA8 pixel buffer using native OS GDI font rendering (no-op on POSIX).
+pub fn draw_text_rgba(
+    mut rgba: [u8],
+    w: i32,
+    h: i32,
+    text: str,
+    x: f32,
+    y: f32,
+    font_px: f32,
+    bold: bool,
+    r: u8,
+    g: u8,
+    b: u8,
+    a: u8,
+    anchor: i32,
+) -> bool needs { PlatformDriverSys } {
+    if (text.is_empty() || w <= 0 || h <= 0) { return false }
+    let tb = std.bytes.of_str(text)
+    PlatformDriverSys.draw_text_rgba(
+        mut rgba, w, h,
+        tb.view_of(), tb.len().to_i32(),
+        x, y, font_px, if (bold) { 1 } else { 0 },
+        r, g, b, a, anchor,
+    ) == 1
+}
+
+pub fn spawn_app(req: ExecRequest) needs { PlatformDriverSys, std.sys.Process } fails { DriverError } {
+    let cmd = req.command.trim()
+    if (cmd.is_empty()) {
+        fail DriverError { message: "command cannot be empty" }
+    }
+    let cmdline = format_windows_cmdline(cmd, req.args.view_of())
+    let cb = std.bytes.of_str(cmdline)
+    let cwdb = std.bytes.of_str(req.working_dir.trim())
+    let r = PlatformDriverSys.spawn(
+        cb.view_of(), cb.len().to_i32(),
+        cwdb.view_of(), cwdb.len().to_i32(),
+        if (req.hide_window) { 1 } else { 0 },
+    )
+    if (r == 1) {
+        return
+    }
+    if (r == -2) {
+        let c = std.sys.command(cmd)
+        let argv: Vec<str> = []
+        for a in req.args.view_of() {
+            argv.push(a.clone())
+        }
+        c.args = argv
+        if (!req.working_dir.trim().is_empty()) {
+            c.cwd = req.working_dir.trim()
+        }
+        let _ = std.sys.Process.run(c) catch {
+            std.sys.IoError { .. } => fail DriverError { message: "spawn ${cmd} failed: I/O error" }
+            std.sys.Nonzero { .. } => fail DriverError { message: "spawn ${cmd} exited nonzero" }
+        }
+        return
+    }
+    fail DriverError { message: "failed to launch '${cmd}'" }
+}

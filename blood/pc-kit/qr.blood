@@ -1,0 +1,534 @@
+namespace pc_kit
+
+// Pure-Blood QR Code encoder (ISO/IEC 18004, Versions 1–6, Byte mode, ECC Level L)
+// and crisp banded ui.canvas renderer for WebDeck LAN pairing.
+//
+// Capacities (Byte mode, ECC Level L):
+//   V1 (21x21): 17 bytes    V4 (33x33): 78 bytes
+//   V2 (25x25): 32 bytes    V5 (37x37): 106 bytes
+//   V3 (29x29): 53 bytes    V6 (41x41): 134 bytes
+
+pub struct QrMatrix {
+    pub version: u64
+    pub size: u64
+    pub modules: Vec<bool>
+}
+
+pub fn QrMatrix.empty() -> QrMatrix {
+    QrMatrix { version: 0u64, size: 0u64, modules: [] }
+}
+
+pub fn QrMatrix.new(version: u64, size: u64) -> QrMatrix {
+    QrMatrix {
+        version
+        size
+        modules: Vec.filled<bool>(size * size, false)
+    }
+}
+
+pub fn QrMatrix.get(m: QrMatrix, row: u64, col: u64) -> bool {
+    if (row >= m.size || col >= m.size) { return false }
+    m.modules[row * m.size + col]
+}
+
+pub fn QrMatrix.set(mut m: QrMatrix, row: u64, col: u64, dark: bool) {
+    if (row >= m.size || col >= m.size) { return }
+    m.modules[row * m.size + col] = dark
+}
+
+pub fn QrMatrix.dark_count(m: QrMatrix) -> u64 {
+    let count: u64 = 0
+    for i in 0..m.modules.len() {
+        if (m.modules[i]) { count += 1u64 }
+    }
+    count
+}
+
+struct QrSpec {
+    version: u64
+    size: u64
+    data_bytes: u64
+    ec_per_block: u64
+    blocks: u64
+}
+
+fn qr_spec_for_len(byte_len: u64) -> Option<QrSpec> {
+    // Byte mode header: 4-bit mode (0100) + 8-bit length + 8*N data + terminator <= data_bytes * 8.
+    // Max payload bytes for V1..V6 (ECC L): 17, 32, 53, 78, 106, 134.
+    if (byte_len <= 17u64) {
+        .Some(QrSpec { version: 1u64, size: 21u64, data_bytes: 19u64, ec_per_block: 7u64, blocks: 1u64 })
+    } else if (byte_len <= 32u64) {
+        .Some(QrSpec { version: 2u64, size: 25u64, data_bytes: 34u64, ec_per_block: 10u64, blocks: 1u64 })
+    } else if (byte_len <= 53u64) {
+        .Some(QrSpec { version: 3u64, size: 29u64, data_bytes: 55u64, ec_per_block: 15u64, blocks: 1u64 })
+    } else if (byte_len <= 78u64) {
+        .Some(QrSpec { version: 4u64, size: 33u64, data_bytes: 80u64, ec_per_block: 20u64, blocks: 1u64 })
+    } else if (byte_len <= 106u64) {
+        .Some(QrSpec { version: 5u64, size: 37u64, data_bytes: 108u64, ec_per_block: 26u64, blocks: 1u64 })
+    } else if (byte_len <= 134u64) {
+        .Some(QrSpec { version: 6u64, size: 41u64, data_bytes: 136u64, ec_per_block: 18u64, blocks: 2u64 })
+    } else {
+        .None
+    }
+}
+
+// GF(256) multiplication with QR primitive polynomial 0x11D.
+fn gf_mul(a: u8, b: u8) -> u8 {
+    let x = a.to_u64()
+    let y = b.to_u64()
+    let r: u64 = 0
+    for _ in 0..8u64 {
+        if ((y & 1u64) != 0u64) {
+            r = r ^ x
+        }
+        let hi = (x & 0x80u64) != 0u64
+        x = (x << 1) & 0xFFu64
+        if (hi) {
+            x = x ^ 0x1Du64
+        }
+        y = y >> 1
+    }
+    r.to_u8()
+}
+
+// Computes Reed-Solomon generator polynomial coefficients of degree `deg`.
+fn rs_generator(deg: u64) -> Vec<u8> {
+    let poly: Vec<u8> = [1u8]
+    let root: u8 = 1u8
+    for _ in 0..deg {
+        let next = Vec.filled<u8>(poly.len() + 1u64, 0u8)
+        for j in 0..poly.len() {
+            next[j] = next[j] ^ poly[j]
+            next[j + 1u64] = next[j + 1u64] ^ gf_mul(poly[j], root)
+        }
+        poly = next
+        root = gf_mul(root, 2u8)
+    }
+    poly
+}
+
+// Computes `ec_len` Reed-Solomon error correction bytes for `data`.
+fn rs_remainder(data: [u8], ec_len: u64) -> Vec<u8> {
+    let gen = rs_generator(ec_len)
+    let rem = Vec.filled<u8>(ec_len, 0u8)
+    for i in 0..data.len() {
+        let factor = data[i] ^ rem[0u64]
+        for j in 0..(ec_len - 1u64) {
+            rem[j] = rem[j + 1u64] ^ gf_mul(gen[j + 1u64], factor)
+        }
+        rem[ec_len - 1u64] = gf_mul(gen[ec_len], factor)
+    }
+    rem
+}
+
+fn push_bits(mut bits: Vec<bool>, val: u64, count: u64) {
+    for i in 0..count {
+        let shift = count - 1u64 - i
+        bits.push(((val >> shift) & 1u64) != 0u64)
+    }
+}
+
+fn build_codewords(payload: [u8], spec: QrSpec) -> Vec<u8> {
+    let bits: Vec<bool> = Vec.with_capacity<bool>(spec.data_bytes * 8u64)
+    // Mode indicator: Byte = 0100
+    push_bits(mut bits, 0x4u64, 4u64)
+    // Character count (8 bits for Versions 1–9 Byte mode)
+    push_bits(mut bits, payload.len(), 8u64)
+    // Payload bytes
+    for i in 0..payload.len() {
+        push_bits(mut bits, payload[i].to_u64(), 8u64)
+    }
+    let total_bits = spec.data_bytes * 8u64
+    let term_len = std.num.min<u64>(4u64, total_bits - bits.len())
+    for _ in 0..term_len {
+        bits.push(false)
+    }
+    while ((bits.len() % 8u64) != 0u64) {
+        bits.push(false)
+    }
+    let data: Vec<u8> = Vec.with_capacity<u8>(spec.data_bytes)
+    let bi: u64 = 0
+    while (bi < bits.len() && data.len() < spec.data_bytes) {
+        let byte_val: u64 = 0
+        for k in 0..8u64 {
+            byte_val = byte_val << 1
+            if (bits[bi + k]) { byte_val = byte_val | 1u64 }
+        }
+        data.push(byte_val.to_u8())
+        bi += 8u64
+    }
+    // Pad codewords alternating 0xEC, 0x11
+    let pad_idx: u64 = 0
+    while (data.len() < spec.data_bytes) {
+        data.push(if ((pad_idx % 2u64) == 0u64) { 0xECu8 } else { 0x11u8 })
+        pad_idx += 1u64
+    }
+
+    // Split into blocks (all supported V1-V6 ECC L have equal-sized blocks),
+    // compute RS ECC per block, and interleave data + ECC.
+    let block_len = spec.data_bytes / spec.blocks
+    let blocks_data: Vec<Vec<u8>> = []
+    let blocks_ec: Vec<Vec<u8>> = []
+    for blk in 0..spec.blocks {
+        let start = blk * block_len
+        let bdata = data.slice(start, start + block_len)
+        let bec = rs_remainder(bdata.view_of(), spec.ec_per_block)
+        blocks_data.push(move bdata)
+        blocks_ec.push(move bec)
+    }
+    let out: Vec<u8> = Vec.with_capacity<u8>(spec.data_bytes + spec.blocks * spec.ec_per_block)
+    for idx in 0..block_len {
+        for blk in 0..spec.blocks {
+            out.push(blocks_data[blk][idx])
+        }
+    }
+    for idx in 0..spec.ec_per_block {
+        for blk in 0..spec.blocks {
+            out.push(blocks_ec[blk][idx])
+        }
+    }
+    out
+}
+
+fn set_func_mod(mut m: QrMatrix, mut is_func: Vec<bool>, row: u64, col: u64, dark: bool) {
+    if (row >= m.size || col >= m.size) { return }
+    m.set(row, col, dark)
+    is_func[row * m.size + col] = true
+}
+
+fn draw_finder(mut m: QrMatrix, mut is_func: Vec<bool>, top: u64, left: u64) {
+    for r in 0..7u64 {
+        for c in 0..7u64 {
+            let outer = r == 0u64 || r == 6u64 || c == 0u64 || c == 6u64
+            let inner = r >= 2u64 && r <= 4u64 && c >= 2u64 && c <= 4u64
+            set_func_mod(mut m, mut is_func, top + r, left + c, outer || inner)
+        }
+    }
+}
+
+fn draw_finder_separators(mut m: QrMatrix, mut is_func: Vec<bool>) {
+    let sz = m.size
+    for i in 0..8u64 {
+        // Top-left separator
+        set_func_mod(mut m, mut is_func, 7u64, i, false)
+        set_func_mod(mut m, mut is_func, i, 7u64, false)
+        // Top-right separator
+        set_func_mod(mut m, mut is_func, 7u64, sz - 8u64 + i, false)
+        set_func_mod(mut m, mut is_func, i, sz - 8u64, false)
+        // Bottom-left separator
+        set_func_mod(mut m, mut is_func, sz - 8u64, i, false)
+        set_func_mod(mut m, mut is_func, sz - 8u64 + i, 7u64, false)
+    }
+}
+
+fn alignment_center(version: u64) -> Option<u64> {
+    if (version == 2u64) { .Some(18u64) }
+    else if (version == 3u64) { .Some(22u64) }
+    else if (version == 4u64) { .Some(26u64) }
+    else if (version == 5u64) { .Some(30u64) }
+    else if (version == 6u64) { .Some(34u64) }
+    else { .None }
+}
+
+fn draw_alignment(mut m: QrMatrix, mut is_func: Vec<bool>, cr: u64, cc: u64) {
+    for dr in 0..5u64 {
+        for dc in 0..5u64 {
+            let r = cr + dr - 2u64
+            let c = cc + dc - 2u64
+            let outer = dr == 0u64 || dr == 4u64 || dc == 0u64 || dc == 4u64
+            let center = dr == 2u64 && dc == 2u64
+            set_func_mod(mut m, mut is_func, r, c, outer || center)
+        }
+    }
+}
+
+// Compute 15-bit BCH(15,5) format info with ECC Level L (bits = 01) and mask (0..7).
+fn format_bits_l(mask: u64) -> u64 {
+    let data = (1u64 << 3) | (mask & 7u64)
+    let rem = data << 10
+    for i in 0..5u64 {
+        let bit = 14u64 - i
+        if (((rem >> bit) & 1u64) != 0u64) {
+            rem = rem ^ (0x537u64 << (bit - 10u64))
+        }
+    }
+    ((data << 10) | rem) ^ 0x5412u64
+}
+
+fn draw_format_bits(mut m: QrMatrix, mut is_func: Vec<bool>, mask: u64) {
+    let sz = m.size
+    let bits = format_bits_l(mask)
+    // First copy (around top-left finder)
+    for i in 0..6u64 {
+        set_func_mod(mut m, mut is_func, 8u64, i, ((bits >> i) & 1u64) != 0u64)
+    }
+    set_func_mod(mut m, mut is_func, 8u64, 7u64, ((bits >> 6u64) & 1u64) != 0u64)
+    set_func_mod(mut m, mut is_func, 8u64, 8u64, ((bits >> 7u64) & 1u64) != 0u64)
+    set_func_mod(mut m, mut is_func, 7u64, 8u64, ((bits >> 8u64) & 1u64) != 0u64)
+    for i in 9..15u64 {
+        set_func_mod(mut m, mut is_func, 14u64 - i, 8u64, ((bits >> i) & 1u64) != 0u64)
+    }
+    // Second copy (top-right and bottom-left)
+    for i in 0..8u64 {
+        set_func_mod(mut m, mut is_func, 8u64, sz - 1u64 - i, ((bits >> i) & 1u64) != 0u64)
+    }
+    for i in 8..15u64 {
+        set_func_mod(mut m, mut is_func, sz - 15u64 + i, 8u64, ((bits >> i) & 1u64) != 0u64)
+    }
+    // Fixed dark module
+    set_func_mod(mut m, mut is_func, sz - 8u64, 8u64, true)
+}
+
+fn draw_function_patterns(mut m: QrMatrix, mut is_func: Vec<bool>) {
+    let sz = m.size
+    // Timing patterns
+    for i in 0..sz {
+        let dark = (i % 2u64) == 0u64
+        set_func_mod(mut m, mut is_func, 6u64, i, dark)
+        set_func_mod(mut m, mut is_func, i, 6u64, dark)
+    }
+    draw_finder_separators(mut m, mut is_func)
+    draw_finder(mut m, mut is_func, 0u64, 0u64)
+    draw_finder(mut m, mut is_func, 0u64, sz - 7u64)
+    draw_finder(mut m, mut is_func, sz - 7u64, 0u64)
+    if (alignment_center(m.version) is .Some(ac)) {
+        draw_alignment(mut m, mut is_func, ac, ac)
+    }
+    // Reserve format areas with placeholder mask 0
+    draw_format_bits(mut m, mut is_func, 0u64)
+}
+
+fn place_data_codewords(mut m: QrMatrix, is_func: [bool], codewords: [u8]) {
+    let sz = m.size
+    let total_bits = codewords.len() * 8u64
+    let bit_idx: u64 = 0
+    let right_col = sz - 1u64
+    let upward = true
+    loop {
+        if (right_col == 6u64) {
+            if (right_col == 0u64) { break }
+            right_col -= 1u64
+        }
+        for step in 0..sz {
+            let row = if (upward) { sz - 1u64 - step } else { step }
+            for dx in 0..2u64 {
+                let col = right_col - dx
+                if (!is_func[row * sz + col]) {
+                    let dark = false
+                    if (bit_idx < total_bits) {
+                        let cw = codewords[bit_idx >> 3].to_u64()
+                        let shift = 7u64 - (bit_idx & 7u64)
+                        dark = ((cw >> shift) & 1u64) != 0u64
+                        bit_idx += 1u64
+                    }
+                    m.set(row, col, dark)
+                }
+            }
+        }
+        upward = !upward
+        if (right_col < 2u64) { break }
+        right_col -= 2u64
+    }
+}
+
+fn mask_bit(mask: u64, r: u64, c: u64) -> bool {
+    match (mask) {
+        0u64 => ((r + c) % 2u64) == 0u64
+        1u64 => (r % 2u64) == 0u64
+        2u64 => (c % 3u64) == 0u64
+        3u64 => ((r + c) % 3u64) == 0u64
+        4u64 => (((r / 2u64) + (c / 3u64)) % 2u64) == 0u64
+        5u64 => (((r * c) % 2u64) + ((r * c) % 3u64)) == 0u64
+        6u64 => ((((r * c) % 2u64) + ((r * c) % 3u64)) % 2u64) == 0u64
+        _ => ((((r + c) % 2u64) + ((r * c) % 3u64)) % 2u64) == 0u64
+    }
+}
+
+fn apply_mask(mut m: QrMatrix, is_func: [bool], mask: u64) {
+    let sz = m.size
+    for r in 0..sz {
+        for c in 0..sz {
+            if (!is_func[r * sz + c] && mask_bit(mask, r, c)) {
+                m.set(r, c, !m.get(r, c))
+            }
+        }
+    }
+}
+
+fn penalty_score(m: QrMatrix) -> u64 {
+    let sz = m.size
+    let score: u64 = 0
+    // Rule 1: runs of 5+ same-colored modules in rows and columns
+    for r in 0..sz {
+        let run_len: u64 = 1
+        let prev = m.get(r, 0u64)
+        for c in 1..sz {
+            let cur = m.get(r, c)
+            if (cur == prev) {
+                run_len += 1u64
+            } else {
+                if (run_len >= 5u64) { score += run_len - 2u64 }
+                prev = cur
+                run_len = 1u64
+            }
+        }
+        if (run_len >= 5u64) { score += run_len - 2u64 }
+    }
+    for c in 0..sz {
+        let run_len: u64 = 1
+        let prev = m.get(0u64, c)
+        for r in 1..sz {
+            let cur = m.get(r, c)
+            if (cur == prev) {
+                run_len += 1u64
+            } else {
+                if (run_len >= 5u64) { score += run_len - 2u64 }
+                prev = cur
+                run_len = 1u64
+            }
+        }
+        if (run_len >= 5u64) { score += run_len - 2u64 }
+    }
+    // Rule 2: 2x2 solid blocks
+    for r in 0..(sz - 1u64) {
+        for c in 0..(sz - 1u64) {
+            let v0 = m.get(r, c)
+            if (v0 == m.get(r, c + 1u64) && v0 == m.get(r + 1u64, c) && v0 == m.get(r + 1u64, c + 1u64)) {
+                score += 3u64
+            }
+        }
+    }
+    // Rule 4: dark ratio balance
+    let dark = m.dark_count()
+    let total = sz * sz
+    let pct = (dark * 100u64) / total
+    let diff = if (pct >= 50u64) { pct - 50u64 } else { 50u64 - pct }
+    score += (diff / 5u64) * 10u64
+    score
+}
+
+/// Encode UTF-8 text into a QR code matrix (Versions 1–6, Byte mode, ECC Level L).
+/// Returns `.None` if payload exceeds 134 bytes.
+pub fn encode_qr_opt(text: str) -> Option<QrMatrix> {
+    let payload = std.bytes.of_str(text)
+    let .Some(spec) = qr_spec_for_len(payload.len()) else { return .None }
+    let codewords = build_codewords(payload.view_of(), spec)
+
+    let base = QrMatrix.new(spec.version, spec.size)
+    let is_func = Vec.filled<bool>(spec.size * spec.size, false)
+    draw_function_patterns(mut base, mut is_func)
+    place_data_codewords(mut base, is_func.view_of(), codewords.view_of())
+
+    let best_mask: u64 = 0
+    let best_score = std.u64.MAX
+    for mask in 0..8u64 {
+        let cand = QrMatrix {
+            version: base.version
+            size: base.size
+            modules: base.modules.clone()
+        }
+        apply_mask(mut cand, is_func.view_of(), mask)
+        let cand_func = is_func.clone()
+        draw_format_bits(mut cand, mut cand_func, mask)
+        let sc = penalty_score(cand)
+        if (sc < best_score) {
+            best_score = sc
+            best_mask = mask
+        }
+    }
+
+    apply_mask(mut base, is_func.view_of(), best_mask)
+    draw_format_bits(mut base, mut is_func, best_mask)
+    .Some(base)
+}
+
+/// Convenience wrapper returning an empty `QrMatrix` if text exceeds Version 6 capacity.
+pub fn encode_qr(text: str) -> QrMatrix {
+    encode_qr_opt(text) ?? QrMatrix.empty()
+}
+
+/// Renders a pre-computed `QrMatrix` inside a crisp white quiet-zone frame using banded
+/// `ui.canvas` horizontal run strokes (stays far below Blood's 256-stroke-per-canvas cap).
+pub fn qr_matrix_view<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    matrix: QrMatrix,
+    size_pt: f32,
+) {
+    let white = ui.Color.from_rgb(0xFFFFFFu32, 1.0)
+    let ink = ui.Color.from_rgb(0x0A0A0Cu32, 1.0)
+    let frame_st = v.style(ui.Style {
+        bg: .Some(white)
+        border_w: 1.0
+        border: .Some(border_strong())
+        radius: RADIUS_LG
+        pad: ui.Insets.all(0.0)
+        clip_children: true
+    })
+    if (matrix.size == 0u64) {
+        let empty_st = st_muted(mut v)
+        v.row(key, ui.Box.row(0.0).with_w(.Fixed { pt: size_pt }).with_h(.Fixed { pt: size_pt }).with_align(.Center).with_justify(.Center).with_style(frame_st)) { mut v =>
+            v.text("empty", "QR unavailable", empty_st)
+        }
+        return
+    }
+
+    let quiet: f32 = 2.0
+    let n = matrix.size
+    let total_units = n.to_f32() + quiet * 2.0
+    let mod_pt = size_pt / total_units
+    let pad_pt = quiet * mod_pt
+    let inner_pt = n.to_f32() * mod_pt
+
+    // Group rows into horizontal bands of 4 rows so every canvas node emits <= ~84 strokes.
+    let band_rows: u64 = 4u64
+    let n_bands = (n + band_rows - 1u64) / band_rows
+
+    let pad_st = v.style(ui.Style {
+        bg: .Some(white)
+        border_w: 1.0
+        border: .Some(border_strong())
+        radius: RADIUS_LG
+        pad: ui.Insets.all(pad_pt)
+        clip_children: true
+    })
+    v.col(key, ui.Box.col(0.0).with_w(.Fixed { pt: size_pt }).with_h(.Fixed { pt: size_pt }).with_align(.Center).with_justify(.Center).with_style(pad_st)) { mut v =>
+        for bi in 0..n_bands {
+            let r_start = bi * band_rows
+            let r_end = std.num.min<u64>(r_start + band_rows, n)
+            let rows_in_band = r_end - r_start
+            let band_h = rows_in_band.to_f32() * mod_pt
+            v.canvas("b_${bi}", ui.Size { w: inner_pt, h: band_h }) { mut c, _t =>
+                let st = ui.canvas.StrokeStyle { width: mod_pt + 0.15, ink, caps: 0u32 }
+                for r in r_start..r_end {
+                    let y = (r - r_start).to_f32() * mod_pt + mod_pt * 0.5
+                    let col: u64 = 0
+                    while (col < n) {
+                        if (!matrix.get(r, col)) {
+                            col += 1u64
+                            continue
+                        }
+                        let start_c = col
+                        while (col < n && matrix.get(r, col)) {
+                            col += 1u64
+                        }
+                        let x0 = start_c.to_f32() * mod_pt
+                        let x1 = col.to_f32() * mod_pt
+                        c.line(ui.canvas.Pt.new(x0, y), ui.canvas.Pt.new(x1, y), st)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Encodes `payload` into a QR code and renders it inside a crisp white quiet-zone frame.
+pub fn qr_code_view<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    payload: str,
+    size_pt: f32,
+) {
+    let mat = encode_qr(payload)
+    qr_matrix_view(mut v, key, mat, size_pt)
+}

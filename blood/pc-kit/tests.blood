@@ -1,0 +1,424 @@
+namespace pc_kit
+
+@derive(Eq, Show)
+enum KitMsg {
+    Clicked
+    ToggleDd
+    PickDd(u64)
+    ToggleSs
+    SsQuery(str)
+    PickSs(u64)
+    FlipCheck
+    FlipToggle
+    PickRadio(u64)
+    Slide(f32)
+    TextChanged(str)
+    TextSubmit
+    TextClear
+    NumDec
+    NumInc
+    ToggleReveal
+    ColorChanged(str)
+    PickSwatch(str)
+    ColorClear
+    BannerAction
+    KeyTap(u64)
+    DialSelect
+    DialDec
+    DialPush
+    DialInc
+    ToggleGroup
+    GroupCfg
+    PickAction(u64)
+    OpenModal
+    OpenConfirm
+    CloseModal
+    ConfirmModal
+    DismissToast
+}
+
+struct KitState {
+    clicks: u64 = 0
+    dd_open: bool = false
+    dd_idx: u64 = 0
+    ss_open: bool = false
+    ss_query: str = ""
+    ss_idx: u64 = 0
+    checked: bool = false
+    toggled: bool = false
+    radio_idx: u64 = 1
+    slider_val: f32 = 0.65
+    query: str = ""
+    notes: str = "hello"
+    num_val: i64 = 8443
+    secret: str = "obs-secret-123"
+    revealed: bool = false
+    accent_hex: str = "#38BDF8"
+    banner_clicks: u64 = 0
+    selected_key: u64 = 0
+    dial_val: f32 = 0.72
+    dial_selected: bool = false
+    dial_events: u64 = 0
+    group_expanded: bool = true
+    group_cfg_clicks: u64 = 0
+    picked_action: u64 = 99
+    modal_open: bool = false
+    confirm_open: bool = false
+    toast_open: bool = false
+    art_img: ui.ImageId = ui.ImageId.none()
+}
+
+fn draw_kit_demo(s: KitState, mut v: ui.View<KitMsg>) {
+    let bg_st = v.style(ui.Style { bg: .Some(bg()) })
+    v.stack("window", ui.Box.fill().with_style(bg_st)) { mut v =>
+        dropdown_backdrop(mut v, "dd_backdrop", s.dd_open || s.ss_open, .ToggleDd)
+        v.col("root", ui.Box.fill()) { mut v =>
+            v.row("nav", ui.Box.row(4.0).with_w(.Fill).with_h(.Hug).with_pad_xy(10.0, 4.0)) { mut v =>
+                nav_tab(mut v, "tab_ctrl", "Control", .Some(.Grid), true, .Clicked)
+                nav_tab(mut v, "tab_plug", "Plugins", .Some(.Plugins), false, .Clicked)
+                nav_tab(mut v, "tab_set", "Settings", .Some(.Settings), false, .Clicked)
+                v.space()
+                btn(mut v, "open_modal", "Modal", .Ghost, .None, false, .OpenModal)
+                btn(mut v, "open_confirm", "Confirm", .Ghost, .None, false, .OpenConfirm)
+                status_pill(mut v, "pill", success(), "OBS: Live", success_bg(), fg(), .Some(success_border()))
+            }
+            card(mut v, "c", .Fill, .Fill, 8.0, 12.0) { mut v =>
+                section_header(mut v, "hdr", "Studio Deck", "Obsidian Slate kit showcase") { mut v =>
+                    sub_tab(mut v, "st_p1", "Page 1", true, .Normal, .Clicked)
+                    sub_tab(mut v, "st_w", "Warnings", false, .Warning, .Clicked)
+                }
+                v.row("acts", ui.Box.row(6.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                    btn(mut v, "bp", "Save", .Primary, .Some(.Save), false, .Clicked)
+                    btn(mut v, "bs", "Refresh", .Secondary, .Some(.Refresh), false, .Clicked)
+                    btn(mut v, "bg", "Logs", .Ghost, .Some(.Logs), false, .Clicked)
+                    btn(mut v, "bd", "Clear", .Danger, .Some(.Trash), false, .Clicked)
+                    btn(mut v, "bi", "", .Icon, .Some(.Popout), false, .Clicked)
+                    badge(mut v, "bdg", "ACTIVE", primary_tint(), primary(), .Some(primary()), true)
+                }
+                v.row("toggles", ui.Box.row(10.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                    checkbox(mut v, "ck", "Run Mode", s.checked, .FlipCheck)
+                    toggle(mut v, "tg", "Enable Web Deck", s.toggled, .FlipToggle)
+                    radio_group(mut v, "rg", ["LAN", "Localhost"], s.radio_idx, true) { i => .PickRadio(i) }
+                }
+                v.row("inputs", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                    search_input(mut v, "srch", "Search plugins...", s.query, .Fill, { move t => .TextChanged(t) }, .Some(.TextClear))
+                    number_input(mut v, "num", "8443", "${s.num_val}", 150.0, { move _t => .Clicked }, .NumDec, .NumInc)
+                    password_input(mut v, "pw", "OBS password...", s.secret, s.revealed, .Fill, { move t => .TextChanged(t) }, .ToggleReveal, .Some(.TextClear))
+                }
+                multiline_input(mut v, "ml", "Notes...", s.notes, .Fill, 44.0) { move _t => .Clicked }
+                color_swatch_picker(mut v, "col", s.accent_hex, default_swatches().view_of(), { move t => .ColorChanged(t) }, { hx => .PickSwatch(hx.clone()) }, .Some(.ColorClear))
+                v.row("selects", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                    dropdown(
+                        mut v, "dd",
+                        ["Opt 0", "Opt 1", "Opt 2", "Opt 3", "Opt 4", "Opt 5", "Opt 6", "Opt 7", "Opt 8", "Opt 9", "Opt 10", "Opt 11", "Opt 12", "Opt 13", "Opt 14", "Opt 15"],
+                        s.dd_idx, s.dd_open, 180.0, .ToggleDd,
+                    ) { i => .PickDd(i) }
+                    searchable_select(
+                        mut v, "ss",
+                        ["Gaming", "Just Chatting", "Be Right Back", "Starting Soon"],
+                        s.ss_idx, s.ss_query, s.ss_open, 200.0, .ToggleSs,
+                        { move q => .SsQuery(q) },
+                    ) { i => .PickSs(i) }
+                    slider(mut v, "sl", "Vol:", s.slider_val, 0.0, 1.0, 0.05, 140.0) { val => .Slide(val) }
+                }
+                banner(mut v, "bn", "Update v0.2.2 available.", false, "View", .BannerAction)
+                v.row("deck", ui.Box.row(10.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                    deck_key_tile(mut v, "k0", DeckKeyProps {
+                        title: "Gaming Scene"
+                        subtitle: "ACTIVE"
+                        caption: "(0, 0) • C+S+1"
+                        badge_text: "OBS"
+                        accent_hex: "#38BDF8"
+                        icon: .Some(.Grid)
+                        assigned: true
+                        active: true
+                        selected: s.selected_key == 0u64
+                        state_dot_color: .Some(success())
+                    }, .KeyTap(0u64))
+                    deck_key_tile(mut v, "k1", DeckKeyProps {
+                        image_id: s.art_img
+                        full_bleed_art: true
+                        assigned: true
+                        selected: s.selected_key == 1u64
+                    }, .KeyTap(1u64))
+                    deck_key_tile(mut v, "k2", DeckKeyProps {
+                        title: "Empty"
+                        caption: "(0, 2)"
+                        assigned: false
+                        selected: s.selected_key == 2u64
+                    }, .KeyTap(2u64))
+                    dial_tile(mut v, "d0", DialTileProps {
+                        title: "Mic Gain"
+                        feedback_label: "72%"
+                        feedback_sublabel: "OBS Aux"
+                        push_label: "Mute"
+                        value_norm: s.dial_val
+                        accent_hex: "#38BDF8"
+                        selected: s.dial_selected
+                    }, .DialSelect, .DialDec, .DialPush, .DialInc)
+                    qr_code_view(mut v, "qr", "https://192.168.1.42:8443/#pair=482917", 112.0)
+                }
+                let cat_items: [CatalogActionItem; 2] = [
+                    CatalogActionItem { id: "obs.scene", name: "Switch Scene", subtitle: "OBS Studio", icon: .Some(.Grid) }
+                    CatalogActionItem { id: "obs.mute", name: "Toggle Mute", subtitle: "Audio input", icon: .Some(.MicOff) }
+                ]
+                catalog_group(
+                    mut v, "grp_obs", "OBS Studio", .Some(.Broadcast), ui.ImageId.none(), 9u64, s.group_expanded,
+                    cat_items, .ToggleGroup, .Some(.GroupCfg),
+                ) { i => .PickAction(i) }
+            }
+        }
+        confirm_modal(mut v, "cm", s.confirm_open, "Clear Slot", "Clear this deck button?", "Clear", .CloseModal, .ConfirmModal)
+        modal(mut v, "md", s.modal_open, "Pair Mobile Deck", 320.0, .CloseModal) { mut v =>
+            v.text("mt", "Scan QR code on LAN", st_body(mut v))
+        }
+        if (s.toast_open) {
+            toast(mut v, "tst", "Saved deck profile!", false, .DismissToast)
+        }
+    }
+}
+
+fn on_kit_demo(mut s: KitState, move msg: KitMsg, move cmds: ui.Cmds<KitMsg>) -> ui.Cmds<KitMsg> {
+    match (msg) {
+        .Clicked => s.clicks += 1u64
+        .ToggleDd => { s.dd_open = !s.dd_open; s.ss_open = false }
+        .PickDd(i) => { s.dd_idx = i; s.dd_open = false }
+        .ToggleSs => { s.ss_open = !s.ss_open; s.dd_open = false }
+        .SsQuery(q) => s.ss_query = q
+        .PickSs(i) => { s.ss_idx = i; s.ss_open = false }
+        .FlipCheck => s.checked = !s.checked
+        .FlipToggle => s.toggled = !s.toggled
+        .PickRadio(i) => s.radio_idx = i
+        .Slide(val) => s.slider_val = val
+        .TextChanged(t) => s.query = t
+        .TextSubmit => s.clicks += 10u64
+        .TextClear => s.query = ""
+        .NumDec => s.num_val -= 1
+        .NumInc => s.num_val += 1
+        .ToggleReveal => s.revealed = !s.revealed
+        .ColorChanged(h) => s.accent_hex = h
+        .PickSwatch(h) => s.accent_hex = h
+        .ColorClear => s.accent_hex = ""
+        .BannerAction => s.banner_clicks += 1u64
+        .KeyTap(i) => s.selected_key = i
+        .DialSelect => s.dial_selected = !s.dial_selected
+        .DialDec => { s.dial_val = std.num.max<f32>(0.0, s.dial_val - 0.05); s.dial_events += 1u64 }
+        .DialPush => s.dial_events += 10u64
+        .DialInc => { s.dial_val = std.num.min<f32>(1.0, s.dial_val + 0.05); s.dial_events += 100u64 }
+        .ToggleGroup => s.group_expanded = !s.group_expanded
+        .GroupCfg => s.group_cfg_clicks += 1u64
+        .PickAction(i) => s.picked_action = i
+        .OpenModal => { s.modal_open = true; s.toast_open = true }
+        .OpenConfirm => { s.modal_open = false; s.toast_open = false; s.confirm_open = true }
+        .CloseModal => { s.modal_open = false; s.confirm_open = false }
+        .ConfirmModal => { s.clicks += 100u64; s.confirm_open = false }
+        .DismissToast => s.toast_open = false
+    }
+    move cmds
+}
+
+fn draw_all_icons(s: KitState, mut v: ui.View<KitMsg>) {
+    let icons = all_icons()
+    v.row("ic_grid", ui.Box.row(4.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+        for i in 0..icons.len() {
+            draw_icon(mut v, "i_${i}", icons[i], 16.0, fg())
+        }
+    }
+    let _ = s.clicks
+}
+
+test "pc_kit exact Obsidian Slate palette tokens match internal/ui/theme.go" {
+    assert bg() == ui.Color.from_rgb(0x0A0A0Cu32, 1.0)
+    assert obsidian_deep() == ui.Color.from_rgb(0x020203u32, 1.0)
+    assert surface() == ui.Color.from_rgb(0x141416u32, 1.0)
+    assert panel_bg() == ui.Color.from_rgb(0x0F1115u32, 1.0)
+    assert card_bg() == ui.Color.from_rgb(0x12151Bu32, 1.0)
+    assert card_elevated() == ui.Color.from_rgb(0x1E293Bu32, 1.0)
+    assert input_bg() == ui.Color.from_rgb(0x1E293Bu32, 1.0)
+    assert border() == ui.Color.from_rgb(0x2D3748u32, 1.0)
+    assert border_strong() == ui.Color.from_rgb(0x475569u32, 1.0)
+    assert fg() == ui.Color.from_rgb(0xFFFFFFu32, 1.0)
+    assert fg_secondary() == ui.Color.from_rgb(0x94A3B8u32, 1.0)
+    assert muted() == ui.Color.from_rgb(0x64748Bu32, 1.0)
+    assert primary() == ui.Color.from_rgb(0x38BDF8u32, 1.0)
+    assert deep_sky() == ui.Color.from_rgb(0x0284C7u32, 1.0)
+    assert success() == ui.Color.from_rgb(0x22C55Eu32, 1.0)
+    assert warning() == ui.Color.from_rgb(0xFBBF24u32, 1.0)
+    assert error() == ui.Color.from_rgb(0xEF4444u32, 1.0)
+    assert default_swatches().len() == 12u64
+}
+
+test "pc_kit hex color parsing, contrast, and utf8 helpers" {
+    let sky_rgb = parse_hex_rgb("#38bdf8", Rgb { r: 0u8, g: 0u8, b: 0u8 })
+    assert sky_rgb.r == 56u8 && sky_rgb.g == 189u8 && sky_rgb.b == 248u8
+    assert sky_rgb.to_hex() == "#38BDF8"
+    assert is_chromatic(sky_rgb)
+    assert !is_chromatic(Rgb { r: 100u8, g: 100u8, b: 105u8 })
+    assert contrast_fg(Rgb { r: 255u8, g: 255u8, b: 255u8 }) == bg()
+    assert contrast_fg(Rgb { r: 10u8, g: 10u8, b: 12u8 }) == fg()
+    assert parse_hex_color("invalid", error()) == error()
+    assert compact_hotkey("Ctrl+Shift+M") == "C+S+M"
+    assert safe_truncate("Hello", 10u64) == "Hello"
+    assert safe_truncate("🎵日本語テスト", 5u64) == "🎵日..."
+    let lines = wrap_tile_title("Switch OBS Gaming Scene Now", 12u64, 3u64)
+    assert lines.len() >= 2u64 && lines.len() <= 3u64
+}
+
+test "pc_kit renders all vector icons headlessly" {
+    let icons = all_icons()
+    assert icons.len() >= 40u64
+    let s = KitState {}
+    let w = ui.Scene.open<KitMsg>(256, 1280.0, 120.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_all_icons)
+    w.close()
+}
+
+test "pc_kit QR encoder produces valid ISO matrices across Versions 1-6" {
+    let q1 = encode_qr("HI")
+    assert q1.version == 1u64 && q1.size == 21u64
+    // Top-left finder corners and center must be dark; separator must be light
+    assert q1.get(0u64, 0u64) && q1.get(0u64, 6u64) && q1.get(6u64, 0u64) && q1.get(6u64, 6u64)
+    assert q1.get(3u64, 3u64) && !q1.get(1u64, 1u64)
+    assert !q1.get(7u64, 0u64) && !q1.get(0u64, 7u64)
+    // Timing pattern alternates dark/light
+    assert q1.get(6u64, 8u64) && !q1.get(6u64, 9u64) && q1.get(6u64, 10u64)
+    // Fixed dark module at (size - 8, 8)
+    assert q1.get(q1.size - 8u64, 8u64)
+
+    let pair_url = "https://192.168.1.42:8443/#pair=482917&fp=A49C-1F8E-3B72"
+    let q4 = encode_qr(pair_url)
+    assert q4.version == 4u64 && q4.size == 33u64
+    assert q4.get(0u64, 0u64) && q4.get(0u64, q4.size - 1u64) && q4.get(q4.size - 1u64, 0u64)
+    assert q4.get(q4.size - 8u64, 8u64)
+    let dark = q4.dark_count()
+    assert dark > 300u64 && dark < 800u64
+
+    // Version 6 boundary (134 bytes fits; 135 returns None)
+    let s134 = std.bytes.Bytes.with_capacity(134u64)
+    for _ in 0..134u64 { s134.push_byte(65u8) }
+    let .Some(q6) = encode_qr_opt(s134.to_str() ?? "") else { assert false; return }
+    assert q6.version == 6u64 && q6.size == 41u64
+    s134.push_byte(65u8)
+    assert encode_qr_opt(s134.to_str() ?? "").is_none()
+}
+
+test "pc_kit widgets dispatch interactions: buttons, inputs, dropdown, searchable select, tiles, dial, catalog, modal, toast, qr" {
+    let s = KitState { art_img: ui.ImageId { raw: 1u32 } }
+    let w = ui.Scene.open<KitMsg>(4096, 1280.0, 900.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_kit_demo)
+
+    let root = ui.key("window").child("root").child("c")
+
+    // Buttons, toggle, checkbox, radio, number stepper, password reveal, swatch picker, banner
+    w.input_with(mut s, .Activate { id: root.child("acts").child("bp") }, draw_kit_demo, on_kit_demo)
+    assert s.clicks == 1u64
+    w.input_with(mut s, .Activate { id: root.child("toggles").child("ck") }, draw_kit_demo, on_kit_demo)
+    assert s.checked
+    w.input_with(mut s, .Activate { id: root.child("toggles").child("tg") }, draw_kit_demo, on_kit_demo)
+    assert s.toggled
+    w.input_with(mut s, .Activate { id: root.child("toggles").child("rg").child("opt_0") }, draw_kit_demo, on_kit_demo)
+    assert s.radio_idx == 0u64
+    w.input_with(mut s, .Activate { id: root.child("inputs").child("num").child("inc") }, draw_kit_demo, on_kit_demo)
+    assert s.num_val == 8444
+    w.input_with(mut s, .Activate { id: root.child("inputs").child("pw").child("eye") }, draw_kit_demo, on_kit_demo)
+    assert s.revealed
+    w.input_with(mut s, .Activate { id: root.child("col").child("sw").child("s_2") }, draw_kit_demo, on_kit_demo)
+    assert s.accent_hex == "#22C55E"
+    w.input_with(mut s, .Activate { id: root.child("bn").child("act") }, draw_kit_demo, on_kit_demo)
+    assert s.banner_clicks == 1u64
+
+    // Dropdown opens, picks item 10, scrolls to 15, dismisses via dropdown_backdrop
+    let dd_key = root.child("selects").child("dd")
+    w.input_with(mut s, .Activate { id: dd_key.child("trig") }, draw_kit_demo, on_kit_demo)
+    assert s.dd_open
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_kit_demo)
+    w.input_with(mut s, .Activate { id: dd_key.child("menu").child("sc").child("opt_10") }, draw_kit_demo, on_kit_demo)
+    assert s.dd_idx == 10u64 && !s.dd_open
+
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_kit_demo)
+    w.input_with(mut s, .Activate { id: dd_key.child("trig") }, draw_kit_demo, on_kit_demo)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_kit_demo)
+    let .Some(sc_rect) = w.rect_of(dd_key.child("menu").child("sc")) else { assert false; return }
+    w.input_with(mut s, .Wheel {
+        x: sc_rect.x + sc_rect.w * 0.5
+        y: sc_rect.y + sc_rect.h * 0.5
+        dy: 500.0
+        dx: 0.0
+        phase: .None
+        momentum_phase: .None
+        precise: true
+    }, draw_kit_demo, on_kit_demo)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_kit_demo)
+    w.input_with(mut s, .Activate { id: dd_key.child("menu").child("sc").child("opt_15") }, draw_kit_demo, on_kit_demo)
+    assert s.dd_idx == 15u64 && !s.dd_open
+
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_kit_demo)
+    w.input_with(mut s, .Activate { id: dd_key.child("trig") }, draw_kit_demo, on_kit_demo)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_kit_demo)
+    w.input_with(mut s, .Activate { id: ui.key("window").child("dd_backdrop") }, draw_kit_demo, on_kit_demo)
+    assert !s.dd_open
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_kit_demo)
+
+    // Searchable select filters and returns original index
+    s.ss_query = "right"
+    let ss_key = root.child("selects").child("ss")
+    w.input_with(mut s, .Activate { id: ss_key.child("trig") }, draw_kit_demo, on_kit_demo)
+    assert s.ss_open
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_kit_demo)
+    w.input_with(mut s, .Activate { id: ss_key.child("menu").child("sc").child("opt_2") }, draw_kit_demo, on_kit_demo)
+    assert s.ss_idx == 2u64 && !s.ss_open
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_kit_demo)
+
+    // Deck key tiles (standard + borderless full_bleed_art)
+    let k0 = root.child("deck").child("k0")
+    let k1 = root.child("deck").child("k1")
+    assert w.rect_of(k0.child("body")).is_some()
+    assert w.rect_of(k1.child("art")).is_some()
+    // Full-bleed art tile MUST NOT render standard body/accent bar
+    assert w.rect_of(k1.child("body")).is_none()
+    w.input_with(mut s, .Activate { id: k1 }, draw_kit_demo, on_kit_demo)
+    assert s.selected_key == 1u64
+
+    // Rotary dial tile interactions
+    let d0 = root.child("deck").child("d0")
+    w.input_with(mut s, .Activate { id: d0.child("top") }, draw_kit_demo, on_kit_demo)
+    assert s.dial_selected
+    w.input_with(mut s, .Activate { id: d0.child("btns").child("dec") }, draw_kit_demo, on_kit_demo)
+    w.input_with(mut s, .Activate { id: d0.child("btns").child("push") }, draw_kit_demo, on_kit_demo)
+    w.input_with(mut s, .Activate { id: d0.child("btns").child("inc") }, draw_kit_demo, on_kit_demo)
+    assert s.dial_events == 111u64
+
+    // QR view rendered inside deck tray
+    assert w.rect_of(root.child("deck").child("qr")).is_some()
+
+    // Collapsible catalog group: gear button, pick action, collapse, verify items hidden
+    let grp = root.child("grp_obs")
+    w.input_with(mut s, .Activate { id: grp.child("hdr").child("cfg") }, draw_kit_demo, on_kit_demo)
+    assert s.group_cfg_clicks == 1u64
+    w.input_with(mut s, .Activate { id: grp.child("items").child("a_1") }, draw_kit_demo, on_kit_demo)
+    assert s.picked_action == 1u64
+    w.input_with(mut s, .Activate { id: grp.child("hdr").child("tog") }, draw_kit_demo, on_kit_demo)
+    assert !s.group_expanded
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_kit_demo)
+    assert w.rect_of(grp.child("items").child("a_1")).is_none()
+
+    // Modal + Toast + Confirm modal
+    let nav_key = ui.key("window").child("root").child("nav")
+    w.input_with(mut s, .Activate { id: nav_key.child("open_modal") }, draw_kit_demo, on_kit_demo)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_kit_demo)
+    assert s.modal_open && s.toast_open
+    w.input_with(mut s, .Activate { id: ui.key("window").child("md").child("ctr").child("mid").child("panel").child("hdr").child("cls") }, draw_kit_demo, on_kit_demo)
+    assert !s.modal_open
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_kit_demo)
+    w.input_with(mut s, .Activate { id: ui.key("window").child("tst").child("tr").child("tc").child("ti").child("dis") }, draw_kit_demo, on_kit_demo)
+    assert !s.toast_open
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_kit_demo)
+    w.input_with(mut s, .Activate { id: nav_key.child("open_confirm") }, draw_kit_demo, on_kit_demo)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_kit_demo)
+    assert s.confirm_open
+    w.input_with(mut s, .Activate { id: ui.key("window").child("cm").child("ctr").child("mid").child("panel").child("btns").child("confirm") }, draw_kit_demo, on_kit_demo)
+    assert !s.confirm_open && s.clicks == 101u64
+    w.close()
+}

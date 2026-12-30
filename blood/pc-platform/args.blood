@@ -1,0 +1,87 @@
+namespace pc_platform
+
+// Command-line argument splitter respecting single and double quotes.
+// Preserves backslashes literally for Windows file paths unless escaping `"` or `\` inside double quotes.
+// Direct port of pkg/builtin/apps/args.go.
+
+fn is_arg_space(c: u32) -> bool {
+    let sp: u32 = ' '
+    let tb: u32 = '\t'
+    let nl: u32 = '\n'
+    let cr: u32 = '\r'
+    c == sp || c == tb || c == nl || c == cr
+}
+
+pub fn split_args(raw: str) -> Vec<str> {
+    let args: Vec<str> = []
+    let cur = std.bytes.Bytes.new()
+    let quote: u32 = 0u32
+    let in_token = false
+    let ch_bs: u32 = '\\'
+    let ch_dquote: u32 = '"'
+    let ch_squote: u32 = '\''
+
+    let chars: Vec<u32> = []
+    for c: u32 in raw.chars() {
+        chars.push(c)
+    }
+
+    let i: u64 = 0
+    while (i < chars.len()) {
+        let c = chars[i]
+        if (quote != 0u32) {
+            if (c == ch_bs && quote == ch_dquote && i + 1 < chars.len()) {
+                let next = chars[i + 1]
+                if (next == ch_dquote || next == ch_bs) {
+                    i += 1
+                    push_utf8_char(mut cur, next)
+                    in_token = true
+                    i += 1
+                    continue
+                }
+            }
+            if (c == quote) {
+                quote = 0u32
+            } else {
+                push_utf8_char(mut cur, c)
+            }
+            in_token = true
+        } else if (c == ch_dquote || c == ch_squote) {
+            quote = c
+            in_token = true
+        } else if (is_arg_space(c)) {
+            if (in_token) {
+                args.push(cur.to_str() ?? "")
+                cur.clear()
+                in_token = false
+            }
+        } else {
+            push_utf8_char(mut cur, c)
+            in_token = true
+        }
+        i += 1
+    }
+
+    if (in_token) {
+        args.push(cur.to_str() ?? "")
+    }
+    args
+}
+
+fn push_utf8_char(mut out: std.bytes.Bytes, code: u32) {
+    if (code < 0x80u32) {
+        out.push_byte(code.to_u8())
+    } else if (code < 0x800u32) {
+        out.push_byte((0xC0u32 | (code >> 6)).to_u8())
+        out.push_byte((0x80u32 | (code & 0x3Fu32)).to_u8())
+    } else if (code < 0x10000u32) {
+        out.push_byte((0xE0u32 | (code >> 12)).to_u8())
+        out.push_byte((0x80u32 | ((code >> 6) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (code & 0x3Fu32)).to_u8())
+    } else {
+        out.push_byte((0xF0u32 | (code >> 18)).to_u8())
+        out.push_byte((0x80u32 | ((code >> 12) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | ((code >> 6) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (code & 0x3Fu32)).to_u8())
+    }
+}

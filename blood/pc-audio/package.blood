@@ -1,0 +1,51 @@
+Package {
+    name: "pc_audio"
+    version: "0.2.1"
+    deps: [
+        Dep { name: "audio", source: .Blood }
+        Dep { name: "flac", source: .Blood }
+    ]
+    ffi: Ffi {
+        symbols: [
+            "pc_winaudio_available"
+            "pc_winaudio_device_count"
+            "pc_winaudio_device_name"
+            "pc_winaudio_open"
+            "pc_winaudio_clear_abort"
+            "pc_winaudio_write_f32"
+            "pc_winaudio_pause"
+            "pc_winaudio_resume"
+            "pc_winaudio_flush"
+            "pc_winaudio_drain"
+            "pc_winaudio_close"
+            "pc_winaudio_last_error"
+            "pc_winaudio_active_info"
+            "pc_pulse_available"
+            "pc_pulse_open"
+            "pc_pulse_write_f32"
+            "pc_pulse_flush"
+            "pc_pulse_drain"
+            "pc_pulse_close"
+            "pc_pulse_last_error"
+            "pc_mf_available"
+            "pc_mf_reader_open"
+            "pc_mf_reader_read_f32"
+            "pc_mf_reader_seek_ms"
+            "pc_mf_reader_close"
+            "pc_opus_available"
+            "pc_opus_open"
+            "pc_opus_decode_f32"
+            "pc_opus_close"
+        ]
+        linux: Link {
+            c_sources: ["audio_bridge.c"]
+            libs: ["dl"]
+            c_flags: ["-O2", "-Wall", "-Wextra"]
+        }
+        windows: Link {
+            c_sources: ["audio_bridge.c"]
+            libs: ["winmm", "mfplat", "mfreadwrite", "mfuuid", "ole32"]
+            c_flags: ["-O2", "-Wall", "-Wextra"]
+        }
+    }
+}

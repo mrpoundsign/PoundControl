@@ -1,0 +1,214 @@
+namespace pc_plugin
+
+// Core plugin metadata, provider kinds, statuses, action descriptors, and manifests.
+
+/// Domain error returned by plugin validation, registration, and dispatch routing.
+@derive(std.Eq, std.Show)
+pub struct PluginError {
+    pub message: str
+}
+
+/// Construct a PluginError with a descriptive message.
+pub fn plugin_err(message: str) -> PluginError {
+    PluginError { message: message.clone() }
+}
+
+/// Identifies how a plugin is hosted and executed by PoundControl.
+@derive(std.Eq, Copy, std.Show, std.Json)
+pub enum ProviderKind {
+    @std.Json(rename: "builtin")
+    Builtin,
+    @std.Json(rename: "sdplugin")
+    StreamDeck,
+    @std.Json(rename: "wasm")
+    Wasm,
+}
+
+/// Canonical wire string for ProviderKind.
+pub fn provider_kind_str(k: ProviderKind) -> str {
+    match k {
+        .Builtin => "builtin",
+        .StreamDeck => "sdplugin",
+        .Wasm => "wasm",
+    }
+}
+
+/// Lifecycle/availability status reported for a registered plugin.
+@derive(std.Eq, std.Show, std.Json)
+pub enum PluginStatus {
+    Enabled,
+    Disabled,
+    Required,
+    Error { message: str },
+}
+
+/// Describes a single assignable action exposed by a plugin.
+@derive(std.Eq, std.Show, std.Json)
+pub struct ActionDescriptor {
+    pub uuid: str,
+    @std.Json(rename: "pluginUuid")
+    pub plugin_uuid: str,
+    pub name: str,
+    @std.Json(omit_empty)
+    pub category: str,
+    @std.Json(omit_empty)
+    pub tooltip: str,
+    @std.Json(omit_empty)
+    pub icon: str,
+    @std.Json(rename: "defaultTitle", omit_empty)
+    pub default_title: str,
+    @std.Json(rename: "defaultColor", omit_empty)
+    pub default_color: str,
+    @std.Json(rename: "defaultImage", omit_empty)
+    pub default_image: str,
+    @std.Json(rename: "hideTitle", default)
+    pub hide_title: bool,
+    /// Omit from Action Catalog palette while staying registered for existing deck slots (v0.2.1).
+    @std.Json(default)
+    pub hidden: bool,
+    @std.Json(omit_empty)
+    pub controllers: Vec<pc_deck.ControllerType>,
+    @std.Json(rename: "settingsSchema", omit_empty)
+    pub settings_schema: Vec<SettingField>,
+    pub provider: ProviderKind,
+}
+
+/// Construct a minimal ActionDescriptor with Keypad default and visible in catalog.
+pub fn new_action_descriptor(
+    uuid: str,
+    plugin_uuid: str,
+    name: str,
+    category: str,
+    provider: ProviderKind,
+) -> ActionDescriptor {
+    ActionDescriptor {
+        uuid: uuid.clone(),
+        plugin_uuid: plugin_uuid.clone(),
+        name: name.clone(),
+        category: category.clone(),
+        tooltip: "",
+        icon: "",
+        default_title: "",
+        default_color: "",
+        default_image: "",
+        hide_title: false,
+        hidden: false,
+        controllers: [],
+        settings_schema: [],
+        provider,
+    }
+}
+
+/// Deep-clone an ActionDescriptor.
+pub fn clone_action(a: ActionDescriptor) -> ActionDescriptor {
+    let ctrls: Vec<pc_deck.ControllerType> = []
+    for c in a.controllers {
+        ctrls.push(c)
+    }
+    let schema: Vec<SettingField> = []
+    for f in a.settings_schema {
+        schema.push(clone_setting_field(f))
+    }
+    ActionDescriptor {
+        uuid: a.uuid.clone(),
+        plugin_uuid: a.plugin_uuid.clone(),
+        name: a.name.clone(),
+        category: a.category.clone(),
+        tooltip: a.tooltip.clone(),
+        icon: a.icon.clone(),
+        default_title: a.default_title.clone(),
+        default_color: a.default_color.clone(),
+        default_image: a.default_image.clone(),
+        hide_title: a.hide_title,
+        hidden: a.hidden,
+        controllers: ctrls,
+        settings_schema: schema,
+        provider: a.provider,
+    }
+}
+
+/// Report whether the action can bind to the given controller type.
+/// When `controllers` is empty, Keypad is assumed by convention.
+pub fn supports_controller(a: ActionDescriptor, c: pc_deck.ControllerType) -> bool {
+    if (a.controllers.is_empty()) {
+        return c == .Keypad
+    }
+    for item in a.controllers {
+        if (item == c) {
+            return true
+        }
+    }
+    false
+}
+
+/// Describes a plugin and its available actions independently of its runtime backend.
+@derive(std.Eq, std.Show, std.Json)
+pub struct Manifest {
+    pub uuid: str,
+    pub name: str,
+    pub version: str,
+    @std.Json(omit_empty)
+    pub author: str,
+    @std.Json(omit_empty)
+    pub description: str,
+    @std.Json(omit_empty)
+    pub icon: str,
+    @std.Json(rename: "categoryIcon", omit_empty)
+    pub category_icon: str,
+    pub provider: ProviderKind,
+    @std.Json(default)
+    pub required: bool,
+    @std.Json(rename: "globalSettingsSchema", omit_empty)
+    pub global_settings_schema: Vec<SettingField>,
+    pub actions: Vec<ActionDescriptor>,
+}
+
+/// Deep-clone a plugin Manifest.
+pub fn clone_manifest(m: Manifest) -> Manifest {
+    let gs: Vec<SettingField> = []
+    for f in m.global_settings_schema {
+        gs.push(clone_setting_field(f))
+    }
+    let acts: Vec<ActionDescriptor> = []
+    for a in m.actions {
+        acts.push(clone_action(a))
+    }
+    Manifest {
+        uuid: m.uuid.clone(),
+        name: m.name.clone(),
+        version: m.version.clone(),
+        author: m.author.clone(),
+        description: m.description.clone(),
+        icon: m.icon.clone(),
+        category_icon: m.category_icon.clone(),
+        provider: m.provider,
+        required: m.required,
+        global_settings_schema: gs,
+        actions: acts,
+    }
+}
+
+/// Verify required metadata and action uniqueness in a plugin manifest.
+pub fn validate_manifest(m: Manifest) fails { PluginError } {
+    if (m.uuid.trim().is_empty()) {
+        fail plugin_err("plugin manifest UUID is required")
+    }
+    if (m.name.trim().is_empty()) {
+        fail plugin_err("plugin '${m.uuid}' manifest Name is required")
+    }
+    let seen: Set<str> = Set.new()
+    for i in 0..m.actions.len() {
+        let act = m.actions[i]
+        let uuid = act.uuid.trim()
+        if (uuid.is_empty()) {
+            fail plugin_err("plugin '${m.uuid}' action[$i] UUID is required")
+        }
+        if (act.name.trim().is_empty()) {
+            fail plugin_err("plugin '${m.uuid}' action '$uuid' Name is required")
+        }
+        if (seen.contains(uuid)) {
+            fail plugin_err("plugin '${m.uuid}' declares duplicate action UUID '$uuid'")
+        }
+        let _ = seen.insert(uuid)
+    }
+}

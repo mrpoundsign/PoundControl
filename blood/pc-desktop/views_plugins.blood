@@ -1,0 +1,97 @@
+namespace pc_desktop
+
+// Plugins Overview tab (Catalogs, Updates, Features & Plugins list, WASM/sdPlugin status).
+
+pub fn draw_plugins_overview(s: DesktopState, mut v: ui.View<DesktopMsg>) {
+    let body_st = v.style(ui.Style {
+        bg: .Some(pc_kit.bg())
+        pad: ui.Insets.all(20.0)
+    })
+    let title_st = pc_kit.st_title(mut v)
+    let muted_st = pc_kit.st_muted(mut v)
+    let desc_st = pc_kit.st_secondary(mut v)
+
+    v.scroll("pl_sc", ui.Box.col(16.0).with_w(.Fill).with_h(.Fill).with_style(body_st)) { mut v =>
+        // Card 1: Plugin Catalogs & Updates
+        pc_kit.card(mut v, "cat_card", .Fill, .Hug, 12.0, 18.0) { mut v =>
+            pc_kit.section_header(
+                mut v,
+                "cat_sh",
+                "Plugin Catalogs & Updates",
+                "Browse verified curated plugins (Ed25519 signed), reload WASM reactors, or check for updates.",
+            ) { mut v =>
+                let nd_dot = if (s.node_ready) { pc_kit.success() } else { pc_kit.warning() }
+                let nd_bg = if (s.node_ready) { pc_kit.success_bg() } else { pc_kit.warning_bg() }
+                let nd_bd = if (s.node_ready) { pc_kit.success_border() } else { pc_kit.warning_border() }
+                pc_kit.status_pill(mut v, "node_st", nd_dot, s.node_label, nd_bg, pc_kit.fg(), .Some(nd_bd))
+            }
+
+            v.row("cat_btns", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                pc_kit.btn(mut v, "br_cur", "Browse Curated Plugins", .Primary, .Some(.Search), false, .OpenModal { modal: .CuratedPlugins })
+                pc_kit.btn(mut v, "rel_pl", "Reload Plugins", .Secondary, .Some(.Refresh), false, .ReloadPlugins)
+                pc_kit.btn(mut v, "chk_up", "Check for Plugin Updates", .Secondary, .Some(.Download), false, .CheckUpdates)
+                v.space()
+                pc_kit.btn(mut v, "cfg_wasm", "Host Settings", .Ghost, .Some(.Settings), false, .SetSettingsTab { tab: .Plugins })
+            }
+        }
+
+        // Card 2: Features & Installed Plugins
+        pc_kit.card(mut v, "feat_card", .Fill, .Hug, 10.0, 18.0) { mut v =>
+            pc_kit.section_header(
+                mut v,
+                "feat_sh",
+                "Features & Plugins",
+                "Toggle built-in capabilities or installed WASM / .sdPlugin packages and jump directly to configuration.",
+            ) { mut v =>
+                pc_kit.badge(mut v, "pcnt", "${s.plugins.len()} plugins", pc_kit.card_elevated(), pc_kit.fg_secondary(), .Some(pc_kit.border()), true)
+            }
+
+            for i in 0..s.plugins.len() {
+                let p = s.plugins[i]
+                let row_st = v.style(ui.Style {
+                    bg: .Some(pc_kit.subtle_bg())
+                    border_w: 1.0
+                    border: .Some(pc_kit.border_subtle())
+                    radius: 8.0
+                    pad: ui.Insets.xy(14.0, 11.0)
+                })
+                v.row("pl_${i}", ui.Box.row(12.0).with_w(.Fill).with_h(.Hug).with_align(.Center).with_style(row_st)) { mut v =>
+                    pc_kit.checkbox(mut v, "en_${i}", "", p.enabled, .TogglePluginEnabled { index: i })
+                    let plug_img = s.icon_textures.lookup(p.icon_uri) ?? ui.ImageId.none()
+                    if (!plug_img.is_none()) {
+                        v.image("pic_${i}", ui.Size { w: 24.0, h: 24.0 }, plug_img)
+                    } else {
+                        pc_kit.draw_icon(mut v, "pic_fb_${i}", if (p.kind_label == ".sdPlugin") { .Grid } else { .Plugins }, 18.0, pc_kit.fg_secondary())
+                    }
+                    v.col("meta", ui.Box.col(3.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+                        v.row("top", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                            v.text("nm", p.name, title_st)
+                            let (kbg, kfg, kbd): (ui.Color, ui.Color, ui.Color) = if (p.kind_label == "WASM") {
+                                (pc_kit.primary_tint(), pc_kit.primary(), pc_kit.deep_sky())
+                            } else if (p.kind_label == ".sdPlugin") {
+                                (pc_kit.warning_bg(), pc_kit.warning(), pc_kit.warning_border())
+                            } else {
+                                (pc_kit.card_elevated(), pc_kit.fg_secondary(), pc_kit.border())
+                            }
+                            pc_kit.badge(mut v, "kd", p.kind_label, kbg, kfg, .Some(kbd), false)
+                            pc_kit.badge(mut v, "ac", "${p.action_count} actions", pc_kit.card_elevated(), pc_kit.fg_secondary(), .Some(pc_kit.border()), false)
+                            if (p.required) {
+                                pc_kit.badge(mut v, "req", "Required", pc_kit.success_bg(), pc_kit.success(), .Some(pc_kit.success_border()), false)
+                            }
+                        }
+                        v.text("ds", p.description, desc_st)
+                        if (!p.allowed_hosts.is_empty()) {
+                            v.text("ah", "Allowed hosts: ${p.allowed_hosts}", muted_st)
+                        }
+                    }
+                    if (p.is_sdplugin) {
+                        pc_kit.btn(mut v, "pi_${i}", "Launch PI", .Secondary, .Some(.ExternalLink), false, .OpenActionPI)
+                    }
+                    if (p.has_settings) {
+                        pc_kit.btn(mut v, "cfg_${i}", "Configure", .Secondary, .Some(.Settings), false, .SelectPluginConfigByUuid { plugin_uuid: p.uuid.clone() })
+                    }
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,379 @@
+namespace pc_desktop
+
+// Modal dialogs & Sequence Mode: Multi-Action Editor, Curated Plugins Browser,
+// Icon Picker, Create Icon Pack, Hotkey Capture, Logs Viewer, App Update, New Profile, Grid Size.
+
+fn draw_multi_action_modal(s: DesktopState, mut v: ui.View<DesktopMsg>) {
+    let title_st = pc_kit.st_title(mut v)
+    let muted_st = pc_kit.st_muted(mut v)
+    let total_ms: i64 = 0
+    let active_cnt: u64 = 0u64
+    for i in 0..s.multi_steps.len() {
+        if (!s.multi_steps[i].muted) {
+            active_cnt += 1u64
+            if (s.multi_steps[i].is_delay) { total_ms += s.multi_steps[i].delay_ms }
+        }
+    }
+
+    pc_kit.modal(mut v, "ma_modal", true, s.multi_title, 780.0, .CloseModal) { mut v =>
+        v.row("ma_bar", ui.Box.row(10.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+            pc_kit.badge(mut v, "ma_tr", "WHEN BUTTON PRESSED", pc_kit.success_bg(), pc_kit.success(), .Some(pc_kit.success_border()), true)
+            pc_kit.badge(mut v, "ma_sum", "${active_cnt} active • ${total_ms} ms delay", pc_kit.card_elevated(), pc_kit.fg_secondary(), .Some(pc_kit.border()), true)
+            v.space()
+            pc_kit.checkbox(mut v, "ma_coe", "Continue on Error", s.multi_continue_on_error, .ToggleMultiContinue)
+            pc_kit.btn(mut v, "ma_wait", "+ Wait", .Secondary, .Some(.Plus), false, .AddMultiWait)
+            pc_kit.btn(mut v, "ma_run", "Test Run", .Primary, .Some(.Play), false, .TestRunMulti)
+        }
+
+        v.scroll("ma_sc", ui.Box.col(6.0).with_w(.Fill).with_h(.Fixed { pt: 360.0 })) { mut v =>
+            for i in 0..s.multi_steps.len() {
+                let stp = s.multi_steps[i]
+                let is_sel = i == s.multi_selected_idx
+                let card_st = v.style(ui.Style {
+                    bg: .Some(if (is_sel) { pc_kit.primary_tint() } else { pc_kit.subtle_bg() })
+                    border_w: if (is_sel) { 1.5 } else { 1.0 }
+                    border: .Some(if (is_sel) { pc_kit.primary() } else { pc_kit.border_subtle() })
+                    radius: 8.0
+                    pad: ui.Insets.xy(12.0, 9.0)
+                })
+                let accent = pc_kit.parse_hex_color(stp.accent_hex, pc_kit.primary())
+                v.row("ms_${i}", ui.Box.row(10.0).with_w(.Fill).with_h(.Hug).with_align(.Center).with_style(card_st)) { mut v =>
+                    v.on_click(.SelectMultiStep { index: i })
+                    pc_kit.draw_icon(mut v, "ic", stp.icon, 16.0, if (stp.muted) { pc_kit.muted() } else { accent })
+                    v.col("meta", ui.Box.col(3.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+                        v.text("t", stp.title, title_st)
+                        if (stp.is_delay) {
+                            v.row("dp", ui.Box.row(5.0).with_w(.Hug).with_h(.Hug).with_align(.Center)) { mut v =>
+                                pc_kit.badge(mut v, "dv", "${stp.delay_ms} ms", pc_kit.input_bg(), pc_kit.fg(), .Some(pc_kit.border()), false)
+                                pc_kit.btn(mut v, "d100", "100ms", .Ghost, .None, false, .SetMultiStepDelay { index: i, ms: 100 })
+                                pc_kit.btn(mut v, "d250", "250ms", .Ghost, .None, false, .SetMultiStepDelay { index: i, ms: 250 })
+                                pc_kit.btn(mut v, "d500", "500ms", .Ghost, .None, false, .SetMultiStepDelay { index: i, ms: 500 })
+                                pc_kit.btn(mut v, "d1s", "1s", .Ghost, .None, false, .SetMultiStepDelay { index: i, ms: 1000 })
+                            }
+                        } else {
+                            v.text("d", if (stp.muted) { "Muted • ${stp.detail}" } else { stp.detail }, muted_st)
+                        }
+                    }
+                    pc_kit.btn(mut v, "up_${i}", "", .Icon, .Some(.ChevronUp), false, .MoveMultiStepUp { index: i })
+                    pc_kit.btn(mut v, "dn_${i}", "", .Icon, .Some(.ChevronDown), false, .MoveMultiStepDown { index: i })
+                    pc_kit.btn(mut v, "mt_${i}", "", .Icon, .Some(if (stp.muted) { .EyeOff } else { .Eye }), false, .ToggleMultiStepMute { index: i })
+                    pc_kit.btn(mut v, "cp_${i}", "", .Icon, .Some(.Copy), false, .DuplicateMultiStep { index: i })
+                    pc_kit.btn(mut v, "dl_${i}", "", .Icon, .Some(.Trash), false, .DeleteMultiStep { index: i })
+                }
+            }
+        }
+
+        v.row("ma_ft", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+            v.text("ma_hint", "Max recursion depth guarded at 8 levels.", muted_st)
+            v.space()
+            pc_kit.btn(mut v, "ma_done", "Done", .Primary, .Some(.Check), false, .CloseModal)
+        }
+    }
+}
+
+fn draw_curated_plugins_modal(s: DesktopState, mut v: ui.View<DesktopMsg>) {
+    let title_st = pc_kit.st_title(mut v)
+    let muted_st = pc_kit.st_muted(mut v)
+    let desc_st = pc_kit.st_secondary(mut v)
+    let q = std.text.ascii_lower_str(s.curated_query.trim())
+
+    pc_kit.modal(mut v, "cur_modal", true, "Curated Plugins", 740.0, .CloseModal) { mut v =>
+        v.row("cur_top", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+            pc_kit.search_input(mut v, "cur_s", "Search curated plugins by name, author, category, or ID...", s.curated_query, .Fill, { move text => .SetCuratedQuery { text } }, .None)
+            pc_kit.btn(mut v, "cur_ref", "Refresh", .Secondary, .Some(.Refresh), false, .ReloadPlugins)
+        }
+
+        v.scroll("cur_sc", ui.Box.col(8.0).with_w(.Fill).with_h(.Fixed { pt: 360.0 })) { mut v =>
+            for i in 0..s.curated_plugins.len() {
+                let p = s.curated_plugins[i]
+                if (!q.is_empty() && !std.text.ascii_lower_str(p.name).contains(q) && !std.text.ascii_lower_str(p.author).contains(q) && !std.text.ascii_lower_str(p.id).contains(q)) {
+                    continue
+                }
+                let card_st = v.style(ui.Style {
+                    bg: .Some(pc_kit.subtle_bg())
+                    border_w: 1.0
+                    border: .Some(pc_kit.border_subtle())
+                    radius: 8.0
+                    pad: ui.Insets.all(12.0)
+                })
+                let accent = pc_kit.parse_hex_color(p.accent_hex, pc_kit.primary())
+                v.row("cp_${i}", ui.Box.row(12.0).with_w(.Fill).with_h(.Hug).with_align(.Center).with_style(card_st)) { mut v =>
+                    let ic_bg = v.style(ui.Style { bg: .Some(pc_kit.card_elevated()), border_w: 1.0, border: .Some(accent), radius: 8.0 })
+                    v.row("ib", ui.Box.row(0.0).with_w(.Fixed { pt: 40.0 }).with_h(.Fixed { pt: 40.0 }).with_align(.Center).with_justify(.Center).with_style(ic_bg)) { mut v =>
+                        pc_kit.draw_icon(mut v, "ic", p.icon, 20.0, accent)
+                    }
+                    v.col("meta", ui.Box.col(3.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+                        v.row("hd", ui.Box.row(6.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                            v.text("nm", p.name, title_st)
+                            pc_kit.badge(mut v, "kd", p.kind_label, if (p.kind_label == "WASM") { pc_kit.primary_tint() } else { pc_kit.warning_bg() }, if (p.kind_label == "WASM") { pc_kit.primary() } else { pc_kit.warning() }, .None, false)
+                            if (p.featured) {
+                                pc_kit.badge(mut v, "ft", "Featured", pc_kit.warning_bg(), pc_kit.warning(), .Some(pc_kit.warning_border()), false)
+                            }
+                            if (p.verified_ed25519) {
+                                pc_kit.badge(mut v, "ed", "Ed25519 Verified", pc_kit.success_bg(), pc_kit.success(), .Some(pc_kit.success_border()), false)
+                            }
+                        }
+                        v.text("id", "${p.id}  •  by ${p.author}  •  ${p.category}  •  v${p.version}", muted_st)
+                        v.text("ds", p.description, desc_st)
+                        if (!p.allowed_hosts.is_empty()) {
+                            v.text("ah", "Allowed hosts: ${p.allowed_hosts}", muted_st)
+                        }
+                    }
+                    let act_lbl = if (p.has_update) { "Update" } else if (p.installed) { "Uninstall" } else { "Install" }
+                    let act_kind = if (p.installed && !p.has_update) { pc_kit.BtnKind.Danger } else { pc_kit.BtnKind.Primary }
+                    pc_kit.btn(mut v, "btn_${i}", act_lbl, act_kind, .None, false, .CuratedAction { index: i })
+                }
+            }
+        }
+    }
+}
+
+fn draw_icon_picker_modal(s: DesktopState, mut v: ui.View<DesktopMsg>) {
+    let q = std.text.ascii_lower_str(s.icon_query.trim())
+    let tint_opts = icon_tint_options()
+    let muted_st = pc_kit.st_muted(mut v)
+    let title_st = pc_kit.st_title(mut v)
+
+    pc_kit.modal(mut v, "ic_modal", true, "Pick Button Icon", 740.0, .CloseModal) { mut v =>
+        v.row("ip_top", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+            pc_kit.search_input(mut v, "ic_s", "Search icons by name or tag...", s.icon_query, .Fill, { move text => .SetIconQuery { text } }, .None)
+            pc_kit.dropdown(
+                mut v,
+                "ic_tint",
+                tint_opts.view_of(),
+                s.icon_tint_idx,
+                s.open_dropdown is .IconPickerTint,
+                190.0,
+                .ToggleDropdown { dd: .IconPickerTint },
+                |idx: u64| -> DesktopMsg { .PickIconTint { index: idx } },
+            )
+        }
+
+        // Icon grid (4 per row)
+        let filtered: Vec<u64> = []
+        for i in 0..s.icon_items.len() {
+            let it = s.icon_items[i]
+            if (q.is_empty() || std.text.ascii_lower_str(it.name).contains(q) || std.text.ascii_lower_str(it.tags).contains(q)) {
+                filtered.push(i)
+            }
+        }
+        v.scroll("ic_sc", ui.Box.col(8.0).with_w(.Fill).with_h(.Fixed { pt: 290.0 })) { mut v =>
+            let cols: u64 = 4u64
+            let r: u64 = 0u64
+            while (r * cols < filtered.len()) {
+                v.row("ir_${r}", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+                    for c in 0..cols {
+                        let pos = r * cols + c
+                        if (pos >= filtered.len()) { break }
+                        let orig = filtered[pos]
+                        let it = s.icon_items[orig]
+                        let is_sel = orig == s.icon_selected_idx
+                        let tile_st = v.style(ui.Style {
+                            bg: .Some(if (is_sel) { pc_kit.primary_tint() } else { pc_kit.subtle_bg() })
+                            border_w: if (is_sel) { 2.0 } else { 1.0 }
+                            border: .Some(if (is_sel) { pc_kit.primary() } else { pc_kit.border_subtle() })
+                            radius: 8.0
+                            pad: ui.Insets.all(10.0)
+                        })
+                        let ic_col = if (s.icon_tint_idx == 0u64) {
+                            pc_kit.fg()
+                        } else if (s.icon_tint_idx == 1u64) {
+                            pc_kit.primary()
+                        } else {
+                            pc_kit.parse_hex_color(it.accent_hex, pc_kit.primary())
+                        }
+                        v.col("it_${orig}", ui.Box.col(5.0).with_w(.Fill).with_h(.Hug).with_align(.Center).with_style(tile_st)) { mut v =>
+                            v.on_click(.SelectIconItem { index: orig })
+                            pc_kit.draw_icon(mut v, "g", it.icon, 26.0, ic_col)
+                            v.text("nm", it.name, pc_kit.st_caption(mut v))
+                        }
+                    }
+                }
+                r += 1u64
+            }
+        }
+
+        pc_kit.divider(mut v, "ic_div")
+        v.row("ic_ft", ui.Box.row(10.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+            if (s.icon_selected_idx < s.icon_items.len()) {
+                let sel = s.icon_items[s.icon_selected_idx]
+                v.col("im", ui.Box.col(1.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+                    v.text("sn", sel.name, title_st)
+                    v.text("sm", "${sel.pack_name} • ${sel.category}", muted_st)
+                }
+            } else {
+                v.space()
+            }
+            pc_kit.btn(mut v, "ic_cancel", "Cancel", .Secondary, .None, false, .CloseModal)
+            pc_kit.btn(mut v, "ic_use", "Use Icon", .Primary, .Some(.Check), false, .UseSelectedIcon)
+        }
+    }
+}
+
+fn draw_create_icon_pack_modal(s: DesktopState, mut v: ui.View<DesktopMsg>) {
+    pc_kit.modal(mut v, "cip_modal", true, "Create Icon Pack", 520.0, .CloseModal) { mut v =>
+        pc_kit.form_row(mut v, "cp_nm", "Pack Name", 110.0) { mut v =>
+            pc_kit.text_input(mut v, "cp_nmi", "My Stream Icons", s.new_pack_name, .Fill, { move text => .SetNewPackName { text } })
+        }
+        pc_kit.form_row(mut v, "cp_id", "Pack ID", 110.0) { mut v =>
+            pc_kit.text_input(mut v, "cp_idi", "com.user.my-icons", s.new_pack_id, .Fill, { move text => .SetNewPackId { text } })
+        }
+        pc_kit.form_row(mut v, "cp_au", "Author", 110.0) { mut v =>
+            pc_kit.text_input(mut v, "cp_aui", "mrpoundsign", s.new_pack_author, .Fill, { move text => .SetNewPackAuthor { text } })
+        }
+        pc_kit.form_row(mut v, "cp_lc", "License", 110.0) { mut v =>
+            pc_kit.text_input(mut v, "cp_lci", "CC-BY-4.0", s.new_pack_license, .Fill, { move text => .SetNewPackLicense { text } })
+        }
+        pc_kit.form_row(mut v, "cp_ds", "Description", 110.0) { mut v =>
+            pc_kit.text_input(mut v, "cp_dsi", "Custom SVG/PNG icons", s.new_pack_desc, .Fill, { move text => .SetNewPackDesc { text } })
+        }
+        v.row("cp_btns", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+            v.space()
+            pc_kit.btn(mut v, "cp_c", "Cancel", .Secondary, .None, false, .CloseModal)
+            pc_kit.btn(mut v, "cp_ok", "Create Pack", .Primary, .Some(.Plus), false, .CreateIconPackConfirm)
+        }
+    }
+}
+
+fn draw_hotkey_capture_modal(s: DesktopState, mut v: ui.View<DesktopMsg>) {
+    let chord = format_hotkey_chord(s.hk_ctrl, s.hk_shift, s.hk_alt, s.hk_win, s.hk_key)
+    let pad_st = v.style(ui.Style {
+        bg: .Some(pc_kit.inset())
+        border_w: 1.5
+        border: .Some(pc_kit.primary())
+        radius: 10.0
+        pad: ui.Insets.xy(16.0, 22.0)
+    })
+    let big_st = v.style(ui.Style { font: ui.Font.sized(20.0, ui.FACE_BOLD), color: .Some(pc_kit.fg()) })
+
+    pc_kit.modal(mut v, "hk_modal", true, "Capture Global Hotkey", 460.0, .CloseModal) { mut v =>
+        v.col("hk_pad", ui.Box.col(4.0).with_w(.Fill).with_h(.Hug).with_align(.Center).with_style(pad_st)) { mut v =>
+            v.text("ch", if (chord.is_empty()) { "Press modifiers + key" } else { chord }, big_st)
+            v.text("ht", "Select modifiers and enter the target key below", pc_kit.st_muted(mut v))
+        }
+        v.row("hk_mods", ui.Box.row(12.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+            pc_kit.checkbox(mut v, "hm_c", "Ctrl", s.hk_ctrl, .ToggleHkCtrl)
+            pc_kit.checkbox(mut v, "hm_s", "Shift", s.hk_shift, .ToggleHkShift)
+            pc_kit.checkbox(mut v, "hm_a", "Alt", s.hk_alt, .ToggleHkAlt)
+            pc_kit.checkbox(mut v, "hm_w", "Win", s.hk_win, .ToggleHkWin)
+        }
+        pc_kit.form_row(mut v, "hk_kr", "Key", 60.0) { mut v =>
+            pc_kit.text_input(mut v, "hk_ki", "1, M, F9, Space...", s.hk_key, .Fill, { move text => .SetHkKey { text } })
+        }
+        v.row("hk_btns", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+            pc_kit.btn(mut v, "hk_clr", "Clear", .Danger, .Some(.Trash), false, .ClearHotkey)
+            v.space()
+            pc_kit.btn(mut v, "hk_can", "Cancel", .Secondary, .None, false, .CloseModal)
+            pc_kit.btn(mut v, "hk_ok", "Apply Hotkey", .Primary, .Some(.Check), false, .ApplyHotkey)
+        }
+    }
+}
+
+fn draw_logs_modal(s: DesktopState, mut v: ui.View<DesktopMsg>) {
+    let lvls = log_level_options()
+    let q = std.text.ascii_lower_str(s.log_query.trim())
+    let mono_st = pc_kit.st_mono(mut v)
+    let muted_st = pc_kit.st_muted(mut v)
+
+    pc_kit.modal(mut v, "lg_modal", true, "Application Logs", 760.0, .CloseModal) { mut v =>
+        v.row("lg_top", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+            pc_kit.dropdown(
+                mut v,
+                "lg_lv",
+                lvls.view_of(),
+                s.log_level_idx,
+                s.open_dropdown is .LogLevel,
+                110.0,
+                .ToggleDropdown { dd: .LogLevel },
+                |idx: u64| -> DesktopMsg { .PickLogLevel { index: idx } },
+            )
+            pc_kit.search_input(mut v, "lg_s", "Filter by source or message...", s.log_query, .Fill, { move text => .SetLogQuery { text } }, .None)
+            pc_kit.btn(mut v, "lg_clr", "Clear", .Danger, .Some(.Trash), false, .ClearLogs)
+        }
+        let well_st = v.style(ui.Style {
+            bg: .Some(pc_kit.inset())
+            border_w: 1.0
+            border: .Some(pc_kit.border_subtle())
+            radius: 8.0
+            pad: ui.Insets.all(10.0)
+        })
+        v.scroll("lg_sc", ui.Box.col(4.0).with_w(.Fill).with_h(.Fixed { pt: 340.0 }).with_style(well_st)) { mut v =>
+            for i in 0..s.logs.len() {
+                let row = s.logs[i]
+                let row_rank: u64 = if (row.level == "DEBUG") { 0u64 } else if (row.level == "INFO") { 1u64 } else if (row.level == "WARN") { 2u64 } else { 3u64 }
+                if (row_rank < s.log_level_idx) { continue }
+                if (!q.is_empty() && !std.text.ascii_lower_str(row.source).contains(q) && !std.text.ascii_lower_str(row.message).contains(q)) {
+                    continue
+                }
+                let lcol = if (row.level == "ERROR") { pc_kit.error() } else if (row.level == "WARN") { pc_kit.warning() } else if (row.level == "INFO") { pc_kit.primary() } else { pc_kit.muted() }
+                v.row("lr_${i}", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                    v.text("ts", row.timestamp, muted_st)
+                    pc_kit.badge(mut v, "lv", row.level, pc_kit.card_elevated(), lcol, .None, false)
+                    v.text("sr", "[${row.source}]", muted_st)
+                    v.text("ms", row.message, mono_st)
+                }
+            }
+        }
+    }
+}
+
+fn draw_update_modal(s: DesktopState, mut v: ui.View<DesktopMsg>) {
+    pc_kit.modal(mut v, "up_modal", true, "PoundControl Update", 480.0, .CloseModal) { mut v =>
+        v.text("up_t", "Installed: ${s.version_str}  •  Latest: v${s.update_latest_version}", pc_kit.st_title(mut v))
+        v.text("up_n", s.update_notes, pc_kit.st_secondary(mut v))
+        v.text("up_s", "Downloads are SHA-256 verified against GitHub Releases SHA256SUMS.txt.", pc_kit.st_muted(mut v))
+        v.row("up_b", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+            v.space()
+            pc_kit.btn(mut v, "up_ok", "Close", .Primary, .None, false, .CloseModal)
+        }
+    }
+}
+
+fn draw_new_profile_modal(s: DesktopState, mut v: ui.View<DesktopMsg>) {
+    pc_kit.modal(mut v, "np_modal", true, "Create Deck Profile", 420.0, .CloseModal) { mut v =>
+        pc_kit.form_row(mut v, "np_r", "Name", 70.0) { mut v =>
+            pc_kit.text_input(mut v, "np_i", "e.g. Coding, Podcast, BRB", s.new_profile_name, .Fill, { move text => .SetNewProfileName { text } })
+        }
+        v.row("np_b", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+            v.space()
+            pc_kit.btn(mut v, "np_c", "Cancel", .Secondary, .None, false, .CloseModal)
+            pc_kit.btn(mut v, "np_ok", "Create", .Primary, .Some(.Plus), false, .CreateProfileConfirm)
+        }
+    }
+}
+
+fn draw_grid_size_modal(s: DesktopState, mut v: ui.View<DesktopMsg>) {
+    pc_kit.modal(mut v, "gs_modal", true, "Deck Grid Size", 440.0, .CloseModal) { mut v =>
+        v.row("gs_pre", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+            pc_kit.btn(mut v, "g3x2", "3x2 (Mini)", .Secondary, .None, s.grid_cols == 3 && s.grid_rows == 2, .PickGridPreset { cols: 3, rows: 2 })
+            pc_kit.btn(mut v, "g5x3", "5x3 (Std)", .Secondary, .None, s.grid_cols == 5 && s.grid_rows == 3, .PickGridPreset { cols: 5, rows: 3 })
+            pc_kit.btn(mut v, "g8x4", "8x4 (XL)", .Secondary, .None, s.grid_cols == 8 && s.grid_rows == 4, .PickGridPreset { cols: 8, rows: 4 })
+        }
+        pc_kit.form_row(mut v, "gs_c", "Columns", 90.0) { mut v =>
+            pc_kit.text_input(mut v, "gc_i", "5", s.draft_cols, .Fixed { pt: 100.0 }, { move text => .SetDraftCols { text } })
+        }
+        pc_kit.form_row(mut v, "gs_r", "Rows", 90.0) { mut v =>
+            pc_kit.text_input(mut v, "gr_i", "3", s.draft_rows, .Fixed { pt: 100.0 }, { move text => .SetDraftRows { text } })
+        }
+        v.row("gs_b", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+            v.space()
+            pc_kit.btn(mut v, "gs_cn", "Cancel", .Secondary, .None, false, .CloseModal)
+            pc_kit.btn(mut v, "gs_ok", "Apply", .Primary, .Some(.Check), false, .ApplyGridSize)
+        }
+    }
+}
+
+pub fn draw_active_modal(s: DesktopState, mut v: ui.View<DesktopMsg>) {
+    match (s.active_modal) {
+        .None => ()
+        .MultiAction => draw_multi_action_modal(s, mut v)
+        .CuratedPlugins => draw_curated_plugins_modal(s, mut v)
+        .IconPicker => draw_icon_picker_modal(s, mut v)
+        .CreateIconPack => draw_create_icon_pack_modal(s, mut v)
+        .HotkeyCapture => draw_hotkey_capture_modal(s, mut v)
+        .Logs => draw_logs_modal(s, mut v)
+        .Update => draw_update_modal(s, mut v)
+        .NewProfile => draw_new_profile_modal(s, mut v)
+        .GridSize => draw_grid_size_modal(s, mut v)
+    }
+}

@@ -1,0 +1,684 @@
+namespace pc_plugin
+
+// Plugin registry, catalog grouping/search, hidden-action filtering,
+// bounded dynamic options cache, and event routing helpers.
+
+/// Default maximum number of cached dynamic options keys in Registry.
+pub const DEFAULT_OPTIONS_CACHE_MAX: u64 = 64
+
+/// Bounded FIFO/LRU cache for dynamic inspector `SelectOption` lists.
+pub struct OptionsCache {
+    pub max_entries: u64,
+    pub entries: Map<str, Vec<SelectOption>>,
+    pub order: Vec<str>,
+}
+
+/// Construct an OptionsCache bounded to `max_entries` keys (minimum 1).
+pub fn new_options_cache(max_entries: u64) -> OptionsCache {
+    let cap = if (max_entries == 0) { 1 } else { max_entries }
+    OptionsCache {
+        max_entries: cap,
+        entries: Map.new(),
+        order: [],
+    }
+}
+
+priv fn clone_options(src: Vec<SelectOption>) -> Vec<SelectOption> {
+    let out: Vec<SelectOption> = []
+    for o in src {
+        out.push(SelectOption { label: o.label.clone(), value: o.value.clone() })
+    }
+    out
+}
+
+priv fn touch_order(mut order: Vec<str>, key: str) {
+    let next: Vec<str> = []
+    for k in order {
+        if (k != key) {
+            next.push(k.clone())
+        }
+    }
+    next.push(key.clone())
+    order = next
+}
+
+/// Look up cached dynamic options by key (returns a cloned slice).
+pub fn options_cache_get(c: OptionsCache, key: str) -> Option<Vec<SelectOption>> {
+    let .Some(opts) = c.entries.lookup(key) else {
+        return .None
+    }
+    .Some(clone_options(opts))
+}
+
+/// Look up cached dynamic options and mark `key` most-recently-used.
+pub fn options_cache_get_lru(mut c: OptionsCache, key: str) -> Option<Vec<SelectOption>> {
+    let .Some(opts) = c.entries.lookup(key) else {
+        return .None
+    }
+    touch_order(mut c.order, key)
+    .Some(clone_options(opts))
+}
+
+/// Insert or replace cached dynamic options, evicting the oldest key when exceeding `max_entries`.
+pub fn options_cache_put(mut c: OptionsCache, key: str, opts: Vec<SelectOption>) {
+    let k = key.trim()
+    if (k.is_empty()) {
+        return
+    }
+    c.entries.insert(k.clone(), clone_options(opts))
+    touch_order(mut c.order, k)
+    while (c.order.len() > c.max_entries && !c.order.is_empty()) {
+        let oldest = c.order[0].clone()
+        let rest: Vec<str> = []
+        for i in 1..c.order.len() {
+            rest.push(c.order[i].clone())
+        }
+        c.order = rest
+        let _ = c.entries.remove(oldest)
+    }
+}
+
+/// Remove a single key from the dynamic options cache.
+pub fn options_cache_invalidate(mut c: OptionsCache, key: str) -> bool {
+    if c.entries.remove(key) is .None {
+        return false
+    }
+    let next: Vec<str> = []
+    for k in c.order {
+        if (k != key) {
+            next.push(k.clone())
+        }
+    }
+    c.order = next
+    true
+}
+
+/// Clear all entries from the dynamic options cache.
+pub fn options_cache_clear(mut c: OptionsCache) {
+    c.entries = Map.new()
+    c.order.clear()
+}
+
+/// Metadata stored for each registered plugin provider.
+pub struct ProviderEntry {
+    pub id: str,
+    pub name: str,
+    pub kind: ProviderKind,
+    pub manifests: Vec<Manifest>,
+    pub has_dynamic_options: bool,
+    pub has_property_inspector: bool,
+    pub error_message: str,
+}
+
+priv struct RegisteredAction {
+    desc: ActionDescriptor,
+    plugin_uuid: str,
+    plugin_name: str,
+    provider_id: str,
+    provider_kind: ProviderKind,
+}
+
+/// Group of catalog actions sharing a category heading.
+@derive(std.Eq, std.Show)
+pub struct CatalogGroup {
+    pub category: str,
+    pub actions: Vec<ActionDescriptor>,
+}
+
+/// Unified registry aggregating plugin providers, action metadata, enabled state,
+/// catalog search/grouping, dynamic options caching, and dispatch routing.
+pub struct Registry {
+    providers: Vec<ProviderEntry>,
+    actions: Map<str, RegisteredAction>,
+    disabled: Set<str>,
+    pub options_cache: OptionsCache,
+}
+
+/// Create an empty Registry with default bounded dynamic options cache.
+pub fn new_registry() -> Registry {
+    Registry {
+        providers: [],
+        actions: Map.new(),
+        disabled: Set.new(),
+        options_cache: new_options_cache(DEFAULT_OPTIONS_CACHE_MAX),
+    }
+}
+
+priv fn clone_provider_entry(e: ProviderEntry) -> ProviderEntry {
+    let ms: Vec<Manifest> = []
+    for m in e.manifests {
+        ms.push(clone_manifest(m))
+    }
+    ProviderEntry {
+        id: e.id.clone(),
+        name: e.name.clone(),
+        kind: e.kind,
+        manifests: ms,
+        has_dynamic_options: e.has_dynamic_options,
+        has_property_inspector: e.has_property_inspector,
+        error_message: e.error_message.clone(),
+    }
+}
+
+priv fn resolve_action_plugin_meta(act: ActionDescriptor, manifests: Vec<Manifest>) -> (str, str) {
+    let req_uuid = act.plugin_uuid.trim()
+    if (!req_uuid.is_empty()) {
+        for m in manifests {
+            if (m.uuid == req_uuid) {
+                return (m.uuid.clone(), m.name.clone())
+            }
+        }
+        return (req_uuid.clone(), req_uuid)
+    }
+    for m in manifests {
+        for ma in m.actions {
+            if (ma.uuid == act.uuid) {
+                return (m.uuid.clone(), m.name.clone())
+            }
+        }
+    }
+    if (manifests.len() == 1) {
+        return (manifests[0].uuid.clone(), manifests[0].name.clone())
+    }
+    ("", "")
+}
+
+/// Validate a provider's manifests and register its actions for dispatch routing.
+pub fn register_provider(
+    mut r: Registry,
+    id: str,
+    name: str,
+    kind: ProviderKind,
+    manifests: Vec<Manifest>,
+    actions: Vec<ActionDescriptor>,
+) fails { PluginError } {
+    let pid = id.trim()
+    if (pid.is_empty()) {
+        fail plugin_err("provider ID cannot be empty")
+    }
+    for p in r.providers {
+        if (p.id == pid) {
+            fail plugin_err("provider '$pid' is already registered")
+        }
+    }
+    for m in manifests {
+        validate_manifest(m)?
+    }
+    let seen_new: Set<str> = Set.new()
+    for act in actions {
+        let uuid = act.uuid.trim()
+        if (uuid.is_empty()) {
+            fail plugin_err("provider '$name' returned action with empty UUID")
+        }
+        if (seen_new.contains(uuid) || r.actions.contains(uuid)) {
+            fail plugin_err("duplicate action UUID '$uuid'")
+        }
+        let _ = seen_new.insert(uuid)
+    }
+    for act in actions {
+        let cp = clone_action(act)
+        let (pl_uuid, pl_name) = resolve_action_plugin_meta(cp, manifests)
+        if (cp.plugin_uuid.is_empty() && !pl_uuid.is_empty()) {
+            cp.plugin_uuid = pl_uuid.clone()
+        }
+        let key = cp.uuid.clone()
+        r.actions.insert(key, RegisteredAction {
+            desc: cp,
+            plugin_uuid: pl_uuid,
+            plugin_name: pl_name,
+            provider_id: pid.clone(),
+            provider_kind: kind,
+        })
+    }
+    for m in manifests {
+        if (m.required) {
+            let _ = r.disabled.remove(m.uuid)
+        }
+    }
+    let ms_clone: Vec<Manifest> = []
+    for m in manifests {
+        ms_clone.push(clone_manifest(m))
+    }
+    r.providers.push(ProviderEntry {
+        id: pid,
+        name: name.clone(),
+        kind,
+        manifests: ms_clone,
+        has_dynamic_options: false,
+        has_property_inspector: false,
+        error_message: "",
+    })
+}
+
+/// Remove a provider and all actions it owns from the registry.
+pub fn unregister_provider(mut r: Registry, id: str) -> bool {
+    let pid = id.trim()
+    let next_providers: Vec<ProviderEntry> = []
+    let found = false
+    for p in r.providers {
+        if (p.id == pid) {
+            found = true
+        } else {
+            next_providers.push(clone_provider_entry(p))
+        }
+    }
+    if (!found) {
+        return false
+    }
+    r.providers = next_providers
+    let to_remove: Vec<str> = []
+    r.actions.for_each { uuid, entry =>
+        if (entry.provider_id == pid) {
+            to_remove.push(uuid.clone())
+        }
+    }
+    for uuid in to_remove {
+        let _ = r.actions.remove(uuid)
+    }
+    true
+}
+
+/// Atomically replace all manifests and actions registered by `id` (registers if absent).
+pub fn replace_provider(
+    mut r: Registry,
+    id: str,
+    name: str,
+    kind: ProviderKind,
+    manifests: Vec<Manifest>,
+    actions: Vec<ActionDescriptor>,
+) fails { PluginError } {
+    let pid = id.trim()
+    if (pid.is_empty()) {
+        fail plugin_err("provider ID cannot be empty")
+    }
+    for m in manifests {
+        validate_manifest(m)?
+    }
+    let seen_new: Set<str> = Set.new()
+    for act in actions {
+        let uuid = act.uuid.trim()
+        if (uuid.is_empty()) {
+            fail plugin_err("provider '$name' returned action with empty UUID")
+        }
+        if (seen_new.contains(uuid)) {
+            fail plugin_err("provider '$name' returned duplicate action UUID '$uuid'")
+        }
+        if r.actions.lookup(uuid) is .Some(existing) {
+            if (existing.provider_id != pid) {
+                fail plugin_err("duplicate action UUID '$uuid'")
+            }
+        }
+        let _ = seen_new.insert(uuid)
+    }
+    // Remove old actions owned by pid.
+    let to_remove: Vec<str> = []
+    r.actions.for_each { uuid, entry =>
+        if (entry.provider_id == pid) {
+            to_remove.push(uuid.clone())
+        }
+    }
+    for uuid in to_remove {
+        let _ = r.actions.remove(uuid)
+    }
+    for act in actions {
+        let cp = clone_action(act)
+        let (pl_uuid, pl_name) = resolve_action_plugin_meta(cp, manifests)
+        if (cp.plugin_uuid.is_empty() && !pl_uuid.is_empty()) {
+            cp.plugin_uuid = pl_uuid.clone()
+        }
+        let key = cp.uuid.clone()
+        r.actions.insert(key, RegisteredAction {
+            desc: cp,
+            plugin_uuid: pl_uuid,
+            plugin_name: pl_name,
+            provider_id: pid.clone(),
+            provider_kind: kind,
+        })
+    }
+    for m in manifests {
+        if (m.required) {
+            let _ = r.disabled.remove(m.uuid)
+        }
+    }
+    let ms_clone: Vec<Manifest> = []
+    for m in manifests {
+        ms_clone.push(clone_manifest(m))
+    }
+    for i in 0..r.providers.len() {
+        if (r.providers[i].id == pid) {
+            r.providers[i] = ProviderEntry {
+                id: pid.clone(),
+                name: name.clone(),
+                kind,
+                manifests: ms_clone,
+                has_dynamic_options: false,
+                has_property_inspector: false,
+                error_message: "",
+            }
+            return
+        }
+    }
+    r.providers.push(ProviderEntry {
+        id: pid,
+        name: name.clone(),
+        kind,
+        manifests: ms_clone,
+        has_dynamic_options: false,
+        has_property_inspector: false,
+        error_message: "",
+    })
+}
+
+/// Record an optional error message on a registered provider (empty clears it).
+pub fn set_provider_error(mut r: Registry, provider_id: str, message: str) -> bool {
+    for i in 0..r.providers.len() {
+        if (r.providers[i].id == provider_id) {
+            let e = clone_provider_entry(r.providers[i])
+            e.error_message = message.clone()
+            r.providers[i] = e
+            return true
+        }
+    }
+    false
+}
+
+/// Return a snapshot of all registered provider entries.
+pub fn providers(r: Registry) -> Vec<ProviderEntry> {
+    let out: Vec<ProviderEntry> = []
+    for p in r.providers {
+        out.push(clone_provider_entry(p))
+    }
+    out
+}
+
+/// Look up an enabled ActionDescriptor by its globally unique UUID.
+pub fn action(r: Registry, uuid: str) -> Option<ActionDescriptor> {
+    let .Some(entry) = r.actions.lookup(uuid) else {
+        return .None
+    }
+    if (!entry.plugin_uuid.is_empty() && r.disabled.contains(entry.plugin_uuid)) {
+        return .None
+    }
+    .Some(clone_action(entry.desc))
+}
+
+/// Look up an ActionDescriptor by UUID regardless of plugin enabled state.
+pub fn action_any(r: Registry, uuid: str) -> Option<ActionDescriptor> {
+    let .Some(entry) = r.actions.lookup(uuid) else {
+        return .None
+    }
+    .Some(clone_action(entry.desc))
+}
+
+priv fn cmp_action(a: ActionDescriptor, b: ActionDescriptor) -> Ordering {
+    let c1 = std.text.cmp(a.category, b.category)
+    if (c1 != .Equal) {
+        return c1
+    }
+    let c2 = std.text.cmp(a.name, b.name)
+    if (c2 != .Equal) {
+        return c2
+    }
+    std.text.cmp(a.uuid, b.uuid)
+}
+
+/// Return all enabled actions (including `hidden: true`) sorted by category, name, UUID.
+pub fn actions(r: Registry) -> Vec<ActionDescriptor> {
+    let out: Vec<ActionDescriptor> = []
+    r.actions.for_each { _, entry =>
+        if (!entry.plugin_uuid.is_empty() && r.disabled.contains(entry.plugin_uuid)) {
+            return
+        }
+        out.push(clone_action(entry.desc))
+    }
+    out.sort_by(cmp_action)
+    out
+}
+
+/// Return enabled actions visible in the Action Catalog palette (`hidden == false`).
+pub fn catalog_actions(r: Registry) -> Vec<ActionDescriptor> {
+    let all = actions(r)
+    let out: Vec<ActionDescriptor> = []
+    for a in all {
+        if (!a.hidden) {
+            out.push(clone_action(a))
+        }
+    }
+    out
+}
+
+/// Group enabled non-hidden catalog actions by category (empty category becomes `"General"`).
+pub fn catalog_groups(r: Registry) -> Vec<CatalogGroup> {
+    let items = catalog_actions(r)
+    let groups: Vec<CatalogGroup> = []
+    for act in items {
+        let cat = if (act.category.trim().is_empty()) { SECTION_GENERAL } else { act.category.trim() }
+        let found_idx: Option<u64> = .None
+        for i in 0..groups.len() {
+            if (groups[i].category == cat) {
+                found_idx = .Some(i)
+                break
+            }
+        }
+        match found_idx {
+            .Some(idx) => {
+                let next_acts: Vec<ActionDescriptor> = []
+                for existing in groups[idx].actions {
+                    next_acts.push(clone_action(existing))
+                }
+                next_acts.push(clone_action(act))
+                let cat_name = groups[idx].category.clone()
+                groups[idx] = CatalogGroup { category: cat_name, actions: next_acts }
+            },
+            .None => {
+                groups.push(CatalogGroup { category: cat, actions: [clone_action(act)] })
+            },
+        }
+    }
+    groups.sort_by { a, b => std.text.cmp(a.category, b.category) }
+    groups
+}
+
+priv fn ascii_contains_ci(haystack: str, needle_lower: str) -> bool {
+    if (needle_lower.is_empty()) {
+        return true
+    }
+    ascii_lower_str(haystack).contains(needle_lower)
+}
+
+/// Case-insensitive search across enabled, non-hidden catalog actions.
+pub fn search_catalog(r: Registry, query: str) -> Vec<ActionDescriptor> {
+    let q = ascii_lower_str(query.trim())
+    let items = catalog_actions(r)
+    if (q.is_empty()) {
+        return items
+    }
+    let out: Vec<ActionDescriptor> = []
+    for a in items {
+        if (ascii_contains_ci(a.name, q)
+            || ascii_contains_ci(a.tooltip, q)
+            || ascii_contains_ci(a.category, q)
+            || ascii_contains_ci(a.uuid, q)
+            || ascii_contains_ci(a.plugin_uuid, q)) {
+            out.push(clone_action(a))
+        }
+    }
+    out
+}
+
+/// Look up a registered plugin manifest by plugin UUID.
+pub fn manifest(r: Registry, plugin_uuid: str) -> Option<Manifest> {
+    let pid = plugin_uuid.trim()
+    if (pid.is_empty()) {
+        return .None
+    }
+    for p in r.providers {
+        for m in p.manifests {
+            if (m.uuid == pid) {
+                return .Some(clone_manifest(m))
+            }
+        }
+    }
+    .None
+}
+
+/// Return all enabled plugin manifests.
+pub fn manifests(r: Registry) -> Vec<Manifest> {
+    let out: Vec<Manifest> = []
+    for p in r.providers {
+        for m in p.manifests {
+            if (is_plugin_enabled(r, m.uuid)) {
+                out.push(clone_manifest(m))
+            }
+        }
+    }
+    out
+}
+
+/// Return every registered plugin manifest (both enabled and disabled).
+pub fn all_manifests(r: Registry) -> Vec<Manifest> {
+    let out: Vec<Manifest> = []
+    for p in r.providers {
+        for m in p.manifests {
+            out.push(clone_manifest(m))
+        }
+    }
+    out
+}
+
+/// Resolve the owning plugin manifest for `action_uuid` regardless of enabled state.
+pub fn plugin_for_action(r: Registry, action_uuid: str) -> Option<Manifest> {
+    let .Some(entry) = r.actions.lookup(action_uuid) else {
+        return .None
+    }
+    if (entry.plugin_uuid.is_empty()) {
+        return .None
+    }
+    if manifest(r, entry.plugin_uuid) is .Some(m) {
+        return .Some(m)
+    }
+    .Some(Manifest {
+        uuid: entry.plugin_uuid.clone(),
+        name: entry.plugin_name.clone(),
+        version: "",
+        author: "",
+        description: "",
+        icon: "",
+        category_icon: "",
+        provider: entry.provider_kind,
+        required: false,
+        global_settings_schema: [],
+        actions: [],
+    })
+}
+
+/// Report the effective status of `plugin_uuid`.
+pub fn plugin_status(r: Registry, plugin_uuid: str) -> PluginStatus {
+    let pid = plugin_uuid.trim()
+    for p in r.providers {
+        for m in p.manifests {
+            if (m.uuid == pid) {
+                if (!p.error_message.is_empty()) {
+                    return .Error { message: p.error_message.clone() }
+                }
+                if (m.required) {
+                    return .Required
+                }
+                if (r.disabled.contains(pid)) {
+                    return .Disabled
+                }
+                return .Enabled
+            }
+        }
+    }
+    if (r.disabled.contains(pid)) {
+        return .Disabled
+    }
+    .Error { message: "unknown plugin '$pid'" }
+}
+
+/// Replace the active disabled-plugin set, ignoring any manifest marked `required`.
+pub fn set_disabled_plugins(mut r: Registry, uuids: Vec<str>) {
+    let next: Set<str> = Set.new()
+    for raw in uuids {
+        let id = raw.trim()
+        if (!id.is_empty()) {
+            let _ = next.insert(id)
+        }
+    }
+    for p in r.providers {
+        for m in p.manifests {
+            if (m.required) {
+                let _ = next.remove(m.uuid)
+            }
+        }
+    }
+    r.disabled = next
+}
+
+/// Enable or disable `plugin_uuid` unless marked `required`.
+pub fn set_plugin_enabled(mut r: Registry, plugin_uuid: str, enabled: bool) fails { PluginError } {
+    let pid = plugin_uuid.trim()
+    if (pid.is_empty()) {
+        fail plugin_err("plugin UUID cannot be empty")
+    }
+    if (!enabled) {
+        if manifest(r, pid) is .Some(m) {
+            if (m.required) {
+                fail plugin_err("plugin '${m.name}' is required and cannot be disabled")
+            }
+        }
+    }
+    if (enabled) {
+        let _ = r.disabled.remove(pid)
+    } else {
+        let _ = r.disabled.insert(pid)
+    }
+}
+
+/// Report whether `plugin_uuid` is currently enabled.
+pub fn is_plugin_enabled(r: Registry, plugin_uuid: str) -> bool {
+    let pid = plugin_uuid.trim()
+    if (pid.is_empty()) {
+        return true
+    }
+    !r.disabled.contains(pid)
+}
+
+/// Return a sorted snapshot of disabled plugin UUIDs.
+pub fn disabled_plugins(r: Registry) -> Vec<str> {
+    let out: Vec<str> = []
+    let items = r.disabled.items_view()
+    for i in 0..items.len() {
+        out.push(items[i].clone())
+    }
+    out.sort()
+    out
+}
+
+/// Resolve the routing target for an inbound ActionEvent (fails if unknown or disabled).
+pub fn resolve_dispatch(r: Registry, ev: ActionEvent) -> ActionRoute fails { PluginError } {
+    let .Some(entry) = r.actions.lookup(ev.action_uuid) else {
+        fail plugin_err("unknown action '${ev.action_uuid}'")
+    }
+    let enabled = entry.plugin_uuid.is_empty() || !r.disabled.contains(entry.plugin_uuid)
+    if (!enabled) {
+        let label = if (entry.plugin_name.is_empty()) { entry.plugin_uuid.clone() } else { entry.plugin_name.clone() }
+        fail plugin_err("plugin '$label' is disabled — enable it in the Plugins tab")
+    }
+    ActionRoute {
+        provider_id: entry.provider_id.clone(),
+        provider_kind: entry.provider_kind,
+        plugin_uuid: entry.plugin_uuid.clone(),
+        plugin_name: entry.plugin_name.clone(),
+        action: clone_action(entry.desc),
+        enabled: true,
+    }
+}
+
+/// Remove all providers and actions from the registry.
+pub fn clear_registry(mut r: Registry) {
+    r.providers = []
+    r.actions = Map.new()
+    options_cache_clear(mut r.options_cache)
+}

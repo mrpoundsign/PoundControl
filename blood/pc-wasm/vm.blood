@@ -1,0 +1,353 @@
+namespace pc_wasm
+
+// Safe Blood bindings over the portable C99 WebAssembly VM (wasm_vm.c).
+// Cooperative host-call stepping carries (import_id, args[0..5], has_ret) so all
+// 13 `poundcontrol.*` host imports execute safely in Blood with zero C callbacks.
+
+pub const EXP_INITIALIZE: i32 = 0
+pub const EXP_MANIFEST: i32 = 1
+pub const EXP_HANDLE_EVENT: i32 = 2
+pub const EXP_ON_TIMER: i32 = 3
+pub const EXP_ON_GLOBAL_SETTINGS: i32 = 4
+pub const EXP_ON_CONFIG_ACTION: i32 = 5
+pub const EXP_ON_START: i32 = 6
+pub const EXP_ON_WS_EVENT: i32 = 7
+
+pub const IMP_PC_UPDATE_VISUAL: i32 = 1
+pub const IMP_PC_SAVE_SETTINGS: i32 = 2
+pub const IMP_PC_GET_GLOBAL_SETTINGS: i32 = 3
+pub const IMP_PC_SAVE_GLOBAL_SETTINGS: i32 = 4
+pub const IMP_PC_LOG: i32 = 5
+pub const IMP_PC_HTTP_REQUEST: i32 = 6
+pub const IMP_PC_SET_TIMER: i32 = 7
+pub const IMP_PC_DECK_NAV: i32 = 8
+pub const IMP_PC_REGISTER_ACTIONS: i32 = 9
+pub const IMP_PC_WS_CONNECT: i32 = 10
+pub const IMP_PC_WS_SEND: i32 = 11
+pub const IMP_PC_WS_CLOSE: i32 = 12
+pub const IMP_PC_SET_DYNAMIC_OPTIONS: i32 = 13
+
+pub shareable extern service WasmSys {
+    fn load(@ptr wasm_bytes: [u8], wasm_len: i32, max_memory_mb: u32, fuel_limit: u64) -> i32 = "pc_wasm_load"
+    fn free(handle: i32) = "pc_wasm_free"
+    fn has_export(handle: i32, export_id: i32) -> i32 = "pc_wasm_has_export"
+    fn has_required_exports(handle: i32) -> i32 = "pc_wasm_has_required_exports"
+    fn alloc(handle: i32, size: u32) -> i32 = "pc_wasm_alloc"
+    fn guest_free(handle: i32, ptr: u32) = "pc_wasm_guest_free"
+    fn mem_write(handle: i32, ptr: u32, @ptr src: [u8], len: u32) -> i32 = "pc_wasm_mem_write"
+    fn mem_read(handle: i32, ptr: u32, @ptr mut dst: [u8], len: u32) -> i32 = "pc_wasm_mem_read"
+    fn mem_size(handle: i32) -> u32 = "pc_wasm_mem_size"
+    fn set_deadline_ms(handle: i32, timeout_ms: u32) = "pc_wasm_set_deadline_ms"
+    fn set_fuel(handle: i32, fuel_limit: u64) = "pc_wasm_set_fuel"
+    fn read_logs(handle: i32, @ptr mut dst: [u8], cap: i32) -> i32 = "pc_wasm_read_logs"
+    fn call_begin(handle: i32, export_id: i32, arg0: u32, arg1: u32) -> i32 = "pc_wasm_call_begin"
+    fn call_step(handle: i32, @ptr mut out_vals: [u64], out_cap: i32) -> i32 = "pc_wasm_call_step"
+    fn call_host_reply(handle: i32, ret_val: i32) = "pc_wasm_call_host_reply"
+    fn is_poisoned(handle: i32) -> i32 = "pc_wasm_is_poisoned"
+    fn last_error(@ptr mut dst: [u8], cap: i32) -> i32 = "pc_wasm_last_error"
+}
+
+/// Return the most recent error message from the C99 Wasm VM.
+pub fn vm_last_error() -> str needs { WasmSys } {
+    let buf: Vec<u8> = Vec.filled(512u64, 0u8)
+    let dst = buf.items.slice_mut(0u64, 512u64)
+    let n = WasmSys.last_error(mut dst, 512)
+    if (n <= 0) {
+        return "unknown wasm error"
+    }
+    let b = std.bytes.Bytes.with_capacity(n.to_u64())
+    for i in 0..n.to_u64() {
+        b.push_byte(buf[i])
+    }
+    b.to_str() ?? "wasm error"
+}
+
+/// Pending cooperative `poundcontrol.*` import request yielded by `pc_wasm_call_step`.
+@derive(std.Eq, Copy, std.Show)
+pub struct HostCall {
+    pub import_id: i32,
+    pub arg0: u32,
+    pub arg1: u32,
+    pub arg2: u32,
+    pub arg3: u32,
+    pub arg4: u32,
+    pub arg5: u32,
+    pub has_ret: bool,
+}
+
+/// Result of a single cooperative VM step.
+@derive(std.Eq, Copy, std.Show)
+pub enum VmStep {
+    Done(u64),
+    Yield(HostCall),
+}
+
+/// Owned handle to a sandboxed WebAssembly VM instance.
+pub struct WasmVm {
+    pub handle: i32,
+}
+
+/// Parse and load a WASI reactor `.wasm` module (rejects `_start`-only command modules).
+/// Call `step_export(EXP_INITIALIZE, ...)` immediately afterward to execute `_initialize`.
+pub fn WasmVm.load(wasm_bytes: [u8], max_memory_mb: u32, fuel_limit: u64) -> Result<WasmVm, str> needs { WasmSys } {
+    if (wasm_bytes.is_empty()) {
+        return .Err("wasm binary is empty")
+    }
+    let h = WasmSys.load(wasm_bytes, wasm_bytes.len().to_i32(), max_memory_mb, fuel_limit)
+    if (h < 0) {
+        return .Err(vm_last_error())
+    }
+    .Ok(WasmVm { handle: h })
+}
+
+/// Release the underlying VM instance handle.
+pub fn WasmVm.close(mut vm: WasmVm) needs { WasmSys } {
+    if (vm.handle >= 0) {
+        WasmSys.free(vm.handle)
+        vm.handle = -1
+    }
+}
+
+/// Return true if the VM has been poisoned by a trap, timeout, fuel exhaustion, or `proc_exit`.
+pub fn WasmVm.is_poisoned(vm: WasmVm) -> bool needs { WasmSys } {
+    if (vm.handle < 0) {
+        return true
+    }
+    WasmSys.is_poisoned(vm.handle) != 0
+}
+
+/// Return true if the module exports the given `EXP_*` function ID.
+pub fn WasmVm.has_export(vm: WasmVm, export_id: i32) -> bool needs { WasmSys } {
+    if (vm.handle < 0) {
+        return false
+    }
+    WasmSys.has_export(vm.handle, export_id) != 0
+}
+
+/// Return true if the module exports `_initialize`, `pc_alloc`, `pc_manifest`, and `pc_handle_event`.
+pub fn WasmVm.has_required_exports(vm: WasmVm) -> bool needs { WasmSys } {
+    if (vm.handle < 0) {
+        return false
+    }
+    WasmSys.has_required_exports(vm.handle) != 0
+}
+
+/// Return current linear memory size in bytes.
+pub fn WasmVm.mem_size(vm: WasmVm) -> u32 needs { WasmSys } {
+    if (vm.handle < 0) {
+        return 0u32
+    }
+    WasmSys.mem_size(vm.handle)
+}
+
+/// Configure wall-clock deadline in milliseconds (0 disables deadline).
+pub fn WasmVm.set_deadline_ms(vm: WasmVm, timeout_ms: u32) needs { WasmSys } {
+    if (vm.handle >= 0) {
+        WasmSys.set_deadline_ms(vm.handle, timeout_ms)
+    }
+}
+
+/// Configure instruction fuel budget.
+pub fn WasmVm.set_fuel(vm: WasmVm, fuel_limit: u64) needs { WasmSys } {
+    if (vm.handle >= 0) {
+        WasmSys.set_fuel(vm.handle, fuel_limit)
+    }
+}
+
+/// Drain captured WASI stdout/stderr bytes as UTF-8 text.
+pub fn WasmVm.drain_logs(vm: WasmVm) -> str needs { WasmSys } {
+    if (vm.handle < 0) {
+        return ""
+    }
+    let out = std.bytes.Bytes.new()
+    let scratch: Vec<u8> = Vec.filled(4096u64, 0u8)
+    for _ in 0..8 {
+        let dst = scratch.items.slice_mut(0u64, 4096u64)
+        let n = WasmSys.read_logs(vm.handle, mut dst, 4096)
+        if (n <= 0) {
+            break
+        }
+        for i in 0..n.to_u64() {
+            out.push_byte(scratch[i])
+        }
+        if (n < 4096) {
+            break
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// Allocate `size` bytes in guest linear memory via `pc_alloc`.
+pub fn WasmVm.guest_alloc(vm: WasmVm, size: u32) -> Result<u32, str> needs { WasmSys } {
+    let ptr_i = WasmSys.alloc(vm.handle, if (size == 0u32) { 1u32 } else { size })
+    if (ptr_i <= 0) {
+        return .Err("pc_alloc failed: ${vm_last_error()}")
+    }
+    .Ok(ptr_i.to_u32())
+}
+
+/// Release a guest allocation via `pc_free` (if exported and VM not poisoned).
+pub fn WasmVm.guest_free(vm: WasmVm, ptr: u32) needs { WasmSys } {
+    if (vm.handle >= 0 && ptr != 0u32 && !vm.is_poisoned()) {
+        WasmSys.guest_free(vm.handle, ptr)
+    }
+}
+
+/// Read up to `MAX_GUEST_PAYLOAD_BYTES` from guest linear memory at `(ptr, size)`.
+pub fn WasmVm.read_guest_bytes(vm: WasmVm, ptr: u32, size: u32) -> Result<Vec<u8>, str> needs { WasmSys } {
+    if (size == 0u32) {
+        return .Ok([])
+    }
+    if (size.to_u64() > MAX_GUEST_PAYLOAD_BYTES) {
+        return .Err("guest payload exceeds 4 MiB limit")
+    }
+    let out: Vec<u8> = Vec.filled(size.to_u64(), 0u8)
+    let dst = out.items.slice_mut(0u64, size.to_u64())
+    if (WasmSys.mem_read(vm.handle, ptr, mut dst, size) == 0) {
+        return .Err("guest memory read out of bounds")
+    }
+    .Ok(out)
+}
+
+/// Read a UTF-8 string from guest linear memory at `(ptr, size)`.
+pub fn WasmVm.read_guest_str(vm: WasmVm, ptr: u32, size: u32) -> Result<str, str> needs { WasmSys } {
+    let raw = vm.read_guest_bytes(ptr, size)?
+    let b = std.bytes.Bytes.with_capacity(raw.len())
+    for x in raw {
+        b.push_byte(x)
+    }
+    try {
+        .Ok(b.to_str()?)
+    } catch {
+        std.Malformed => .Err("invalid UTF-8 in guest memory")
+    }
+}
+
+/// Write `data` into guest linear memory at `ptr`.
+pub fn WasmVm.write_guest_bytes(vm: WasmVm, ptr: u32, data: [u8]) -> bool needs { WasmSys } {
+    if (data.is_empty()) {
+        return true
+    }
+    if (data.len() > MAX_GUEST_PAYLOAD_BYTES) {
+        return false
+    }
+    WasmSys.mem_write(vm.handle, ptr, data, data.len().to_u32()) != 0
+}
+
+/// Write response bytes using PoundControl's caller-buffer + negative-length retry contract.
+/// Returns `data.len()` if written, `-data.len()` if `out_cap` is too small, or `-1` on error.
+pub fn WasmVm.write_guest_response(vm: WasmVm, out_ptr: u32, out_cap: u32, data: [u8]) -> i32 needs { WasmSys } {
+    if (data.len() > MAX_GUEST_PAYLOAD_BYTES) {
+        return -1
+    }
+    if (data.len() > out_cap.to_u64()) {
+        return -(data.len().to_i32())
+    }
+    if (out_ptr == 0u32 && !data.is_empty()) {
+        return -1
+    }
+    if (!vm.write_guest_bytes(out_ptr, data)) {
+        return -1
+    }
+    data.len().to_i32()
+}
+
+/// Begin executing a guest export cooperatively.
+pub fn WasmVm.call_begin(vm: WasmVm, export_id: i32, arg0: u32, arg1: u32) -> Result<(), str> needs { WasmSys } {
+    if (vm.is_poisoned()) {
+        return .Err("wasm instance poisoned after prior trap/timeout")
+    }
+    if (WasmSys.call_begin(vm.handle, export_id, arg0, arg1) != 0) {
+        return .Err(vm_last_error())
+    }
+    .Ok(())
+}
+
+/// Advance a started cooperative export call until it returns or yields a host import.
+pub fn WasmVm.call_step(vm: WasmVm) -> Result<VmStep, str> needs { WasmSys } {
+    let vals: Vec<u64> = Vec.filled(8u64, 0u64)
+    let dst = vals.items.slice_mut(0u64, 8u64)
+    let st = WasmSys.call_step(vm.handle, mut dst, 8)
+    if (st == 0) {
+        return .Ok(.Done(vals[0]))
+    }
+    if (st == 1) {
+        return .Ok(.Yield(HostCall {
+            import_id: vals[0].to_i32(),
+            arg0: vals[1].to_u32(),
+            arg1: vals[2].to_u32(),
+            arg2: vals[3].to_u32(),
+            arg3: vals[4].to_u32(),
+            arg4: vals[5].to_u32(),
+            arg5: vals[6].to_u32(),
+            has_ret: vals[7] != 0u64,
+        }))
+    }
+    .Err(vm_last_error())
+}
+
+/// Supply the `i32` reply for a pending cooperative host import (ignored if void import).
+pub fn WasmVm.call_host_reply(vm: WasmVm, ret_val: i32) needs { WasmSys } {
+    WasmSys.call_host_reply(vm.handle, ret_val)
+}
+
+/// Run a cooperative export call to completion, invoking `on_host` for each `poundcontrol.*` yield.
+pub fn WasmVm.run_export(
+    vm: WasmVm,
+    export_id: i32,
+    arg0: u32,
+    arg1: u32,
+    timeout_ms: u32,
+    on_host: |HostCall| -> i32,
+) -> Result<u64, str> needs { WasmSys } {
+    vm.set_deadline_ms(timeout_ms)
+    defer vm.set_deadline_ms(0u32)
+    vm.call_begin(export_id, arg0, arg1)?
+    for _step in 0..8192 {
+        match vm.call_step()? {
+            .Done(ret) => return .Ok(ret),
+            .Yield(hc) => {
+                let rc = on_host(hc)
+                vm.call_host_reply(rc)
+            },
+        }
+    }
+    .Err("too many cooperative host calls")
+}
+
+/// Allocate `payload` in guest memory, run `export_id(ptr, len)`, and free the buffer afterward.
+pub fn WasmVm.call_with_bytes(
+    vm: WasmVm,
+    export_id: i32,
+    payload: [u8],
+    timeout_ms: u32,
+    on_host: |HostCall| -> i32,
+) -> Result<i32, str> needs { WasmSys } {
+    if (payload.len() > MAX_GUEST_PAYLOAD_BYTES) {
+        return .Err("payload exceeds 4 MiB limit")
+    }
+    let ptr = vm.guest_alloc(payload.len().to_u32())?
+    defer vm.guest_free(ptr)
+    if (!vm.write_guest_bytes(ptr, payload)) {
+        return .Err("failed writing payload to guest linear memory")
+    }
+    let ret = vm.run_export(export_id, ptr, payload.len().to_u32(), timeout_ms, on_host)?
+    .Ok(ret.to_i32())
+}
+
+/// Execute `pc_manifest() -> u64`, validate packed `(ptr, len)`, copy JSON, and call `pc_free`.
+pub fn WasmVm.read_manifest_json(
+    vm: WasmVm,
+    timeout_ms: u32,
+    on_host: |HostCall| -> i32,
+) -> Result<str, str> needs { WasmSys } {
+    let packed = vm.run_export(EXP_MANIFEST, 0u32, 0u32, timeout_ms, on_host)?
+    let ptr = (packed >> 32).to_u32()
+    let sz = (packed & 0xFFFFFFFFu64).to_u32()
+    if (ptr == 0u32 || sz == 0u32 || sz.to_u64() > MAX_GUEST_PAYLOAD_BYTES) {
+        return .Err("pc_manifest returned invalid region ptr=${ptr} len=${sz}")
+    }
+    let res = vm.read_guest_str(ptr, sz)
+    vm.guest_free(ptr)
+    res
+}

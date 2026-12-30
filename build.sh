@@ -52,6 +52,23 @@ run_lint() {
     echo "✓ Lint passed!"
 }
 
+resolve_app_version() {
+    if [ -n "${VERSION:-}" ]; then
+        echo "${VERSION#v}"
+        return 0
+    fi
+    local VER_FILE="$ROOT_DIR/internal/version/version.go"
+    if [ -f "$VER_FILE" ]; then
+        local PARSED
+        PARSED="$(sed -n 's/.*Version = "\([^"]*\)".*/\1/p' "$VER_FILE" | head -n 1)"
+        if [ -n "$PARSED" ]; then
+            echo "${PARSED#v}"
+            return 0
+        fi
+    fi
+    echo "0.2.1"
+}
+
 generate_winres_syso() {
     local OUT_PREFIX="$1"
     local PRODUCT_NAME="$2"
@@ -61,8 +78,8 @@ generate_winres_syso() {
     if [ ! -f "$ICON_PATH" ]; then
         return 0
     fi
-    local VER="${VERSION:-0.1.0}"
-    VER="${VER#v}"
+    local VER
+    VER="$(resolve_app_version)"
     local FILE_VER="${VER%%-*}"
     go tool go-winres simply \
         --arch amd64 \
@@ -115,18 +132,36 @@ clean_installer_payload() {
 }
 
 build_installer_win() {
-    if [ ! -f "$BIN_DIR/poundcontrol.exe" ]; then
-        build_gui_win
-    fi
+    local SRC_KIND="${INSTALLER_SOURCE:-blood}"
+    local SRC_EXE=""
+    case "$SRC_KIND" in
+        blood)
+            SRC_EXE="$BIN_DIR/PoundControl-blood.exe"
+            if [ "${SKIP_BLOOD_BUILD:-0}" != "1" ] || [ ! -f "$SRC_EXE" ]; then
+                echo "==> Building Blood Windows binary (PoundControl-blood.exe)..."
+                bash "$ROOT_DIR/blood/scripts/build-windows.sh"
+            fi
+            ;;
+        go)
+            SRC_EXE="$BIN_DIR/poundcontrol.exe"
+            if [ ! -f "$SRC_EXE" ]; then
+                build_gui_win
+            fi
+            ;;
+        *)
+            echo "Error: Unknown INSTALLER_SOURCE '$SRC_KIND' (expected 'blood' or 'go')."
+            exit 1
+            ;;
+    esac
 
-    echo "==> Packing compressed payload for PoundControl-Setup.exe..."
+    echo "==> Packing compressed payload ($SRC_KIND: $SRC_EXE) for PoundControl-Setup.exe..."
     local PAYLOAD_DIR="$ROOT_DIR/cmd/installer/payload"
     local STAGE_DIR="$BUILD_DIR/installer_payload_stage_win"
     clean_installer_payload
     trap 'clean_installer_payload' RETURN
 
     mkdir -p "$STAGE_DIR"
-    cp -f "$BIN_DIR/poundcontrol.exe" "$STAGE_DIR/poundcontrol.exe"
+    cp -f "$SRC_EXE" "$STAGE_DIR/poundcontrol.exe"
     [ -f "$ROOT_DIR/LICENSE" ] && cp -f "$ROOT_DIR/LICENSE" "$STAGE_DIR/LICENSE"
     [ -f "$ROOT_DIR/README.md" ] && cp -f "$ROOT_DIR/README.md" "$STAGE_DIR/README.md"
     go run github.com/mrpoundsign/appinstaller/cmd/packpayload \
@@ -134,17 +169,26 @@ build_installer_win() {
         -out "$PAYLOAD_DIR/payload.tar.zst"
     rm -rf "$STAGE_DIR"
 
-    local VER_LDFLAG=""
-    if [ -n "${VERSION:-}" ]; then
-        VER_LDFLAG=" -X main.AppVersion=${VERSION#v}"
-    fi
+    local APP_VER
+    APP_VER="$(resolve_app_version)"
+    local VER_LDFLAG=" -X main.AppVersion=${APP_VER}"
 
     generate_winres_syso "$ROOT_DIR/cmd/installer/rsrc" "PoundControl Setup" "PoundControl Guided Setup Installer" "PoundControl-Setup.exe"
 
-    echo "==> Cross-compiling PoundControl-Setup.exe (via MinGW)..."
+    echo "==> Cross-compiling PoundControl-Setup.exe (via MinGW, v${APP_VER}, source=${SRC_KIND})..."
     CC=x86_64-w64-mingw32-gcc CGO_ENABLED=1 GOOS=windows GOARCH=amd64 \
         go build -trimpath -ldflags="-H windowsgui -s -w${VER_LDFLAG} -extldflags '-static-libgcc'" -o "$BIN_DIR/PoundControl-Setup.exe" ./cmd/installer
     echo "✓ Successfully built $BIN_DIR/PoundControl-Setup.exe"
+
+    if [ -d "/mnt/c/Users/mrpou/Documents/Projects/Builds" ]; then
+        local BRANCH
+        BRANCH="$(git -C "$ROOT_DIR" rev-parse --abbrev-ref HEAD 2>/dev/null || echo "main")"
+        BRANCH="${BRANCH//\//-}"
+        local WIN_STAGE_DIR="/mnt/c/Users/mrpou/Documents/Projects/Builds/PoundControl/$BRANCH"
+        mkdir -p "$WIN_STAGE_DIR"
+        cp -f "$BIN_DIR/PoundControl-Setup.exe" "$WIN_STAGE_DIR/PoundControl-Setup.exe"
+        echo "✓ Staged $WIN_STAGE_DIR/PoundControl-Setup.exe"
+    fi
 
     if command -v x86_64-w64-mingw32-objdump &>/dev/null; then
         echo "==> Verifying PoundControl-Setup.exe DLL Dependencies..."

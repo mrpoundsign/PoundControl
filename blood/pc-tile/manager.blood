@@ -1,0 +1,1056 @@
+namespace pc_tile
+
+// Icon pack manager: ZIP extraction/import/creation/export using Blood's `zip` package
+// with zip-slip traversal and size guards, native pack.json / Elgato icons.json / raw folder
+// normalization, search/tag ranking, icon materialization, and install/uninstall in an
+// explicit base directory (all I/O via `std.sys.Fs` so tests use `std.sys.MemFs` or `TempDir`).
+
+pub const MAX_ARCHIVE_ENTRIES: u64 = 25000
+pub const MAX_ARCHIVE_UNCOMPRESSED: u64 = 256 * 1024 * 1024
+pub const MAX_ARCHIVE_FILE_BYTES: u64 = 16 * 1024 * 1024
+
+@derive(std.Json)
+struct ElgatoMeta {
+    @std.Json(rename: "Name", omit_empty)
+    pub name: str = "",
+    @std.Json(rename: "Author", omit_empty)
+    pub author: str = "",
+    @std.Json(rename: "Version", omit_empty)
+    pub version: str = "",
+    @std.Json(rename: "Description", omit_empty)
+    pub description: str = "",
+    @std.Json(rename: "URL", omit_empty)
+    pub url: str = "",
+}
+
+@derive(std.Json)
+struct ElgatoIcon {
+    pub path: str = "",
+    pub name: str = "",
+    pub tags: Vec<str> = [],
+}
+
+fn zip_opts() -> zip.Options {
+    zip.Options {
+        max_entries: MAX_ARCHIVE_ENTRIES,
+        max_archive_bytes: MAX_ARCHIVE_UNCOMPRESSED,
+        max_entry_bytes: MAX_ARCHIVE_FILE_BYTES,
+        max_inflated_bytes: MAX_ARCHIVE_UNCOMPRESSED,
+        max_inflate_bytes: MAX_ARCHIVE_FILE_BYTES,
+    }
+}
+
+/// Validates and joins `rel_path` strictly inside `base_dir` (zip-slip guard).
+pub fn resolve_safe_subpath(base_dir: str, rel_path: str) -> str fails { TileError } {
+    let safe_rel = sanitize_relative_path(rel_path)?
+    let clean_base = std.path.normalize(base_dir.trim())
+    if clean_base.is_empty() {
+        fail .InvalidPath { path: base_dir.clone(), reason: "empty base directory" }
+    }
+    std.path.join(clean_base, safe_rel)
+}
+
+/// Finds a single common top-level wrapper folder prefix across archive entry paths
+/// (e.g. `"lucide-pack/"`), returning `""` if none or if the only wrapper is `"icons/"`.
+pub fn common_zip_root_prefix(paths: [str]) -> str {
+    let candidate = ""
+    for i in 0..paths.len() {
+        let p = paths[i].replace("\\", "/")
+        let clean = if p.starts_with("/") { p[1..p.len()].clone() } else { p.clone() }
+        if clean.is_empty() || clean == "." || clean.starts_with("__MACOSX/") {
+            continue
+        }
+        let slash = clean.find("/") catch { NotFound => return "" }
+        let first = "${clean[0..slash].clone()}/"
+        if candidate.is_empty() {
+            candidate = first
+        } else if !clean.starts_with(candidate) {
+            return ""
+        }
+    }
+    if candidate == "icons/" {
+        return ""
+    }
+    candidate
+}
+
+fn should_skip_archive_path(rel: str) -> bool {
+    rel.starts_with("__MACOSX/") || rel.ends_with("/.DS_Store") || rel == ".DS_Store"
+}
+
+fn is_supported_pack_icon_ext(ext: str) -> bool {
+    ext == ".svg" || ext == ".png" || ext == ".jpg" || ext == ".jpeg"
+}
+
+fn path_base_name(p: str) -> str {
+    let slashed = p.replace("\\", "/")
+    let n = slashed.len()
+    let i = n
+    while i > 0 {
+        i -= 1
+        if slashed.byte(i) == 47 {
+            return slashed[(i + 1)..n].clone()
+        }
+    }
+    slashed
+}
+
+fn path_stem(p: str) -> str {
+    let base = path_base_name(p)
+    let ext = path_ext(base)
+    if ext.is_empty() {
+        base
+    } else {
+        base[0..(base.len() - ext.len())].clone()
+    }
+}
+
+fn path_parent_or_empty(p: str) -> str {
+    let slashed = p.replace("\\", "/")
+    let i = slashed.len()
+    while i > 0 {
+        i -= 1
+        if slashed.byte(i) == 47 {
+            return slashed[0..i].clone()
+        }
+    }
+    ""
+}
+
+fn normalize_manifest(m: Manifest, fallback_name: str) -> Manifest fails { TileError } {
+    let schema = if m.schema_version == 0 { CURRENT_SCHEMA_VERSION } else { m.schema_version }
+    if schema != CURRENT_SCHEMA_VERSION {
+        fail .InvalidManifest { detail: "unsupported pack.json schemaVersion $schema" }
+    }
+    let name = m.name.trim()
+    if name.is_empty() {
+        name = fallback_name.trim()
+    }
+    if name.is_empty() {
+        fail .InvalidManifest { detail: "pack name is required" }
+    }
+    let raw_id = m.id.trim()
+    let id = slugify(if raw_id.is_empty() { name } else { raw_id })
+    let version = m.version.trim()
+    if version.is_empty() {
+        version = "1.0.0"
+    }
+    let author = m.author.trim()
+    if author.is_empty() {
+        author = "Unknown"
+    }
+    let license = m.license.trim()
+    if license.is_empty() {
+        license = "Custom"
+    }
+    let attribution = m.attribution.trim()
+    if attribution.is_empty() {
+        attribution = "$name by $author ($license)"
+    }
+
+    let seen: Set<str> = Set.new()
+    let norm_icons: Vec<IconEntry> = Vec.with_capacity<IconEntry>(m.icons.len())
+    for i in 0..m.icons.len() {
+        let ic = m.icons[i]
+        let file_raw = ic.file.trim()
+        if file_raw.is_empty() {
+            continue
+        }
+        let file_rel = sanitize_relative_path(file_raw)?
+        let raw_icon_id = ic.id.trim()
+        if raw_icon_id.is_empty() {
+            raw_icon_id = path_stem(file_rel)
+        }
+        let icon_id = unique_icon_slug(raw_icon_id, mut seen)
+        let icon_name = ic.name.trim()
+        if icon_name.is_empty() {
+            icon_name = title_from_slug(icon_id)
+        }
+        let cat = ic.category.trim()
+        if cat.is_empty() {
+            cat = "General"
+        }
+        norm_icons.push(IconEntry {
+            id: icon_id.clone(),
+            name: icon_name,
+            file: file_rel,
+            category: cat,
+            tags: normalize_tags(ic.tags, icon_id),
+            author: ic.author.trim(),
+            tintable: ic.tintable,
+            default_color: ic.default_color.trim(),
+        })
+    }
+    Manifest {
+        schema_version: schema,
+        id,
+        name,
+        version,
+        author,
+        license,
+        homepage: m.homepage.trim(),
+        attribution,
+        tintable: m.tintable,
+        icons: norm_icons,
+    }
+}
+
+fn read_optional_text(p: str) -> str needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(p) catch {
+        std.sys.IoError { .. } => return "",
+        std.Malformed { .. } => return "",
+    }
+    text.trim()
+}
+
+fn load_installed_pack(pack_dir: str) -> InstalledPack needs { std.sys.Fs } fails { TileError } {
+    let manifest_path = std.path.join(pack_dir, "pack.json")
+    let raw = std.sys.Fs.read_text(manifest_path) catch {
+        std.sys.IoError { path, .. } => fail .IoFailed { detail: path },
+        std.Malformed { .. } => fail .DecodeFailed { detail: "pack.json is not valid UTF-8" },
+    }
+    let parsed: Manifest = std.json.decode(raw) catch {
+        e => fail .InvalidManifest { detail: "parse pack.json: ${e.format()}" }
+    }
+    let norm = normalize_manifest(parsed, path_base_name(pack_dir))?
+    InstalledPack {
+        manifest: norm,
+        dir: pack_dir.clone(),
+        license_text: read_optional_text(std.path.join(pack_dir, "LICENSE")),
+        notice_text: read_optional_text(std.path.join(pack_dir, "NOTICE")),
+        attribution_text: read_optional_text(std.path.join(pack_dir, "ATTRIBUTION.txt")),
+    }
+}
+
+fn convert_elgato_pack(dir: str, icons_json: str, fallback_name: str) -> Manifest needs { std.sys.Fs } fails { TileError } {
+    let meta = ElgatoMeta {}
+    let meta_text = read_optional_text(std.path.join(dir, "manifest.json"))
+    if !meta_text.is_empty() {
+        meta = std.json.decode(meta_text) catch { std.json.Bad { .. } => ElgatoMeta {} }
+    }
+    let raw_icons: Vec<ElgatoIcon> = std.json.decode(icons_json) catch {
+        e => fail .InvalidManifest { detail: "parse Stream Deck icons.json: ${e.format()}" }
+    }
+    let seen: Set<str> = Set.new()
+    let icons: Vec<IconEntry> = []
+    for i in 0..raw_icons.len() {
+        let ri = raw_icons[i]
+        let trimmed = ri.path.trim()
+        if trimmed.is_empty() {
+            continue
+        }
+        let rel = sanitize_relative_path(trimmed) catch {
+            TileError.InvalidPath { .. } => continue,
+            TileError.EmptyInput => continue,
+            TileError.InvalidUri { .. } => continue,
+            TileError.UnsupportedFormat { .. } => continue,
+            TileError.PayloadTooLarge { .. } => continue,
+            TileError.DecodeFailed { .. } => continue,
+            TileError.EncodeFailed { .. } => continue,
+            TileError.IoFailed { .. } => continue,
+            TileError.NotFound { .. } => continue,
+            TileError.InvalidJson { .. } => continue,
+            TileError.InvalidSignature { .. } => continue,
+            TileError.Sha256Mismatch { .. } => continue,
+            TileError.InsecureUrl { .. } => continue,
+            TileError.InvalidArchive { .. } => continue,
+            TileError.InvalidManifest { .. } => continue,
+        }
+        let cand = rel.clone()
+        let direct_exists = std.sys.Fs.exists(std.path.join(dir, cand)) catch { std.sys.IoError { .. } => false }
+        if !direct_exists {
+            let icons_cand = "icons/$rel"
+            let nested_exists = std.sys.Fs.exists(std.path.join(dir, icons_cand)) catch { std.sys.IoError { .. } => false }
+            if nested_exists {
+                cand = icons_cand
+            } else {
+                continue
+            }
+        }
+        let ext = path_ext(cand)
+        if !is_supported_pack_icon_ext(ext) {
+            continue
+        }
+        let stem = path_stem(cand)
+        let id = unique_icon_slug(stem, mut seen)
+        let display_name = ri.name.trim()
+        if display_name.is_empty() {
+            display_name = title_from_slug(stem)
+        }
+        icons.push(IconEntry {
+            id: id.clone(),
+            name: display_name,
+            file: cand,
+            category: "Imported",
+            tags: normalize_tags(ri.tags, id),
+        })
+    }
+    if icons.is_empty() {
+        fail .InvalidManifest { detail: "stream deck icon pack contains no valid icons" }
+    }
+    let name = meta.name.trim()
+    if name.is_empty() {
+        name = fallback_name.trim()
+    }
+    if name.is_empty() {
+        name = "Imported Stream Deck Pack"
+    }
+    let author = meta.author.trim()
+    if author.is_empty() {
+        author = "Third-Party"
+    }
+    let version = meta.version.trim()
+    if version.is_empty() {
+        version = "1.0.0"
+    }
+    normalize_manifest(Manifest {
+        schema_version: CURRENT_SCHEMA_VERSION,
+        id: slugify(name),
+        name: name.clone(),
+        version,
+        author,
+        license: "See bundled LICENSE / manifest",
+        homepage: meta.url.trim(),
+        attribution: "$name by $author",
+        tintable: .Some(true),
+        icons,
+    }, name)?
+}
+
+fn collect_folder_icons(dir: str, rel_prefix: str, depth: u64, mut out: Vec<(str, str, str)>) needs { std.sys.Fs } fails { TileError } {
+    let entries = std.sys.Fs.list(dir) catch {
+        e => fail .IoFailed { detail: std.text.show(e) }
+    }
+    for i in 0..entries.len() {
+        let ent = entries[i]
+        if ent.name.starts_with(".") {
+            continue
+        }
+        let full = std.path.join(dir, ent.name)
+        let rel = if rel_prefix.is_empty() { ent.name.clone() } else { "$rel_prefix/${ent.name}" }
+        if ent.kind == .Dir {
+            if depth < 1 {
+                collect_folder_icons(full, rel, depth + 1, mut out)?
+            }
+        } else if ent.kind == .File {
+            let ext = path_ext(ent.name)
+            if ext == ".svg" || ext == ".png" {
+                let cat = if rel_prefix.is_empty() { "General" } else { title_from_slug(rel_prefix) }
+                out.push((rel, cat, path_stem(ent.name)))
+            }
+        }
+    }
+}
+
+/// Scans `src_dir` (up to 2 levels deep; immediate subfolders become categories)
+/// and returns normalized `IconEntry` metadata ready for editing and exporting.
+pub fn scan_folder_for_export(src_dir: str) -> Vec<IconEntry> needs { std.sys.Fs } fails { TileError } {
+    let cleaned = std.path.normalize(src_dir.trim())
+    if cleaned.is_empty() {
+        fail .InvalidPath { path: src_dir.clone(), reason: "source folder path is required" }
+    }
+    let st = std.sys.Fs.stat(cleaned) catch {
+        e => fail .IoFailed { detail: std.text.show(e) }
+    }
+    if st.kind != .Dir {
+        fail .InvalidPath { path: cleaned, reason: "path is not a directory" }
+    }
+    let found: Vec<(str, str, str)> = []
+    collect_folder_icons(cleaned, "", 0, mut found)?
+    if found.is_empty() {
+        fail .InvalidManifest { detail: "no .svg or .png icons found in folder" }
+    }
+    found.sort_by { a, b =>
+        let al = str_lower(a.0)
+        let bl = str_lower(b.0)
+        if al < bl { .Less } else if al > bl { .Greater } else { .Equal }
+    }
+    let seen: Set<str> = Set.new()
+    let entries: Vec<IconEntry> = Vec.with_capacity<IconEntry>(found.len())
+    for i in 0..found.len() {
+        let (rel, cat, stem) = found[i]
+        let id = unique_icon_slug(stem, mut seen)
+        entries.push(IconEntry {
+            id: id.clone(),
+            name: title_from_slug(stem),
+            file: rel.clone(),
+            category: cat.clone(),
+            tags: normalize_tags([cat.clone()], id),
+        })
+    }
+    entries
+}
+
+fn ensure_normalized_manifest_in_dir(dir: str, fallback_name: str) -> () needs { std.sys.Fs } fails { TileError } {
+    let pack_json_path = std.path.join(dir, "pack.json")
+    let has_pack_json = std.sys.Fs.exists(pack_json_path) catch { std.sys.IoError { .. } => false }
+    if has_pack_json {
+        let raw = std.sys.Fs.read_text(pack_json_path) catch {
+            std.sys.IoError { path, .. } => fail .IoFailed { detail: path },
+            std.Malformed { .. } => fail .DecodeFailed { detail: "pack.json is not valid UTF-8" },
+        }
+        let parsed: Manifest = std.json.decode(raw) catch {
+            e => fail .InvalidManifest { detail: "parse pack.json: ${e.format()}" }
+        }
+        let norm = normalize_manifest(parsed, fallback_name)?
+        if norm.icons.is_empty() {
+            fail .InvalidManifest { detail: "pack.json contains no icons" }
+        }
+        for i in 0..norm.icons.len() {
+            let p = resolve_safe_subpath(dir, norm.icons[i].file)?
+            let exists = std.sys.Fs.exists(p) catch { std.sys.IoError { .. } => false }
+            if !exists {
+                fail .InvalidManifest { detail: "pack.json references missing icon file '${norm.icons[i].file}'" }
+            }
+        }
+        let encoded = std.json.encode(norm)
+        let bytes = std.bytes.of_str(encoded)
+        std.sys.Fs.write_atomic(pack_json_path, bytes.view_of()) catch {
+            e => fail .IoFailed { detail: std.text.show(e) }
+        }
+        return ()
+    }
+
+    let icons_json_path = std.path.join(dir, "icons.json")
+    let has_icons_json = std.sys.Fs.exists(icons_json_path) catch { std.sys.IoError { .. } => false }
+    if has_icons_json {
+        let raw_icons = std.sys.Fs.read_text(icons_json_path) catch {
+            std.sys.IoError { path, .. } => fail .IoFailed { detail: path },
+            std.Malformed { .. } => fail .DecodeFailed { detail: "icons.json is not valid UTF-8" },
+        }
+        let man = convert_elgato_pack(dir, raw_icons, fallback_name)?
+        let encoded = std.json.encode(man)
+        let bytes = std.bytes.of_str(encoded)
+        std.sys.Fs.write_atomic(pack_json_path, bytes.view_of()) catch {
+            e => fail .IoFailed { detail: std.text.show(e) }
+        }
+        return ()
+    }
+
+    let entries = scan_folder_for_export(dir)?
+    let name = fallback_name.trim()
+    if name.is_empty() {
+        name = "Custom Icons"
+    }
+    let man = Manifest {
+        schema_version: CURRENT_SCHEMA_VERSION,
+        id: slugify(name),
+        name: name.clone(),
+        version: "1.0.0",
+        author: "Local Import",
+        license: "Custom",
+        attribution: name,
+        tintable: .Some(true),
+        icons: entries,
+    }
+    let encoded = std.json.encode(man)
+    let bytes = std.bytes.of_str(encoded)
+    std.sys.Fs.write_atomic(pack_json_path, bytes.view_of()) catch {
+        e => fail .IoFailed { detail: std.text.show(e) }
+    }
+}
+
+fn copy_dir_tree(src_dir: str, dst_dir: str, mut total_bytes: u64) needs { std.sys.Fs } fails { TileError } {
+    std.sys.Fs.make_dir_all(dst_dir) catch {
+        e => fail .IoFailed { detail: std.text.show(e) }
+    }
+    let entries = std.sys.Fs.list(src_dir) catch {
+        e => fail .IoFailed { detail: std.text.show(e) }
+    }
+    for i in 0..entries.len() {
+        let ent = entries[i]
+        if ent.name == ".git" || ent.name == ".DS_Store" || ent.name.starts_with(".") {
+            continue
+        }
+        let src_path = std.path.join(src_dir, ent.name)
+        let dst_path = std.path.join(dst_dir, ent.name)
+        if ent.kind == .Symlink {
+            continue
+        }
+        if ent.kind == .Dir {
+            copy_dir_tree(src_path, dst_path, mut total_bytes)?
+        } else if ent.kind == .File {
+            let st = std.sys.Fs.stat(src_path) catch {
+                e => fail .IoFailed { detail: std.text.show(e) }
+            }
+            if st.len > MAX_ARCHIVE_FILE_BYTES {
+                fail .PayloadTooLarge { size: st.len, limit: MAX_ARCHIVE_FILE_BYTES }
+            }
+            total_bytes += st.len
+            if total_bytes > MAX_ARCHIVE_UNCOMPRESSED {
+                fail .PayloadTooLarge { size: total_bytes, limit: MAX_ARCHIVE_UNCOMPRESSED }
+            }
+            let data = std.sys.Fs.read(src_path) catch {
+                e => fail .IoFailed { detail: std.text.show(e) }
+            }
+            std.sys.Fs.write_atomic(dst_path, data.view_of()) catch {
+                e => fail .IoFailed { detail: std.text.show(e) }
+            }
+        }
+    }
+}
+
+/// Manages installed icon packs inside an explicit `packs_dir`.
+/// Never touches global user config directories unless explicitly constructed with one.
+pub struct IconPackManager {
+    packs_dir: str,
+    packs: Map<str, InstalledPack>,
+    order: Vec<str>,
+}
+
+pub fn icon_pack_manager_new(packs_dir: str) -> IconPackManager {
+    IconPackManager {
+        packs_dir: packs_dir.trim(),
+        packs: Map.new(),
+        order: [],
+    }
+}
+
+pub fn IconPackManager.packs_dir(m: IconPackManager) -> str {
+    m.packs_dir.clone()
+}
+
+/// Rescans `packs_dir` and rebuilds the in-memory pack index.
+pub fn IconPackManager.reload(mut m: IconPackManager) -> () needs { std.sys.Fs } fails { TileError } {
+    let next: Map<str, InstalledPack> = Map.new()
+    if !m.packs_dir.is_empty() {
+        let exists = std.sys.Fs.exists(m.packs_dir) catch { std.sys.IoError { .. } => false }
+        if exists {
+            let entries = std.sys.Fs.list(m.packs_dir) catch {
+                e => fail .IoFailed { detail: std.text.show(e) }
+            }
+            for i in 0..entries.len() {
+                let ent = entries[i]
+                if ent.kind != .Dir || ent.name.starts_with(".") {
+                    continue
+                }
+                let pack_dir = std.path.join(m.packs_dir, ent.name)
+                let loaded = load_installed_pack(pack_dir) catch {
+                    TileError.IoFailed { .. } => continue,
+                    TileError.InvalidManifest { .. } => continue,
+                    TileError.DecodeFailed { .. } => continue,
+                    TileError.InvalidPath { .. } => continue,
+                    TileError.EmptyInput => continue,
+                    TileError.InvalidUri { .. } => continue,
+                    TileError.UnsupportedFormat { .. } => continue,
+                    TileError.PayloadTooLarge { .. } => continue,
+                    TileError.EncodeFailed { .. } => continue,
+                    TileError.NotFound { .. } => continue,
+                    TileError.InvalidJson { .. } => continue,
+                    TileError.InvalidSignature { .. } => continue,
+                    TileError.Sha256Mismatch { .. } => continue,
+                    TileError.InsecureUrl { .. } => continue,
+                    TileError.InvalidArchive { .. } => continue,
+                }
+                let id = loaded.manifest.id.clone()
+                next.insert(id, loaded)
+            }
+        }
+    }
+    let keys = next.keys_view()
+    let order: Vec<str> = Vec.with_capacity<str>(keys.len())
+    for i in 0..keys.len() {
+        order.push(keys[i].clone())
+    }
+    order.sort_by { a, b =>
+        let pa = next.get(a) catch { NotFound { .. } => return .Equal }
+        let pb = next.get(b) catch { NotFound { .. } => return .Equal }
+        let an = str_lower(pa.manifest.name)
+        let bn = str_lower(pb.manifest.name)
+        if an < bn {
+            .Less
+        } else if an > bn {
+            .Greater
+        } else if a < b {
+            .Less
+        } else if a > b {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+    m.packs = next
+    m.order = order
+}
+
+/// Lists all installed packs sorted deterministically by display name then ID.
+pub fn IconPackManager.list_packs(m: IconPackManager) -> Vec<InstalledPack> {
+    let out: Vec<InstalledPack> = Vec.with_capacity<InstalledPack>(m.order.len())
+    for i in 0..m.order.len() {
+        if m.packs.lookup(m.order[i]) is .Some(pk) {
+            out.push(pk)
+        }
+    }
+    out
+}
+
+/// Looks up an installed pack by ID.
+pub fn IconPackManager.get_pack(m: IconPackManager, id: str) -> Option<InstalledPack> {
+    m.packs.lookup(id.trim())
+}
+
+/// Returns sorted unique icon categories across `pack_id` (or all packs when `pack_id` is empty).
+pub fn IconPackManager.categories(m: IconPackManager, pack_id: str) -> Vec<str> {
+    let seen: Set<str> = Set.new()
+    let pid = pack_id.trim()
+    for i in 0..m.order.len() {
+        if !pid.is_empty() && m.order[i] != pid {
+            continue
+        }
+        if m.packs.lookup(m.order[i]) is .Some(pk) {
+            for j in 0..pk.manifest.icons.len() {
+                let cat = pk.manifest.icons[j].category.trim()
+                if !cat.is_empty() {
+                    seen.insert(cat)
+                }
+            }
+        }
+    }
+    let items = seen.items_view()
+    let out: Vec<str> = Vec.with_capacity<str>(items.len())
+    for i in 0..items.len() {
+        out.push(items[i].clone())
+    }
+    out.sort_by { a, b =>
+        let al = str_lower(a)
+        let bl = str_lower(b)
+        if al < bl { .Less } else if al > bl { .Greater } else { .Equal }
+    }
+    out
+}
+
+fn score_icon_match(ic: IconEntry, pack_name_lower: str, tokens: [str]) -> i64 {
+    if tokens.len() == 0 {
+        return 0
+    }
+    let id_l = str_lower(ic.id)
+    let name_l = str_lower(ic.name)
+    let cat_l = str_lower(ic.category)
+    let author_l = str_lower(ic.author)
+    let tags_l: Vec<str> = Vec.with_capacity<str>(ic.tags.len())
+    for i in 0..ic.tags.len() {
+        tags_l.push(str_lower(ic.tags[i]))
+    }
+
+    let total: i64 = 0
+    for ti in 0..tokens.len() {
+        let tok = tokens[ti]
+        let tok_score: i64 = -1
+        if id_l == tok || name_l == tok {
+            tok_score = 100
+        } else if id_l.starts_with(tok) || name_l.starts_with(tok) {
+            tok_score = 70
+        } else if tags_l.contains(tok) {
+            tok_score = 60
+        } else if id_l.contains(tok) || name_l.contains(tok) {
+            tok_score = 40
+        } else {
+            for j in 0..tags_l.len() {
+                if tags_l[j].starts_with(tok) {
+                    tok_score = std.num.max(tok_score, 35)
+                } else if tags_l[j].contains(tok) {
+                    tok_score = std.num.max(tok_score, 25)
+                }
+            }
+            if tok_score < 0 && (cat_l.contains(tok) || author_l.contains(tok) || pack_name_lower.contains(tok)) {
+                tok_score = 10
+            }
+        }
+        if tok_score < 0 {
+            return -1
+        }
+        total += tok_score
+    }
+    total
+}
+
+/// Searches installed icon packs by query tokens, ranked by relevance.
+pub fn IconPackManager.search(m: IconPackManager, opts: SearchOptions) -> Vec<IconRef> {
+    let filter_pack = opts.pack_id.trim()
+    let filter_cat = str_lower(opts.category.trim())
+    let tokens = split_ws(str_lower(opts.query.trim()))
+
+    let matches: Vec<(i64, IconRef)> = []
+    for i in 0..m.order.len() {
+        let pid = m.order[i]
+        if !filter_pack.is_empty() && pid != filter_pack {
+            continue
+        }
+        let .Some(pk) = m.packs.lookup(pid) else { continue }
+        let pack_tint = pk.manifest.is_tintable()
+        let pack_name_l = str_lower(pk.manifest.name)
+        for j in 0..pk.manifest.icons.len() {
+            let ic = pk.manifest.icons[j]
+            if !filter_cat.is_empty() && str_lower(ic.category.trim()) != filter_cat {
+                continue
+            }
+            let score = score_icon_match(ic, pack_name_l, tokens.view_of())
+            if score < 0 {
+                continue
+            }
+            matches.push((score, IconRef {
+                pack_id: pk.manifest.id.clone(),
+                pack_name: pk.manifest.name.clone(),
+                license: pk.manifest.license.clone(),
+                attribution: pk.manifest.attribution.clone(),
+                pack_tint,
+                entry: ic.clone(),
+            }))
+        }
+    }
+
+    if !tokens.is_empty() {
+        matches.sort_by { a, b =>
+            if a.0 != b.0 {
+                if b.0 < a.0 { .Less } else { .Greater }
+            } else if a.1.pack_id < b.1.pack_id {
+                .Less
+            } else if a.1.pack_id > b.1.pack_id {
+                .Greater
+            } else if a.1.entry.id < b.1.entry.id {
+                .Less
+            } else if a.1.entry.id > b.1.entry.id {
+                .Greater
+            } else {
+                .Equal
+            }
+        }
+    } else {
+        matches.sort_by { a, b =>
+            let ap = str_lower(a.1.pack_name)
+            let bp = str_lower(b.1.pack_name)
+            if ap < bp {
+                .Less
+            } else if ap > bp {
+                .Greater
+            } else if a.1.entry.id < b.1.entry.id {
+                .Less
+            } else if a.1.entry.id > b.1.entry.id {
+                .Greater
+            } else {
+                .Equal
+            }
+        }
+    }
+
+    let limit = if opts.limit > 0 && opts.limit < matches.len() { opts.limit } else { matches.len() }
+    let out: Vec<IconRef> = Vec.with_capacity<IconRef>(limit)
+    for i in 0..limit {
+        out.push(matches[i].1.clone())
+    }
+    out
+}
+
+/// Reads raw bytes, lowercase extension (e.g. `".svg"`), and tintability for `pack_id`/`icon_id`.
+pub fn IconPackManager.read_icon_bytes(m: IconPackManager, pack_id: str, icon_id: str) -> (Vec<u8>, str, bool) needs { std.sys.Fs } fails { TileError } {
+    let .Some(pk) = m.packs.lookup(pack_id.trim()) else {
+        fail .NotFound { what: "icon pack '$pack_id'" }
+    }
+    let target = icon_id.trim()
+    let found_opt: Option<IconEntry> = .None
+    for i in 0..pk.manifest.icons.len() {
+        if pk.manifest.icons[i].id == target {
+            found_opt = .Some(pk.manifest.icons[i].clone())
+            break
+        }
+    }
+    let .Some(found) = found_opt else {
+        fail .NotFound { what: "icon '$icon_id' in pack '$pack_id'" }
+    }
+    let resolved = resolve_safe_subpath(pk.dir, found.file)?
+    let data = std.sys.Fs.read(resolved) catch {
+        e => fail .IoFailed { detail: std.text.show(e) }
+    }
+    let ext = path_ext(resolved)
+    let tintable = found.is_tintable(pk.manifest.is_tintable())
+    (data, ext, tintable)
+}
+
+/// Reads `pack_id`/`icon_id`, optionally tints SVGs with `tint_hex`, and imports into `assets_dir`
+/// (or returns a base64 `data:` URI when `assets_dir` is empty).
+pub fn IconPackManager.materialize_icon(m: IconPackManager, pack_id: str, icon_id: str, tint_hex: str, assets_dir: str) -> str needs { std.sys.Fs } fails { TileError } {
+    let (raw, ext, tintable) = m.read_icon_bytes(pack_id, icon_id)?
+    let payload = if ext == ".svg" && tintable && !tint_hex.trim().is_empty() {
+        let svg_text = std.text.from_utf8(raw) catch {
+            std.Malformed => fail .DecodeFailed { detail: "icon SVG is not valid UTF-8" }
+        }
+        let tinted = tint_svg(svg_text, tint_hex)
+        std.bytes.of_str(tinted)
+    } else {
+        raw
+    }
+    import_image_bytes(assets_dir, ext, payload.view_of())?
+}
+
+fn finalize_staged_pack(mut m: IconPackManager, stage_dir: str, fallback_name: str) -> InstalledPack needs { std.sys.Fs } fails { TileError } {
+    ensure_normalized_manifest_in_dir(stage_dir, fallback_name)?
+    let loaded = load_installed_pack(stage_dir)?
+    let target_dir = resolve_safe_subpath(m.packs_dir, loaded.manifest.id)?
+    let already = std.sys.Fs.exists(target_dir) catch { std.sys.IoError { .. } => false }
+    if already {
+        std.sys.Fs.remove_tree(target_dir) catch {
+            e => fail .IoFailed { detail: std.text.show(e) }
+        }
+    }
+    std.sys.Fs.rename(stage_dir, target_dir) catch {
+        e => fail .IoFailed { detail: std.text.show(e) }
+    }
+    m.reload()?
+    let .Some(installed) = m.get_pack(loaded.manifest.id) else {
+        fail .NotFound { what: "installed pack '${loaded.manifest.id}' missing after reload" }
+    }
+    installed
+}
+
+/// Extracts and installs a `.pciconpack` / `.zip` / `.streamDeckIconPack` archive from raw bytes
+/// into `m.packs_dir` with zip-slip path traversal and uncompressed size guards.
+pub fn IconPackManager.install_from_archive_bytes(mut m: IconPackManager, archive_bytes: [u8], fallback_name: str) -> InstalledPack needs { std.sys.Fs } fails { TileError } {
+    if m.packs_dir.is_empty() {
+        fail .InvalidPath { path: "", reason: "icon packs directory is not configured" }
+    }
+    let opts = zip_opts()
+    let archive = zip.Archive.from_bytes_with(archive_bytes, opts) catch {
+        e => fail .InvalidArchive { detail: std.text.show(e) }
+    }
+    let entries = archive.entries()
+    if entries.len() == 0 {
+        fail .InvalidArchive { detail: "icon pack archive is empty" }
+    }
+    if entries.len() > MAX_ARCHIVE_ENTRIES {
+        fail .PayloadTooLarge { size: entries.len(), limit: MAX_ARCHIVE_ENTRIES }
+    }
+
+    let raw_paths: Vec<str> = Vec.with_capacity<str>(entries.len())
+    for i in 0..entries.len() {
+        raw_paths.push(entries[i].path.clone())
+    }
+    let prefix = common_zip_root_prefix(raw_paths.view_of())
+
+    std.sys.Fs.make_dir_all(m.packs_dir) catch {
+        e => fail .IoFailed { detail: std.text.show(e) }
+    }
+    let stage_dir = std.path.join(m.packs_dir, ".stage-import")
+    let stage_existed = std.sys.Fs.exists(stage_dir) catch { std.sys.IoError { .. } => false }
+    if stage_existed {
+        std.sys.Fs.remove_tree(stage_dir) catch {
+            e => fail .IoFailed { detail: std.text.show(e) }
+        }
+    }
+    std.sys.Fs.make_dir_all(stage_dir) catch {
+        e => fail .IoFailed { detail: std.text.show(e) }
+    }
+    errdefer {
+        let rm_ok = try { std.sys.Fs.remove_tree(stage_dir)? }
+        if rm_ok.is_err() {
+            // Best-effort staging cleanup; primary failure is already propagating.
+            let _ = rm_ok
+        }
+    }
+
+    let total_uncompressed: u64 = 0
+    for i in 0..entries.len() {
+        let ent = entries[i]
+        let raw_name = ent.path
+        // Validate BEFORE stripping wrapper prefix so "../foo" is always caught immediately.
+        let safe_full = sanitize_relative_path(raw_name)?
+        let rel = if !prefix.is_empty() && safe_full.starts_with(prefix) {
+            safe_full[prefix.len()..safe_full.len()].clone()
+        } else {
+            safe_full
+        }
+        if rel.is_empty() || rel == "." || should_skip_archive_path(rel) {
+            continue
+        }
+        let dst_path = resolve_safe_subpath(stage_dir, rel)?
+        if raw_name.ends_with("/") || raw_name.ends_with("\\") {
+            std.sys.Fs.make_dir_all(dst_path) catch {
+                e => fail .IoFailed { detail: std.text.show(e) }
+            }
+            continue
+        }
+        if ent.uncompressed_size > MAX_ARCHIVE_FILE_BYTES {
+            fail .PayloadTooLarge { size: ent.uncompressed_size, limit: MAX_ARCHIVE_FILE_BYTES }
+        }
+        total_uncompressed += ent.uncompressed_size
+        if total_uncompressed > MAX_ARCHIVE_UNCOMPRESSED {
+            fail .PayloadTooLarge { size: total_uncompressed, limit: MAX_ARCHIVE_UNCOMPRESSED }
+        }
+        let parent = path_parent_or_empty(dst_path)
+        if !parent.is_empty() {
+            std.sys.Fs.make_dir_all(parent) catch {
+                e => fail .IoFailed { detail: std.text.show(e) }
+            }
+        }
+        let payload = archive.bytes_at(i, opts) catch {
+            e => fail .InvalidArchive { detail: "extract '${raw_name}': ${std.text.show(e)}" }
+        }
+        if payload.len() > MAX_ARCHIVE_FILE_BYTES {
+            fail .PayloadTooLarge { size: payload.len(), limit: MAX_ARCHIVE_FILE_BYTES }
+        }
+        std.sys.Fs.write_atomic(dst_path, payload.view_of()) catch {
+            e => fail .IoFailed { detail: std.text.show(e) }
+        }
+    }
+
+    finalize_staged_pack(mut m, stage_dir, fallback_name)?
+}
+
+/// Reads an archive file from disk and installs it into `m.packs_dir`.
+pub fn IconPackManager.install_from_archive(mut m: IconPackManager, archive_path: str) -> InstalledPack needs { std.sys.Fs } fails { TileError } {
+    let cleaned = std.path.normalize(archive_path.trim())
+    if cleaned.is_empty() {
+        fail .InvalidPath { path: archive_path.clone(), reason: "archive path is required" }
+    }
+    let raw = std.sys.Fs.read(cleaned) catch {
+        e => fail .IoFailed { detail: std.text.show(e) }
+    }
+    let fallback = path_stem(cleaned)
+    m.install_from_archive_bytes(raw.view_of(), fallback)?
+}
+
+/// Installs an icon pack from a local folder (native `pack.json`, Elgato `icons.json`, or raw SVGs/PNGs).
+pub fn IconPackManager.install_from_folder(mut m: IconPackManager, folder_path: str) -> InstalledPack needs { std.sys.Fs } fails { TileError } {
+    let src_dir = std.path.normalize(folder_path.trim())
+    if src_dir.is_empty() {
+        fail .InvalidPath { path: folder_path.clone(), reason: "folder path is required" }
+    }
+    let st = std.sys.Fs.stat(src_dir) catch {
+        e => fail .IoFailed { detail: std.text.show(e) }
+    }
+    if st.kind != .Dir {
+        fail .InvalidPath { path: src_dir, reason: "path is not a directory" }
+    }
+    if m.packs_dir.is_empty() {
+        fail .InvalidPath { path: "", reason: "icon packs directory is not configured" }
+    }
+    std.sys.Fs.make_dir_all(m.packs_dir) catch {
+        e => fail .IoFailed { detail: std.text.show(e) }
+    }
+    let stage_dir = std.path.join(m.packs_dir, ".stage-folder")
+    let stage_existed = std.sys.Fs.exists(stage_dir) catch { std.sys.IoError { .. } => false }
+    if stage_existed {
+        std.sys.Fs.remove_tree(stage_dir) catch {
+            e => fail .IoFailed { detail: std.text.show(e) }
+        }
+    }
+    errdefer {
+        let rm_ok = try { std.sys.Fs.remove_tree(stage_dir)? }
+        if rm_ok.is_err() {
+            // Best-effort staging cleanup; primary failure is already propagating.
+            let _ = rm_ok
+        }
+    }
+    let total_bytes: u64 = 0
+    copy_dir_tree(src_dir, stage_dir, mut total_bytes)?
+    finalize_staged_pack(mut m, stage_dir, path_base_name(src_dir))?
+}
+
+/// Uninstalls a pack by ID from `m.packs_dir` and reloads the index.
+pub fn IconPackManager.uninstall(mut m: IconPackManager, pack_id: str) -> () needs { std.sys.Fs } fails { TileError } {
+    let pid = pack_id.trim()
+    if pid.is_empty() {
+        fail .InvalidPath { path: "", reason: "pack ID is required" }
+    }
+    if m.packs_dir.is_empty() {
+        fail .InvalidPath { path: "", reason: "icon packs directory is not configured" }
+    }
+    let target = resolve_safe_subpath(m.packs_dir, slugify(pid))?
+    let exists = std.sys.Fs.exists(target) catch { std.sys.IoError { .. } => false }
+    if !exists {
+        let exact = resolve_safe_subpath(m.packs_dir, pid)?
+        target = exact
+    }
+    std.sys.Fs.remove_tree(target) catch {
+        e => fail .IoFailed { detail: std.text.show(e) }
+    }
+    m.reload()?
+}
+
+/// Exports a valid, deterministic `.pciconpack` ZIP archive as bytes.
+pub fn export_pack_bytes(src_dir: str, manifest: Manifest, license_text: str) -> Vec<u8> needs { std.sys.Fs } fails { TileError } {
+    let cleaned_src = std.path.normalize(src_dir.trim())
+    if cleaned_src.is_empty() {
+        fail .InvalidPath { path: src_dir.clone(), reason: "source folder is required" }
+    }
+    let norm = normalize_manifest(manifest, path_base_name(cleaned_src))?
+    if norm.icons.is_empty() {
+        fail .InvalidManifest { detail: "pack must contain at least one icon" }
+    }
+    let archive = zip.Archive.new()
+    let exported_icons: Vec<IconEntry> = Vec.with_capacity<IconEntry>(norm.icons.len())
+    let file_entries: Vec<(str, Vec<u8>)> = Vec.with_capacity<(str, Vec<u8>)>(norm.icons.len())
+
+    for i in 0..norm.icons.len() {
+        let ic = norm.icons[i]
+        let src_file = resolve_safe_subpath(cleaned_src, ic.file)?
+        let raw = std.sys.Fs.read(src_file) catch {
+            e => fail .IoFailed { detail: "read icon '${ic.id}': ${std.text.show(e)}" }
+        }
+        let ext = path_ext(src_file)
+        if ext != ".svg" && ext != ".png" {
+            fail .UnsupportedFormat { ext }
+        }
+        let arc_rel = "icons/${ic.id}$ext"
+        file_entries.push((arc_rel.clone(), raw))
+        exported_icons.push(IconEntry {
+            id: ic.id.clone(),
+            name: ic.name.clone(),
+            file: arc_rel,
+            category: ic.category.clone(),
+            tags: normalize_tags(ic.tags, ic.id),
+            author: ic.author.clone(),
+            tintable: ic.tintable,
+            default_color: ic.default_color.clone(),
+        })
+    }
+
+    let final_manifest = Manifest {
+        schema_version: norm.schema_version,
+        id: norm.id,
+        name: norm.name,
+        version: norm.version,
+        author: norm.author,
+        license: norm.license,
+        homepage: norm.homepage,
+        attribution: norm.attribution,
+        tintable: norm.tintable,
+        icons: exported_icons,
+    }
+    let man_json = "${std.json.encode(final_manifest)}\n"
+    file_entries.push(("pack.json", std.bytes.of_str(man_json)))
+
+    let lic = license_text.trim()
+    if !lic.is_empty() {
+        file_entries.push(("LICENSE", std.bytes.of_str("$lic\n")))
+    }
+
+    // Sort deterministically by archive path.
+    file_entries.sort_by { a, b =>
+        if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal }
+    }
+    for i in 0..file_entries.len() {
+        let (name, data) = file_entries[i]
+        archive.put(name, data.view_of(), .Deflated) catch {
+            e => fail .InvalidArchive { detail: "add '$name': ${std.text.show(e)}" }
+        }
+    }
+    archive.to_bytes()
+}
+
+/// Exports a valid `.pciconpack` ZIP archive atomically to `opts.dst_archive_path`.
+pub fn export_pack(opts: CreatePackOptions) -> () needs { std.sys.Fs } fails { TileError } {
+    let dst = std.path.normalize(opts.dst_archive_path.trim())
+    if dst.is_empty() {
+        fail .InvalidPath { path: opts.dst_archive_path.clone(), reason: "destination archive path is required" }
+    }
+    let bytes = export_pack_bytes(opts.src_dir, opts.manifest, opts.license_text)?
+    let parent = path_parent_or_empty(dst)
+    if !parent.is_empty() {
+        std.sys.Fs.make_dir_all(parent) catch {
+            e => fail .IoFailed { detail: std.text.show(e) }
+        }
+    }
+    std.sys.Fs.write_atomic(dst, bytes.view_of()) catch {
+        e => fail .IoFailed { detail: std.text.show(e) }
+    }
+}

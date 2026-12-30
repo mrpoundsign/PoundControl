@@ -1,0 +1,537 @@
+namespace pc_webdeck
+
+// Wire protocol types, JSON codecs, asset URL signing, data-URI normalization,
+// and Wear OS helpers matching Go `internal/webdeck/protocol.go` and Android/Wear OS
+// `DeckModels.kt` / `WearProtocol.kt` verbatim.
+
+/// Authenticated local asset route prefix.
+pub const ASSET_PREFIX: str = "/api/asset/"
+
+/// Wear OS Data Layer relay path constants (matching `WearProtocol.kt`).
+pub const WEAR_PATH_PREFIX: str = "/poundcontrol/watch"
+pub const WEAR_PATH_OPEN: str = "/poundcontrol/watch/open"
+pub const WEAR_PATH_CLOSE: str = "/poundcontrol/watch/close"
+pub const WEAR_PATH_PING: str = "/poundcontrol/watch/ping"
+pub const WEAR_PATH_CMD: str = "/poundcontrol/watch/cmd"
+pub const WEAR_PATH_SNAPSHOT: str = "/poundcontrol/watch/snapshot"
+pub const WEAR_PATH_STATUS: str = "/poundcontrol/watch/status"
+
+/// Wear OS status state constants (matching `WatchStatusMessage`).
+pub const WATCH_STATE_CONNECTING: str = "connecting"
+pub const WATCH_STATE_LIVE: str = "live"
+pub const WATCH_STATE_OFFLINE: str = "offline"
+pub const WATCH_STATE_UNPAIRED: str = "unpaired"
+pub const WATCH_STATE_ERROR: str = "error"
+
+/// Sanitized profile summary exposed to remote touch deck clients.
+@derive(std.Eq, std.Show, std.Json)
+pub struct ClientProfile {
+    pub id: str,
+    pub name: str,
+}
+
+/// Sanitized visual representation of a single keypad button.
+/// Action settings and secrets are intentionally omitted.
+@derive(std.Eq, std.Show, std.Json)
+pub struct ClientSlot {
+    pub assigned: bool,
+    @std.Json(rename: "autoBack", default)
+    pub auto_back: bool,
+    pub title: str,
+    @std.Json(omit_empty)
+    pub subtitle: str,
+    @std.Json(omit_empty)
+    pub color: str,
+    @std.Json(rename: "bgColor", omit_empty)
+    pub bg_color: str,
+    @std.Json(rename: "bgImageUrl", omit_empty)
+    pub bg_image_url: str,
+    @std.Json(rename: "imageUrl", omit_empty)
+    pub image_url: str,
+    @std.Json(omit_empty)
+    pub label: str,
+    @std.Json(omit_empty)
+    pub sublabel: str,
+    @std.Json(rename: "fullBleedArt", default)
+    pub full_bleed_art: bool,
+    @std.Json(default)
+    pub state: i64,
+    @std.Json(omit_empty)
+    pub flash: str,
+}
+
+/// Sanitized visual representation of a single virtual rotary encoder dial.
+@derive(std.Eq, std.Show, std.Json)
+pub struct ClientDial {
+    pub index: i64,
+    pub assigned: bool,
+    pub title: str,
+    pub value: str,
+    @std.Json(omit_empty)
+    pub color: str,
+    @std.Json(rename: "bgColor", omit_empty)
+    pub bg_color: str,
+    @std.Json(rename: "hasIndicator", default)
+    pub has_indicator: bool,
+    @std.Json(rename: "indicatorPct", default)
+    pub indicator_pct: f64,
+    @std.Json(rename: "pushLabel", omit_empty)
+    pub push_label: str,
+}
+
+/// Sanitized live deck state broadcast over WebSocket.
+@derive(std.Eq, std.Show, std.Json)
+pub struct ClientSnapshot {
+    @std.Json(rename: "activeProfileId")
+    pub active_profile_id: str,
+    @std.Json(rename: "activeProfileName")
+    pub active_profile_name: str,
+    @std.Json(rename: "followHost")
+    pub follow_host: bool,
+    pub profiles: Vec<ClientProfile>,
+    pub grid: pc_deck.GridSize,
+    pub dials: i64,
+    @std.Json(rename: "pageIndex")
+    pub page_index: i64,
+    @std.Json(rename: "pageCount")
+    pub page_count: i64,
+    @std.Json(rename: "pageName")
+    pub page_name: str,
+    @std.Json(rename: "folderPath", omit_empty)
+    pub folder_path: Vec<str>,
+    @std.Json(rename: "inFolder")
+    pub in_folder: bool,
+    pub slots: Map<str, ClientSlot>,
+    @std.Json(rename: "dialSlots")
+    pub dial_slots: Vec<ClientDial>,
+}
+
+/// Envelope pushed from server to connected WebSocket clients.
+@derive(std.Eq, std.Show, std.Json)
+pub struct ServerMessage {
+    pub r#type: str,
+    @std.Json(omit_empty)
+    pub snapshot: Option<ClientSnapshot>,
+    @std.Json(omit_empty)
+    pub message: str,
+}
+
+/// Inbound interactive command received over WebSocket.
+/// Supported types match Go `internal/webdeck/protocol.go`:
+/// `ping`, `keyDown`, `keyUp`, `dialRotate`, `dialPress`, `prevPage`, `nextPage`,
+/// `closeFolder`, `switchProfile`, `setFollowHost`, `configureSession`, `unpair`.
+@derive(std.Eq, std.Show, std.Json)
+pub struct ClientCommand {
+    pub r#type: str,
+    @std.Json(default)
+    pub row: i64,
+    @std.Json(default)
+    pub col: i64,
+    @std.Json(default)
+    pub dial: i64,
+    @std.Json(default)
+    pub ticks: i64,
+    @std.Json(rename: "profileId", omit_empty)
+    pub profile_id: str,
+    @std.Json(rename: "followHost", default)
+    pub follow_host: bool,
+    @std.Json(default)
+    pub ephemeral: bool,
+}
+
+/// Sent by host immediately after WebSocket upgrade to initiate mutual auth.
+@derive(std.Eq, std.Show, std.Json)
+pub struct WSAuthHello {
+    pub r#type: str,
+    @std.Json(rename: "hostId")
+    pub host_id: str,
+    @std.Json(rename: "hostName")
+    pub host_name: str,
+    @std.Json(rename: "hostPublicKey")
+    pub host_public_key: str,
+    @std.Json(rename: "serverNonce")
+    pub server_nonce: str,
+}
+
+/// Sent by client proving its paired Ed25519 identity and ephemeral X25519 key share.
+@derive(std.Eq, std.Show, std.Json)
+pub struct WSAuthResponse {
+    pub r#type: str,
+    @std.Json(rename: "deviceId")
+    pub device_id: str,
+    @std.Json(rename: "clientNonce")
+    pub client_nonce: str,
+    @std.Json(rename: "clientEphPub")
+    pub client_eph_pub: str,
+    @std.Json(rename: "clientSig")
+    pub client_sig: str,
+}
+
+/// Returned by host proving host Ed25519 identity and completing key agreement.
+@derive(std.Eq, std.Show, std.Json)
+pub struct WSAuthOK {
+    pub r#type: str,
+    @std.Json(rename: "sessionId")
+    pub session_id: str,
+    @std.Json(rename: "serverEphPub")
+    pub server_eph_pub: str,
+    @std.Json(rename: "hostSig")
+    pub host_sig: str,
+}
+
+/// Signed WebSocket frame envelope wrapping a plaintext JSON payload with monotonic sequence & HMAC-SHA256.
+@derive(std.Eq, std.Show, std.Json)
+pub struct WSSignedFrame {
+    pub seq: u64,
+    pub payload: str,
+    pub mac: str,
+}
+
+/// Wear OS relay status message (matches Kotlin `WatchStatusMessage`).
+@derive(std.Eq, std.Show, std.Json)
+pub struct WatchStatusMessage {
+    pub state: str,
+    pub detail: str,
+}
+
+/// Build an empty ClientSnapshot with sensible defaults.
+pub fn empty_client_snapshot() -> ClientSnapshot {
+    ClientSnapshot {
+        active_profile_id: "",
+        active_profile_name: "Default",
+        follow_host: false,
+        profiles: [],
+        grid: pc_deck.default_grid(),
+        dials: 0,
+        page_index: 0,
+        page_count: 1,
+        page_name: "Page 1",
+        folder_path: [],
+        in_folder: false,
+        slots: Map.new(),
+        dial_slots: [],
+    }
+}
+
+/// Deep-clone a ClientSlot.
+pub fn clone_client_slot(s: ClientSlot) -> ClientSlot {
+    ClientSlot {
+        assigned: s.assigned,
+        auto_back: s.auto_back,
+        title: s.title.clone(),
+        subtitle: s.subtitle.clone(),
+        color: s.color.clone(),
+        bg_color: s.bg_color.clone(),
+        bg_image_url: s.bg_image_url.clone(),
+        image_url: s.image_url.clone(),
+        label: s.label.clone(),
+        sublabel: s.sublabel.clone(),
+        full_bleed_art: s.full_bleed_art,
+        state: s.state,
+        flash: s.flash.clone(),
+    }
+}
+
+/// Deep-clone a ClientDial.
+pub fn clone_client_dial(d: ClientDial) -> ClientDial {
+    ClientDial {
+        index: d.index,
+        assigned: d.assigned,
+        title: d.title.clone(),
+        value: d.value.clone(),
+        color: d.color.clone(),
+        bg_color: d.bg_color.clone(),
+        has_indicator: d.has_indicator,
+        indicator_pct: d.indicator_pct,
+        push_label: d.push_label.clone(),
+    }
+}
+
+/// Deep-clone a ClientSnapshot.
+pub fn clone_client_snapshot(s: ClientSnapshot) -> ClientSnapshot {
+    let profs: Vec<ClientProfile> = []
+    for p in s.profiles {
+        profs.push(ClientProfile { id: p.id.clone(), name: p.name.clone() })
+    }
+    let fpath: Vec<str> = []
+    for f in s.folder_path {
+        fpath.push(f.clone())
+    }
+    let slots: Map<str, ClientSlot> = Map.new()
+    s.slots.for_each { k, v =>
+        slots.insert(k.clone(), clone_client_slot(v))
+    }
+    let dials: Vec<ClientDial> = []
+    for d in s.dial_slots {
+        dials.push(clone_client_dial(d))
+    }
+    ClientSnapshot {
+        active_profile_id: s.active_profile_id.clone(),
+        active_profile_name: s.active_profile_name.clone(),
+        follow_host: s.follow_host,
+        profiles: profs,
+        grid: s.grid,
+        dials: s.dials,
+        page_index: s.page_index,
+        page_count: s.page_count,
+        page_name: s.page_name.clone(),
+        folder_path: fpath,
+        in_folder: s.in_folder,
+        slots,
+        dial_slots: dials,
+    }
+}
+
+/// Encode a ServerMessage to JSON.
+pub fn encode_server_message(msg: ServerMessage) -> str {
+    std.json.encode(msg)
+}
+
+/// Decode a ClientCommand from JSON.
+pub fn decode_client_command(raw: str) -> ClientCommand fails { std.json.Bad } {
+    std.json.decode<ClientCommand>(raw)?
+}
+
+/// Clamp dial rotation ticks to Go/Kotlin's `[-20, 20]` contract.
+pub fn clamp_dial_ticks(ticks: i64) -> i64 {
+    if (ticks < -20) {
+        return -20
+    }
+    if (ticks > 20) {
+        return 20
+    }
+    ticks
+}
+
+/// Build a compact watch snapshot JSON keeping only assigned or autoBack slots
+/// (mirrors Kotlin `DeckSnapshot.toCompactWatchJson()`).
+pub fn encode_compact_watch_snapshot(snap: ClientSnapshot) -> str {
+    let filtered: Map<str, ClientSlot> = Map.new()
+    snap.slots.for_each { k, sl =>
+        if (sl.assigned || sl.auto_back) {
+            filtered.insert(k.clone(), clone_client_slot(sl))
+        }
+    }
+    let compact = clone_client_snapshot(snap)
+    compact.slots = filtered
+    std.json.encode(compact)
+}
+
+/// Convert plain UTF-8 or URL-encoded SVG data URIs into safe base64 SVG data URIs,
+/// pass through raster image data URIs (PNG/JPEG/JPG/WEBP/GIF), and reject all others.
+/// Matches Go `NormalizeDataImageURI`.
+pub fn normalize_data_image_uri(uri: str) -> str {
+    let trimmed = uri.trim()
+    let .Some((header, payload)) = cut_once(trimmed, ",") else {
+        return ""
+    }
+    let h_lower = ascii_lower(header)
+    if (h_lower.starts_with("data:image/svg+xml")) {
+        if (h_lower.contains(";base64")) {
+            return "data:image/svg+xml;base64,${payload.trim()}"
+        }
+        let decoded = if (payload.contains("%")) {
+            url_unescape(payload, false)
+        } else {
+            payload
+        }
+        let db = std.bytes.of_str(decoded)
+        return "data:image/svg+xml;base64,${base64_std_encode(db.view_of())}"
+    }
+    if (h_lower.starts_with("data:image/png")
+        || h_lower.starts_with("data:image/jpeg")
+        || h_lower.starts_with("data:image/jpg")
+        || h_lower.starts_with("data:image/webp")
+        || h_lower.starts_with("data:image/gif")) {
+        return trimmed
+    }
+    ""
+}
+
+/// Resolve the display label for a keypad slot:
+/// `feedback.label` -> `visual.title` -> `config.title` -> `action.defaultTitle` -> `action.name`.
+/// Matches Wear OS `WearMainActivity.kt` and Go `resolveSlotLabel`.
+pub fn resolve_slot_label(
+    feedback_label: str,
+    visual_title: str,
+    config_title: str,
+    action_default_title: str,
+    action_name: str,
+) -> str {
+    let fl = feedback_label.trim()
+    if (!fl.is_empty()) {
+        return fl
+    }
+    let vt = visual_title.trim()
+    if (!vt.is_empty()) {
+        return vt
+    }
+    let ct = config_title.trim()
+    if (!ct.is_empty()) {
+        return ct
+    }
+    let dt = action_default_title.trim()
+    if (!dt.is_empty()) {
+        return dt
+    }
+    action_name.trim()
+}
+
+/// Resolve the secondary sublabel for a keypad slot: `feedback.sublabel` -> `visual.subtitle`.
+pub fn resolve_slot_sublabel(feedback_sublabel: str, visual_subtitle: str) -> str {
+    let fs = feedback_sublabel.trim()
+    if (!fs.is_empty()) {
+        return fs
+    }
+    visual_subtitle.trim()
+}
+
+/// Resolve the short push label shown on virtual encoder dials (matches Go `resolveDialPushLabel`).
+pub fn resolve_dial_push_label(assigned: bool, push_action: str) -> str {
+    if (!assigned) {
+        return "Push"
+    }
+    match ascii_lower(push_action.trim()) {
+        "toggle_mute" => "Mute",
+        "volume_mute" => "Mute",
+        "mute" => "Mute",
+        "reset_100" => "100%",
+        "reset" => "Reset",
+        _ => "Push",
+    }
+}
+
+/// Determine whether a tile renders borderless full-bleed artwork (matches Go `buildClientSnapshot`).
+pub fn is_full_bleed_art(
+    is_stream_deck_provider: bool,
+    user_icon: bool,
+    image_uri: str,
+    title: str,
+    subtitle: str,
+) -> bool {
+    is_stream_deck_provider
+        && !user_icon
+        && !image_uri.trim().is_empty()
+        && title.trim().is_empty()
+        && subtitle.trim().is_empty()
+}
+
+/// Parse a dial indicator percentage (clamped `[0, 100]`) from a `std.json.Value`.
+/// Handles object `{ "enabled": bool, "value": ... }`, numbers, and `"75%"` strings.
+pub fn parse_dial_indicator(raw: std.json.Value) -> Option<f64> {
+    let target: std.json.Value = if (raw.is_object()) {
+        if raw.get_view("enabled") is .Some(en) {
+            if en.as_bool() is .Some(b) {
+                if (!b) {
+                    return .None
+                }
+            }
+        }
+        let .Some(val_v) = raw.get_view("value") else {
+            return .None
+        }
+        val_v.to_owned()
+    } else {
+        raw.clone()
+    }
+
+    let parsed: Option<f64> = if target.as_f64() is .Some(f) {
+        .Some(f)
+    } else if target.as_i64() is .Some(i) {
+        .Some(i.to_f64())
+    } else if target.as_str() is .Some(s) {
+        let stripped = s.trim()
+        let no_pct = if (stripped.ends_with("%")) {
+            stripped[0..(stripped.len() - 1u64)].trim()
+        } else {
+            stripped
+        }
+        let f = std.num.parse_f64(no_pct) catch {
+            std.Malformed { .. } => return .None
+        }
+        .Some(f)
+    } else {
+        .None
+    }
+
+    let .Some(v) = parsed else {
+        return .None
+    }
+    if (v < 0.0) {
+        return .Some(0.0)
+    }
+    if (v > 100.0) {
+        return .Some(100.0)
+    }
+    .Some(v)
+}
+
+/// Round a percentage to the nearest 0.5% step (matches Go `roundHalfPct`).
+pub fn round_half_pct(pct: f64) -> f64 {
+    let clamped = if (pct < 0.0) { 0.0 } else if (pct > 100.0) { 100.0 } else { pct }
+    let doubled = clamped * 2.0
+    let rounded = if (doubled >= 0.0) { (doubled + 0.5).to_i64().to_f64() } else { 0.0 }
+    rounded / 2.0
+}
+
+/// Convert a Wear OS / OBS dial percentage (`0..100`) to linear amplitude multiplier (`(pct/100)^3`).
+pub fn wear_pct_to_volume_mul(pct: f64) -> f64 {
+    let clamped = if (pct < 0.0) { 0.0 } else if (pct > 100.0) { 100.0 } else { pct }
+    let norm = clamped / 100.0
+    norm * norm * norm
+}
+
+/// Convert a linear OBS volume multiplier (`0..1`) to Wear OS cubic dial percentage (`0..100`, 0.5% steps).
+/// Uses binary search over `x^3 = mul` so no external math dependency is needed.
+pub fn wear_volume_mul_to_pct(mul: f64) -> f64 {
+    if (mul <= 0.0) {
+        return 0.0
+    }
+    if (mul >= 1.0) {
+        return 100.0
+    }
+    let lo = 0.0
+    let hi = 1.0
+    for _ in 0..48u64 {
+        let mid = (lo + hi) * 0.5
+        if (mid * mid * mid < mul) {
+            lo = mid
+        } else {
+            hi = mid
+        }
+    }
+    round_half_pct((lo + hi) * 50.0)
+}
+
+/// Append per-session HMAC-SHA256 query parameters (`?sid=...&mac=...`) to an `/api/asset/{id}` URL.
+pub fn sign_asset_url(raw: str, session_id: str, asset_mac_key: [u8]) -> (str, bool) {
+    if (!raw.starts_with(ASSET_PREFIX)) {
+        return (raw.clone(), false)
+    }
+    let rest = raw[ASSET_PREFIX.len()..raw.len()].clone()
+    let asset_id = match cut_once(rest, "?") {
+        .Some((base, _)) => base,
+        .None => rest,
+    }
+    let mac = compute_asset_mac(asset_mac_key, session_id, asset_id)
+    ("$ASSET_PREFIX$asset_id?sid=${url_query_escape(session_id)}&mac=$mac", true)
+}
+
+/// Sign all `/api/asset/` URLs inside a ClientSnapshot for a specific authenticated session.
+pub fn sign_snapshot_assets(snap: ClientSnapshot, session_id: str, asset_mac_key: [u8]) -> ClientSnapshot {
+    if (snap.slots.is_empty() || session_id.is_empty() || asset_mac_key.len() == 0u64) {
+        return clone_client_snapshot(snap)
+    }
+    let out = clone_client_snapshot(snap)
+    let signed_slots: Map<str, ClientSlot> = Map.new()
+    out.slots.for_each { k, sl =>
+        let cp = clone_client_slot(sl)
+        let (img_url, _) = sign_asset_url(cp.image_url, session_id, asset_mac_key)
+        cp.image_url = img_url
+        let (bg_url, _) = sign_asset_url(cp.bg_image_url, session_id, asset_mac_key)
+        cp.bg_image_url = bg_url
+        signed_slots.insert(k.clone(), cp)
+    }
+    out.slots = signed_slots
+    out
+}

@@ -51,6 +51,20 @@ $ZigExe = Find-Tool "zig" @(
     "C:\Program Files\zig\zig.exe"
 )
 
+function Get-AppVersion {
+    if ($env:VERSION) {
+        return $env:VERSION.TrimStart('v')
+    }
+    $verFile = Join-Path $PSScriptRoot "internal\version\version.go"
+    if (Test-Path $verFile) {
+        $match = Select-String -Path $verFile -Pattern 'Version\s*=\s*"([^"]+)"' | Select-Object -First 1
+        if ($match) {
+            return $match.Matches[0].Groups[1].Value.TrimStart('v')
+        }
+    }
+    return "0.2.1"
+}
+
 function New-WinResSyso {
     param(
         [string]$OutPrefix,
@@ -61,10 +75,7 @@ function New-WinResSyso {
     $iconPath = Join-Path $PSScriptRoot "assets\icon.png"
     if (-not (Test-Path $iconPath)) { return }
 
-    $ver = "0.1.0"
-    if ($env:VERSION) {
-        $ver = $env:VERSION.TrimStart('v')
-    }
+    $ver = Get-AppVersion
     $fileVer = ($ver -split '-')[0]
 
     & $GoExe tool go-winres simply `
@@ -120,12 +131,28 @@ function Build-GUI {
 }
 
 function Build-Installer {
-    $guiExe = Join-Path $BinDir "poundcontrol.exe"
-    if (-not (Test-Path $guiExe)) {
-        Build-GUI
+    $srcKind = if ($env:INSTALLER_SOURCE) { $env:INSTALLER_SOURCE.ToLowerInvariant() } else { "blood" }
+    if ($srcKind -eq "blood") {
+        $guiExe = Join-Path $BinDir "PoundControl-blood.exe"
+        if ($env:SKIP_BLOOD_BUILD -ne "1" -or -not (Test-Path $guiExe)) {
+            $bloodBuildScript = Join-Path $PSScriptRoot "blood\scripts\build-windows.ps1"
+            Write-Host "`n==> Building Blood Windows binary (PoundControl-blood.exe)..." -ForegroundColor Cyan
+            & $bloodBuildScript
+            if ($LASTEXITCODE -ne 0) {
+                Write-Error "Failed to build PoundControl-blood.exe."
+            }
+        }
+    } elseif ($srcKind -eq "go") {
+        $guiExe = Join-Path $BinDir "poundcontrol.exe"
+        if (-not (Test-Path $guiExe)) {
+            Build-GUI
+        }
+    } else {
+        Write-Error "Unknown INSTALLER_SOURCE '$srcKind' (expected 'blood' or 'go')."
     }
 
-    Write-Host "`n==> Building PoundControl Windows Guided Setup Installer..." -ForegroundColor Cyan
+    $appVer = Get-AppVersion
+    Write-Host "`n==> Building PoundControl Windows Guided Setup Installer ($srcKind, v$appVer)..." -ForegroundColor Cyan
     Enable-CGoToolchain
 
     $payloadDir = Join-Path $PSScriptRoot "cmd\installer\payload"
@@ -151,11 +178,7 @@ function Build-Installer {
         }
         Remove-Item $stageDir -Recurse -Force -ErrorAction SilentlyContinue
 
-        $ldflags = "-s -w -H=windowsgui -extldflags=-Wl,--subsystem,windows"
-        if ($env:VERSION) {
-            $ver = $env:VERSION.TrimStart('v')
-            $ldflags = "$ldflags -X main.AppVersion=$ver"
-        }
+        $ldflags = "-s -w -H=windowsgui -extldflags=-Wl,--subsystem,windows -X main.AppVersion=$appVer"
 
         New-WinResSyso -OutPrefix $sysoPrefix -ProductName "PoundControl Setup" -Description "PoundControl Guided Setup Installer" -OriginalFilename "PoundControl-Setup.exe"
 

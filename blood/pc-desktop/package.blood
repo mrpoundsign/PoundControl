@@ -1,0 +1,38 @@
+Package {
+    name: "pc_desktop"
+    version: "0.2.1"
+    entry: "pc_desktop.main"
+    windows: Windows {
+        icon: "icon.ico"
+        product: "PoundControl"
+        description: "PoundControl Programmable Macro & Stream Deck Studio (Blood)"
+        company: "mrpoundsign"
+        copyright: "AGPL-3.0"
+    }
+    ffi: Ffi {
+        windows: Link {
+            ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"]
+        }
+    }
+    deps: [
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.tokens", source: .Blood }
+        Dep { name: "image", source: .Blood }
+        Dep { name: "motion", source: .Blood }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "pc-kit", source: .Path { path: "../pc-kit" }, allow_ffi: true }
+        Dep { name: "pc-app", source: .Path { path: "../pc-app" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }
+        Dep { name: "pc-deck", source: .Path { path: "../pc-deck" } }
+        Dep { name: "pc-plugin", source: .Path { path: "../pc-plugin" } }
+        Dep { name: "pc-secrets", source: .Path { path: "../pc-secrets" }, allow_ffi: true }
+        Dep { name: "pc-tls", source: .Path { path: "../pc-tls" }, allow_ffi: true }
+        Dep { name: "pc-tile", source: .Path { path: "../pc-tile" } }
+        Dep { name: "pc-audio", source: .Path { path: "../pc-audio" }, allow_ffi: true }
+        Dep { name: "pc-platform", source: .Path { path: "../pc-platform" }, allow_ffi: true }
+        Dep { name: "pc-builtin", source: .Path { path: "../pc-builtin" }, allow_ffi: true }
+        Dep { name: "pc-wasm", source: .Path { path: "../pc-wasm" }, allow_ffi: true }
+        Dep { name: "pc-sdplugin", source: .Path { path: "../pc-sdplugin" }, allow_ffi: true }
+        Dep { name: "pc-pluginmgr", source: .Path { path: "../pc-pluginmgr" }, allow_ffi: true }
+        Dep { name: "pc-webdeck", source: .Path { path: "../pc-webdeck" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }
+    ]
+}

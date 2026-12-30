@@ -1,0 +1,222 @@
+namespace pc_app
+
+// Structured bounded ring buffer for Studio application and plugin logs.
+// Supports severity levels, source filtering, case-insensitive substring search,
+// monotonic sequence IDs, wrap-around eviction, clear, and oldest-first snapshot.
+
+pub const DEFAULT_LOG_RING_CAP: u64 = 256u64
+
+/// Severity level for structured application log entries.
+@derive(std.Eq, Copy, std.Show, std.Json)
+pub enum LogLevel {
+    @std.Json(rename: "debug")
+    Debug,
+    @std.Json(rename: "info")
+    Info,
+    @std.Json(rename: "warn")
+    Warn,
+    @std.Json(rename: "error")
+    Error,
+}
+
+/// Canonical lowercase severity label.
+pub fn log_level_str(lvl: LogLevel) -> str {
+    match lvl {
+        .Debug => "debug",
+        .Info => "info",
+        .Warn => "warn",
+        .Error => "error",
+    }
+}
+
+/// Uppercase fixed-width label for Studio UI badges.
+pub fn log_level_badge(lvl: LogLevel) -> str {
+    match lvl {
+        .Debug => "DEBUG",
+        .Info => "INFO",
+        .Warn => "WARN",
+        .Error => "ERROR",
+    }
+}
+
+/// Numeric ordering rank (higher = more severe).
+pub fn log_level_rank(lvl: LogLevel) -> i64 {
+    match lvl {
+        .Debug => 0,
+        .Info => 1,
+        .Warn => 2,
+        .Error => 3,
+    }
+}
+
+/// One structured log record stored inside `LogRingBuffer`.
+@derive(std.Eq, std.Show, std.Json)
+pub struct LogEntry {
+    pub seq: u64,
+    @std.Json(rename: "timestampMs")
+    pub timestamp_ms: i64,
+    pub level: LogLevel,
+    pub source: str,
+    pub message: str,
+}
+
+/// Clone a `LogEntry`.
+pub fn clone_log_entry(e: LogEntry) -> LogEntry {
+    LogEntry {
+        seq: e.seq,
+        timestamp_ms: e.timestamp_ms,
+        level: e.level,
+        source: e.source.clone(),
+        message: e.message.clone(),
+    }
+}
+
+/// Bounded circular buffer retaining the most recent `capacity` log entries.
+pub struct LogRingBuffer {
+    pub capacity: u64,
+    buf: Vec<LogEntry>,
+    head: u64,
+    count: u64,
+    next_seq: u64,
+    total_pushed: u64,
+}
+
+/// Construct a new `LogRingBuffer` with capacity `max_entries` (defaults to 256 if 0).
+pub fn new_log_ring(max_entries: u64) -> LogRingBuffer {
+    let cap = if (max_entries == 0u64) { DEFAULT_LOG_RING_CAP } else { max_entries }
+    LogRingBuffer {
+        capacity: cap,
+        buf: Vec.with_capacity<LogEntry>(cap),
+        head: 0u64,
+        count: 0u64,
+        next_seq: 1u64,
+        total_pushed: 0u64,
+    }
+}
+
+/// Append a structured log entry, overwriting the oldest entry when full.
+pub fn log_ring_push(
+    mut r: LogRingBuffer,
+    level: LogLevel,
+    source: str,
+    message: str,
+    timestamp_ms: i64,
+) -> u64 {
+    let seq = r.next_seq
+    r.next_seq += 1u64
+    r.total_pushed += 1u64
+
+    let clean_source = source.trim()
+    let eff_source = if (clean_source.is_empty()) { "app" } else { clean_source }
+    let entry = LogEntry {
+        seq,
+        timestamp_ms,
+        level,
+        source: eff_source,
+        message: message.clone(),
+    }
+
+    if (r.buf.len() < r.capacity) {
+        r.buf.push(entry)
+        r.count = r.buf.len()
+        return seq
+    }
+
+    r.buf[r.head] = entry
+    r.head = (r.head + 1u64) % r.capacity
+    r.count = r.capacity
+    seq
+}
+
+/// Return current number of retained entries.
+pub fn log_ring_len(r: LogRingBuffer) -> u64 {
+    r.count
+}
+
+/// Return total number of entries ever pushed (including evicted ones, since last `clear`).
+pub fn log_ring_total_pushed(r: LogRingBuffer) -> u64 {
+    r.total_pushed
+}
+
+/// Return true if no entries are currently retained.
+pub fn log_ring_is_empty(r: LogRingBuffer) -> bool {
+    r.count == 0u64
+}
+
+/// Clear all retained entries (preserving monotonic `next_seq`).
+pub fn log_ring_clear(mut r: LogRingBuffer) {
+    r.buf.clear()
+    r.head = 0u64
+    r.count = 0u64
+}
+
+/// Return an oldest-first snapshot of all retained log entries.
+pub fn log_ring_snapshot(r: LogRingBuffer) -> Vec<LogEntry> {
+    let out: Vec<LogEntry> = Vec.with_capacity<LogEntry>(r.count)
+    if (r.count == 0u64) {
+        return out
+    }
+    let start = if (r.buf.len() < r.capacity) { 0u64 } else { r.head }
+    for i in 0..r.count {
+        let idx = (start + i) % r.buf.len()
+        out.push(clone_log_entry(r.buf[idx]))
+    }
+    out
+}
+
+/// Filter retained entries by minimum severity level and optional case-insensitive substring
+/// matching against `source`, `message`, or level label.
+pub fn log_ring_filter(
+    r: LogRingBuffer,
+    min_level: LogLevel,
+    query: str,
+) -> Vec<LogEntry> {
+    let min_rank = log_level_rank(min_level)
+    let q = pc_platform.ascii_lower_str(query.trim())
+    let all = log_ring_snapshot(r)
+    let out: Vec<LogEntry> = []
+    for i in 0..all.len() {
+        let e = all[i]
+        if (log_level_rank(e.level) < min_rank) {
+            continue
+        }
+        if (!q.is_empty()) {
+            let src_hit = pc_platform.ascii_lower_str(e.source).contains(q)
+            let msg_hit = pc_platform.ascii_lower_str(e.message).contains(q)
+            let lvl_hit = log_level_str(e.level).contains(q)
+            if (!src_hit && !msg_hit && !lvl_hit) {
+                continue
+            }
+        }
+        out.push(clone_log_entry(e))
+    }
+    out
+}
+
+/// Filter retained entries by exact source name (case-insensitive) and minimum severity.
+pub fn log_ring_filter_source(
+    r: LogRingBuffer,
+    min_level: LogLevel,
+    source_filter: str,
+) -> Vec<LogEntry> {
+    let min_rank = log_level_rank(min_level)
+    let src_want = pc_platform.ascii_lower_str(source_filter.trim())
+    let all = log_ring_snapshot(r)
+    let out: Vec<LogEntry> = []
+    for i in 0..all.len() {
+        let e = all[i]
+        if (log_level_rank(e.level) < min_rank) {
+            continue
+        }
+        if (!src_want.is_empty() && pc_platform.ascii_lower_str(e.source) != src_want) {
+            continue
+        }
+        out.push(clone_log_entry(e))
+    }
+    out
+}
+
+/// Format a log entry as a single human-readable line (`[INFO] [obs] message`).
+pub fn format_log_entry(e: LogEntry) -> str {
+    "[${log_level_badge(e.level)}] [${e.source}] ${e.message}"
+}

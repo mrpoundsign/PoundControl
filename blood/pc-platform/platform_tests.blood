@@ -1,0 +1,180 @@
+namespace pc_platform
+
+test "hotkey parse, format, normalize, and validation" {
+    let s1 = parse_hotkey("control + shift + m")?
+    assert s1.ctrl && s1.shift && !s1.alt && !s1.win
+    assert s1.key == "M"
+    let m_vk: u32 = 'M'
+    assert s1.win_vk == m_vk
+    assert (s1.win_mod & MOD_CONTROL) != 0u32
+    assert (s1.win_mod & MOD_SHIFT) != 0u32
+    assert (s1.win_mod & MOD_NOREPEAT) != 0u32
+    assert s1.format() == "Ctrl+Shift+M"
+
+    let s2 = parse_hotkey("f13")?
+    assert s2.key == "F13"
+    assert s2.win_vk == 0x7Cu32
+    assert s2.format() == "F13"
+
+    let s3 = parse_hotkey("cmd+alt+pgdn")?
+    assert s3.win && s3.alt && s3.key == "PageDown"
+    assert s3.format() == "Alt+Win+PageDown"
+
+    // Bare single letters require a modifier for global registration.
+    let bare: Result<(), HotkeyError> = try { let _ = parse_hotkey("M")?; Result.Ok(()) } catch { err => Result.Err(err) }
+    assert bare.is_err()
+
+    let empty: Result<(), HotkeyError> = try { let _ = parse_hotkey("   ")?; Result.Ok(()) } catch { err => Result.Err(err) }
+    assert empty.is_err()
+
+    let multi: Result<(), HotkeyError> = try { let _ = parse_hotkey("Ctrl+A+B")?; Result.Ok(()) } catch { err => Result.Err(err) }
+    assert multi.is_err()
+}
+
+test "hotkey manager sync deduplicates and handles suspend" {
+    let m = HotkeyManager.new()
+    let bindings: Vec<HotkeyBinding> = [
+        HotkeyBinding { row: 0, col: 0, hotkey: "Ctrl+Shift+A" }
+        HotkeyBinding { row: 0, col: 1, hotkey: "control+shift+a" } // duplicate
+        HotkeyBinding { row: 0, col: 2, hotkey: "badkey+" }
+        HotkeyBinding { row: 1, col: 0, hotkey: "F15" }
+    ]
+    assert m.sync_bindings(bindings.view_of())
+    assert m.registered.len() == 2
+    assert m.active_count == 2
+    assert !m.sync_bindings(bindings.view_of())
+    assert m.lookup_by_id(1) == .Some((0, 0))
+    assert m.lookup_by_id(2) == .Some((1, 0))
+    assert m.lookup_by_id(99).is_none()
+
+    m.set_suspended(true)
+    assert m.active_count == 0
+    m.set_suspended(false)
+    assert m.active_count == 2
+}
+
+test "split_args handles quotes, escapes, and Windows backslashes" {
+    let a1 = split_args("--flag \"hello world\" 'single quoted'")
+    assert a1.len() == 3
+    assert a1[0] == "--flag"
+    assert a1[1] == "hello world"
+    assert a1[2] == "single quoted"
+
+    let a2 = split_args("C:\\Program Files\\OBS\\obs64.exe --scene \"Main Cam\"")
+    assert a2.len() == 4
+    assert a2[0] == "C:\\Program"
+    assert a2[2] == "--scene"
+    assert a2[3] == "Main Cam"
+
+    let a3 = split_args("\"C:\\My Folder\\\"quoted\\\"\\file.txt\"")
+    assert a3.len() == 1
+    assert a3[0] == "C:\\My Folder\"quoted\"\\file.txt"
+
+    assert split_args("   \t  ").is_empty()
+}
+
+test "parse_chord and media commands map across platforms" {
+    let c = parse_chord("Ctrl+Option+Delete")?
+    assert c.ctrl && c.alt && !c.shift && !c.win
+    assert c.key == "Delete"
+    assert c.win_vk == 0x2Eu32 && c.win_ext
+    assert c.x11_key == "Delete"
+    assert c.mac_keycode == 117
+    assert c.format() == "Ctrl+Alt+Delete"
+    assert c.to_xdotool() == "ctrl+alt+Delete"
+
+    let c2 = parse_chord("Cmd+Shift+k")?
+    assert c2.win && c2.shift && c2.x11_key == "k" && c2.mac_keycode == 40
+
+    assert parse_media_command("play_pause") == .Some(.PlayPause)
+    assert parse_media_command("prev") == .Some(.Prev)
+    assert parse_media_command("mute") == .Some(.VolumeMute)
+    assert parse_media_command("bogus").is_none()
+
+    let (prog, argv) = linux_media_command_argv(.VolumeUp)
+    assert prog == "wpctl" && argv.len() == 3
+}
+
+test "singleinstance endpoint JSON, token validation, and MemFs persistence" {
+    assert constant_time_eq("abc123", "abc123")
+    assert !constant_time_eq("abc123", "abc124")
+    assert !constant_time_eq("abc", "abcd")
+
+    assert is_valid_loopback_addr("127.0.0.1:41234")
+    assert !is_valid_loopback_addr("0.0.0.0:41234")
+    assert !is_valid_loopback_addr("127.0.0.1:0")
+    assert !is_valid_loopback_addr("127.0.0.1:99999")
+
+    assert validate_wakeup_command("deadbeef show\n", "deadbeef")
+    assert !validate_wakeup_command("wrongtok show\n", "deadbeef")
+    assert !validate_wakeup_command("deadbeef quit\n", "deadbeef")
+
+    provide { std.sys.MemFs } {
+        let ep = InstanceEndpoint { addr: "127.0.0.1:50505", token: "tok-xyz", pid: 4242 }
+        write_endpoint_file("/cfg", ep)?
+        let loaded = read_endpoint_file("/cfg")?
+        assert loaded == ep
+        remove_endpoint_file("/cfg")?
+        assert !std.sys.Fs.exists("/cfg/instance.json")?
+    }
+}
+
+test "screenlock helpers and PI viewer reuse/fallback state machine" {
+    assert parse_wts_session_flags(0u32) == .Locked
+    assert parse_wts_session_flags(1u32) == .Unlocked
+    assert parse_wts_session_flags(99u32) == .Unsupported
+    assert is_locked_desktop_name("Winlogon")
+    assert is_locked_desktop_name("screen-saver")
+    assert !is_locked_desktop_name("Default")
+
+    // Verify required WebView2 feature-reduction flags keep images enabled.
+    assert WV2_FEATURE_REDUCTION_FLAGS.contains("--disable-extensions")
+    assert WV2_FEATURE_REDUCTION_FLAGS.contains("--renderer-process-limit=1")
+    assert WV2_FEATURE_REDUCTION_FLAGS.contains("--js-flags=--max-old-space-size=128")
+    assert WV2_FEATURE_REDUCTION_FLAGS.contains("msEdgeCollections")
+    assert !WV2_FEATURE_REDUCTION_FLAGS.contains("imagesEnabled=false")
+
+    let st = PIViewerState.new("/tmp/wv2")
+    let m1 = st.open_with_result("OBS Settings", "http://127.0.0.1:8080/pi", 440, 640, .Opened, "")?
+    assert m1 == .WebView2 && st.is_open && st.reuse_count == 0
+    let m2 = st.open_with_result("Audio Mixer", "http://127.0.0.1:8080/pi2", 440, 640, .Opened, "")?
+    assert m2 == .WebView2 && st.is_open && st.reuse_count == 1 && st.title == "Audio Mixer"
+    let m3 = st.open_with_result("Fallback", "http://127.0.0.1:8080/pi3", 440, 640, .Unavailable, "unsupported")?
+    assert m3 == .BrowserFallback && !st.is_open && st.fallback_count == 1
+    assert st.last_error == "unsupported"
+}
+
+test "dialog filter formatting and zenity/kdialog argv construction" {
+    let norm = normalize_file_extensions(["PNG", ".png", "*.SVG", " "])
+    assert norm.len() == 2 && norm[0] == ".png" && norm[1] == ".svg"
+    assert format_filter_label("Images", norm.view_of()) == "Images (*.png *.svg)"
+
+    let req = FileDialogRequest {
+        title: "Open Audio"
+        initial_path: "/tmp"
+        default_filename: "sound.wav"
+        directory: false
+        save: true
+        filters: [FileFilter { name: "Audio", extensions: ["wav", "flac"] }]
+    }
+    let zargs = build_zenity_args(req)
+    assert zargs.contains("--file-selection")
+    assert zargs.contains("--save")
+    assert zargs.contains("--title=Open Audio")
+
+    let kargs = build_kdialog_args(req)
+    assert kargs[0] == "--getsavefilename"
+}
+
+test "ffi platform bridge linux stubs do not crash" {
+    provide { HotkeySys, ScreenLockSys, TraySys, WebView2Sys, SingleInstanceSys } {
+        let caps = probe_capabilities()
+        let _ = caps.hotkeys || caps.screenlock || caps.tray || caps.webview2
+        let _ = query_screen_lock()
+        let _ = poll_screen_lock_event()
+        assert tray_poll_event() == .None
+        assert WebView2Sys.close_all() == 1
+        let _ = wv2_last_error_str()
+        assert WebView2Sys.is_open() == 0 || WebView2Sys.is_open() == 1
+    }
+}

@@ -1,0 +1,7 @@
+namespace pc_desktop
+
+// PoundControl native desktop studio library exports.
+
+pub fn version() -> str {
+    "0.2.1"
+}

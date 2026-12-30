@@ -1,0 +1,856 @@
+namespace pc_tile
+
+// SVG preprocessing, normalization, color parsing, tinting, and XML escaping.
+
+fn ascii_lower(b: u8) -> u8 {
+    if b >= 65 && b <= 90 {
+        return b + 32
+    }
+    b
+}
+
+fn ascii_upper(b: u8) -> u8 {
+    if b >= 97 && b <= 122 {
+        return b - 32
+    }
+    b
+}
+
+fn is_ascii_space(b: u8) -> bool {
+    b == 32 || b == 9 || b == 10 || b == 13
+}
+
+fn is_ascii_hex(b: u8) -> bool {
+    (b >= 48 && b <= 57) || (b >= 65 && b <= 70) || (b >= 97 && b <= 102)
+}
+
+fn is_ident_char(b: u8) -> bool {
+    (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 45 || b == 95 || b == 58
+}
+
+fn is_tag_delim(b: u8) -> bool {
+    is_ascii_space(b) || b == 62 || b == 47
+}
+
+fn bytes_to_str_lossy(bs: [u8]) -> str {
+    let owned: Vec<u8> = Vec.with_capacity<u8>(bs.len())
+    for i in 0..bs.len() {
+        owned.push(bs[i])
+    }
+    std.text.from_utf8(owned) catch { std.Malformed { .. } => "?" }
+}
+
+fn starts_with_ci(data: [u8], pos: u64, needle: str) -> bool {
+    let nlen = needle.len()
+    if pos + nlen > data.len() {
+        return false
+    }
+    for i in 0..nlen {
+        if ascii_lower(data[pos + i]) != ascii_lower(needle.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+fn find_bytes_ci(data: [u8], start: u64, needle: str) -> Option<u64> {
+    let nlen = needle.len()
+    if nlen == 0 {
+        return .Some(start)
+    }
+    if start + nlen > data.len() {
+        return .None
+    }
+    let limit = data.len() - nlen + 1
+    for i in start..limit {
+        if starts_with_ci(data, i, needle) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+fn find_byte(data: [u8], start: u64, target: u8) -> Option<u64> {
+    for i in start..data.len() {
+        if data[i] == target {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+fn hex_val(b: u8) -> u8 {
+    if b >= 48 && b <= 57 {
+        return b - 48
+    }
+    if b >= 65 && b <= 70 {
+        return b - 55
+    }
+    if b >= 97 && b <= 102 {
+        return b - 87
+    }
+    0
+}
+
+fn parse_hex_pair(hi: u8, lo: u8) -> Option<u8> {
+    if !is_ascii_hex(hi) || !is_ascii_hex(lo) {
+        return .None
+    }
+    .Some(hex_val(hi) * 16 + hex_val(lo))
+}
+
+/// Escapes special XML characters for safe embedding in SVG attributes and text nodes.
+pub fn xml_escape(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 16)
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 38 {
+            out.push_str("&amp;")
+        } else if b == 60 {
+            out.push_str("&lt;")
+        } else if b == 62 {
+            out.push_str("&gt;")
+        } else if b == 34 {
+            out.push_str("&quot;")
+        } else if b == 39 {
+            out.push_str("&apos;")
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => s.clone() }
+}
+
+/// Reports whether raw bytes look like an SVG document (contains `<svg` within first 512 bytes).
+pub fn looks_like_svg(data: [u8]) -> bool {
+    if data.len() < 4 {
+        return false
+    }
+    let window = std.num.min(data.len(), 512)
+    find_bytes_ci(data[0..window], 0, "<svg") is .Some(_)
+}
+
+/// Normalizes a `#RGB` or `#RRGGBB` hex color string into uppercase `#RRGGBB`.
+pub fn normalize_hex_color(raw: str) -> Option<str> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let start: u64 = if trimmed.byte(0) == 35 { 1 } else { 0 }
+    let hex_len = trimmed.len() - start
+    if hex_len != 3 && hex_len != 6 {
+        return .None
+    }
+    for i in start..trimmed.len() {
+        if !is_ascii_hex(trimmed.byte(i)) {
+            return .None
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(7)
+    out.push_byte(35)
+    if hex_len == 3 {
+        for i in 0..3 {
+            let c = ascii_upper(trimmed.byte(start + i))
+            out.push_byte(c)
+            out.push_byte(c)
+        }
+    } else {
+        for i in 0..6 {
+            out.push_byte(ascii_upper(trimmed.byte(start + i)))
+        }
+    }
+    let s = out.to_str() catch { std.Malformed { .. } => return .None }
+    .Some(s)
+}
+
+/// Parses `#RGB`, `#RRGGBB`, `#RRGGBBAA`, or basic named SVG colors into `RgbaColor`.
+/// Returns `.None` for empty, `none`, `transparent`, or invalid values.
+pub fn parse_color_rgba(raw: str) -> Option<RgbaColor> {
+    let s = raw.trim()
+    if s.is_empty() {
+        return .None
+    }
+    let lower_bytes = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        lower_bytes.push_byte(ascii_lower(s.byte(i)))
+    }
+    let lower = lower_bytes.to_str() catch { std.Malformed { .. } => return .None }
+    if lower == "none" || lower == "transparent" {
+        return .None
+    }
+    if lower.byte(0) == 35 {
+        let hex_len = lower.len() - 1
+        if hex_len == 3 {
+            let r_n = hex_val(lower.byte(1))
+            let g_n = hex_val(lower.byte(2))
+            let b_n = hex_val(lower.byte(3))
+            if !is_ascii_hex(lower.byte(1)) || !is_ascii_hex(lower.byte(2)) || !is_ascii_hex(lower.byte(3)) {
+                return .None
+            }
+            return .Some(RgbaColor { r: r_n * 17, g: g_n * 17, b: b_n * 17, a: 255 })
+        }
+        if hex_len == 6 {
+            let .Some(r) = parse_hex_pair(lower.byte(1), lower.byte(2)) else { return .None }
+            let .Some(g) = parse_hex_pair(lower.byte(3), lower.byte(4)) else { return .None }
+            let .Some(b) = parse_hex_pair(lower.byte(5), lower.byte(6)) else { return .None }
+            return .Some(RgbaColor { r, g, b, a: 255 })
+        }
+        if hex_len == 8 {
+            let .Some(r) = parse_hex_pair(lower.byte(1), lower.byte(2)) else { return .None }
+            let .Some(g) = parse_hex_pair(lower.byte(3), lower.byte(4)) else { return .None }
+            let .Some(b) = parse_hex_pair(lower.byte(5), lower.byte(6)) else { return .None }
+            let .Some(a) = parse_hex_pair(lower.byte(7), lower.byte(8)) else { return .None }
+            return .Some(RgbaColor { r, g, b, a })
+        }
+        return .None
+    }
+    match lower {
+        "white" => .Some(RgbaColor { r: 255, g: 255, b: 255, a: 255 }),
+        "black" => .Some(RgbaColor { r: 0, g: 0, b: 0, a: 255 }),
+        "red" => .Some(RgbaColor { r: 255, g: 0, b: 0, a: 255 }),
+        "green" => .Some(RgbaColor { r: 0, g: 128, b: 0, a: 255 }),
+        "blue" => .Some(RgbaColor { r: 0, g: 0, b: 255, a: 255 }),
+        "yellow" => .Some(RgbaColor { r: 255, g: 255, b: 0, a: 255 }),
+        _ => .None,
+    }
+}
+
+/// Finds an attribute value (case-insensitive name, single or double quoted) inside a tag slice.
+/// Returns `Option<(attr_start, attr_end, value)>`.
+fn find_attr(tag: [u8], name: str) -> Option<(u64, u64, str)> {
+    let nlen = name.len()
+    let tlen = tag.len()
+    let pos: u64 = 0
+    while pos + nlen < tlen {
+        let matched = starts_with_ci(tag, pos, name)
+        let left_ok = pos == 0 || !is_ident_char(tag[pos - 1])
+        if matched && left_ok {
+            let cur = pos + nlen
+            while cur < tlen && is_ascii_space(tag[cur]) {
+                cur += 1
+            }
+            if cur < tlen && tag[cur] == 61 {
+                cur += 1
+                while cur < tlen && is_ascii_space(tag[cur]) {
+                    cur += 1
+                }
+                if cur < tlen && (tag[cur] == 34 || tag[cur] == 39) {
+                    let quote = tag[cur]
+                    let val_start = cur + 1
+                    let .Some(val_end) = find_byte(tag, val_start, quote) else {
+                        return .None
+                    }
+                    let val = bytes_to_str_lossy(tag[val_start..val_end])
+                    return .Some((pos, val_end + 1, val))
+                }
+            }
+        }
+        pos += 1
+    }
+    .None
+}
+
+fn has_attr(tag: [u8], name: str) -> bool {
+    find_attr(tag, name) is .Some(_)
+}
+
+/// Appends an attribute immediately before `>` or `/>` of an opening SVG tag.
+fn inject_tag_attr(tag: [u8], attr_text: str, mut out: std.bytes.Bytes) {
+    let tlen = tag.len()
+    if tlen >= 2 && tag[tlen - 2] == 47 && tag[tlen - 1] == 62 {
+        out.push_bytes(tag[0..(tlen - 2)])
+        out.push_str(attr_text)
+        out.push_str("/>")
+    } else if tlen >= 1 && tag[tlen - 1] == 62 {
+        out.push_bytes(tag[0..(tlen - 1)])
+        out.push_str(attr_text)
+        out.push_byte(62)
+    } else {
+        out.push_bytes(tag)
+    }
+}
+
+/// Mirrors `rx <-> ry` when an SVG `<rect ...>` specifies only one corner radius,
+/// ensuring renderers that do not default omitted `ry` to `rx` (or vice versa) draw
+/// accurate rounded corners.
+pub fn normalize_rect_radii(src: str) -> str {
+    let data = std.bytes.of_str(src)
+    let bytes = data.view_of()
+    let out = std.bytes.Bytes.with_capacity(bytes.len() + 32)
+    let pos: u64 = 0
+    while pos < bytes.len() {
+        let .Some(rel) = find_bytes_ci(bytes, pos, "<rect") else {
+            out.push_bytes(bytes[pos..bytes.len()])
+            break
+        }
+        let next_idx = rel + 5
+        if next_idx < bytes.len() && !is_tag_delim(bytes[next_idx]) {
+            out.push_bytes(bytes[pos..next_idx])
+            pos = next_idx
+            continue
+        }
+        out.push_bytes(bytes[pos..rel])
+        let .Some(gt_idx) = find_byte(bytes, rel, 62) else {
+            out.push_bytes(bytes[rel..bytes.len()])
+            break
+        }
+        let tag = bytes[rel..(gt_idx + 1)]
+        let rx_opt = find_attr(tag, "rx")
+        let ry_opt = find_attr(tag, "ry")
+        match (rx_opt, ry_opt) {
+            (.Some((_, _, rx_val)), .None) if !rx_val.trim().is_empty() => {
+                inject_tag_attr(tag, " ry=\"$rx_val\"", mut out)
+            },
+            (.None, .Some((_, _, ry_val))) if !ry_val.trim().is_empty() => {
+                inject_tag_attr(tag, " rx=\"$ry_val\"", mut out)
+            },
+            _ => {
+                out.push_bytes(tag)
+            },
+        }
+        pos = gt_idx + 1
+    }
+    out.to_str() catch { std.Malformed { .. } => src.clone() }
+}
+
+/// Removes `<text>...</text>` and self-closing `<text .../>` elements before vector rasterization.
+pub fn strip_text_elements(src: str) -> str {
+    let data = std.bytes.of_str(src)
+    let bytes = data.view_of()
+    let out = std.bytes.Bytes.with_capacity(bytes.len())
+    let pos: u64 = 0
+    while pos < bytes.len() {
+        let .Some(start) = find_bytes_ci(bytes, pos, "<text") else {
+            out.push_bytes(bytes[pos..bytes.len()])
+            break
+        }
+        let next_idx = start + 5
+        if next_idx < bytes.len() && !is_tag_delim(bytes[next_idx]) {
+            out.push_bytes(bytes[pos..next_idx])
+            pos = next_idx
+            continue
+        }
+        out.push_bytes(bytes[pos..start])
+        let .Some(open_end) = find_byte(bytes, start, 62) else {
+            break
+        }
+        if open_end > start && bytes[open_end - 1] == 47 {
+            pos = open_end + 1
+            continue
+        }
+        let .Some(close_start) = find_bytes_ci(bytes, open_end + 1, "</text>") else {
+            break
+        }
+        pos = close_start + 7
+    }
+    out.to_str() catch { std.Malformed { .. } => src.clone() }
+}
+
+fn split_viewbox_nums(raw: str) -> Vec<str> {
+    let normalized = raw.replace(",", " ")
+    let parts = normalized.split(" ")
+    let out: Vec<str> = []
+    for i in 0..parts.len() {
+        let t = parts[i].trim()
+        if !t.is_empty() {
+            out.push(t)
+        }
+    }
+    out
+}
+
+/// Shifts non-zero `viewBox="x y w h"` origins (such as Material Symbols `"0 -960 960 960"`)
+/// to `(0, 0)` by wrapping the SVG body in `<g transform="translate(-x,-y)">`.
+pub fn normalize_viewbox_origin(src: str) -> str {
+    let data = std.bytes.of_str(src)
+    let bytes = data.view_of()
+    let .Some(svg_start) = find_bytes_ci(bytes, 0, "<svg") else {
+        return src.clone()
+    }
+    let .Some(open_end) = find_byte(bytes, svg_start, 62) else {
+        return src.clone()
+    }
+    let open_tag = bytes[svg_start..(open_end + 1)]
+    if open_tag.len() >= 2 && open_tag[open_tag.len() - 2] == 47 {
+        return src.clone()
+    }
+    let .Some((vb_start, vb_end, vb_val)) = find_attr(open_tag, "viewBox") else {
+        return src.clone()
+    }
+    let nums = split_viewbox_nums(vb_val)
+    if nums.len() != 4 {
+        return src.clone()
+    }
+    let vbx = std.num.parse_f64(nums[0]) catch { std.Malformed { .. } => return src.clone() }
+    let vby = std.num.parse_f64(nums[1]) catch { std.Malformed { .. } => return src.clone() }
+    let vbw = std.num.parse_f64(nums[2]) catch { std.Malformed { .. } => return src.clone() }
+    let vbh = std.num.parse_f64(nums[3]) catch { std.Malformed { .. } => return src.clone() }
+    if (vbx == 0.0 && vby == 0.0) || vbw <= 0.0 || vbh <= 0.0 {
+        return src.clone()
+    }
+
+    // Find last </svg>
+    let close_pos: Option<u64> = .None
+    let search: u64 = open_end + 1
+    while search < bytes.len() {
+        let .Some(found) = find_bytes_ci(bytes, search, "</svg>") else {
+            break
+        }
+        close_pos = .Some(found)
+        search = found + 6
+    }
+    let .Some(close_idx) = close_pos else {
+        return src.clone()
+    }
+
+    let tx = if vbx == 0.0 { 0.0 } else { -vbx }
+    let ty = if vby == 0.0 { 0.0 } else { -vby }
+    let new_vb = "viewBox=\"0 0 ${nums[2]} ${nums[3]}\""
+    let out = std.bytes.Bytes.with_capacity(bytes.len() + 64)
+    out.push_bytes(bytes[0..svg_start])
+    out.push_bytes(open_tag[0..vb_start])
+    out.push_str(new_vb)
+    out.push_bytes(open_tag[vb_end..open_tag.len()])
+    out.push_str("<g transform=\"translate($tx,$ty)\">")
+    out.push_bytes(bytes[(open_end + 1)..close_idx])
+    out.push_str("</g>")
+    out.push_bytes(bytes[close_idx..bytes.len()])
+    out.to_str() catch { std.Malformed { .. } => src.clone() }
+}
+
+fn replace_current_color(src: str, norm_hex: str) -> (str, bool) {
+    let data = std.bytes.of_str(src)
+    let bytes = data.view_of()
+    let out = std.bytes.Bytes.with_capacity(bytes.len() + 16)
+    let pos: u64 = 0
+    let replaced = false
+    while pos < bytes.len() {
+        let .Some(found) = find_bytes_ci(bytes, pos, "currentColor") else {
+            out.push_bytes(bytes[pos..bytes.len()])
+            break
+        }
+        out.push_bytes(bytes[pos..found])
+        out.push_str(norm_hex)
+        pos = found + 12
+        replaced = true
+    }
+    if !replaced {
+        return (src.clone(), false)
+    }
+    let s = out.to_str() catch { std.Malformed { .. } => src.clone() }
+    (s, true)
+}
+
+/// Resolves CSS `currentColor` (or adds a default `fill="..."` attribute on monochrome root SVGs)
+/// to `hex_color` (`#RGB` or `#RRGGBB`). Invalid or empty colors return `src` unchanged.
+pub fn tint_svg(src: str, hex_color: str) -> str {
+    let .Some(norm_hex) = normalize_hex_color(hex_color) else {
+        return src.clone()
+    }
+    if src.is_empty() {
+        return src.clone()
+    }
+    let (replaced_str, did_replace) = replace_current_color(src, norm_hex)
+    if did_replace {
+        return replaced_str
+    }
+    let data = std.bytes.of_str(src)
+    let bytes = data.view_of()
+    let .Some(svg_start) = find_bytes_ci(bytes, 0, "<svg") else {
+        return src.clone()
+    }
+    let .Some(open_end) = find_byte(bytes, svg_start, 62) else {
+        return src.clone()
+    }
+    let open_tag = bytes[svg_start..(open_end + 1)]
+    if has_attr(open_tag, "fill") || has_attr(open_tag, "stroke") {
+        return src.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(bytes.len() + 24)
+    out.push_bytes(bytes[0..svg_start])
+    inject_tag_attr(open_tag, " fill=\"$norm_hex\"", mut out)
+    out.push_bytes(bytes[(open_end + 1)..bytes.len()])
+    out.to_str() catch { std.Malformed { .. } => src.clone() }
+}
+
+/// Runs the full SVG normalization pipeline before rasterization:
+/// strips `<text>`, mirrors omitted `<rect>` `rx`/`ry`, shifts non-zero `viewBox` origin,
+/// and resolves `currentColor` to white.
+pub fn prepare_svg_for_raster(src: str) -> str {
+    let s = normalize_viewbox_origin(normalize_rect_radii(strip_text_elements(src)))
+    let (replaced, did) = replace_current_color(s, "#FFFFFF")
+    if did { replaced } else { s }
+}
+
+/// Parsed SVG root viewport (`viewBox` or `width`/`height`).
+@derive(Copy, Eq, Show)
+pub struct SvgViewport {
+    pub vb_x: f64
+    pub vb_y: f64
+    pub vb_w: f64
+    pub vb_h: f64
+}
+
+/// Positioned text run extracted from SVG `<text>` / `<tspan>` elements.
+/// `anchor`: `0` = start, `1` = middle, `2` = end.
+@derive(Eq, Show)
+pub struct SvgTextRun {
+    pub text: str
+    pub x: f64
+    pub y: f64
+    pub font_size: f64
+    pub bold: bool
+    pub color: RgbaColor
+    pub anchor: u8
+}
+
+@derive(Eq)
+struct SvgTextStyle {
+    fill: str
+    font_size: f64
+    font_weight: str
+    anchor: u8
+    x: f64
+    y: f64
+}
+
+fn clone_text_style(st: SvgTextStyle) -> SvgTextStyle {
+    SvgTextStyle {
+        fill: st.fill.clone(),
+        font_size: st.font_size,
+        font_weight: st.font_weight.clone(),
+        anchor: st.anchor,
+        x: st.x,
+        y: st.y,
+    }
+}
+
+fn parse_svg_len(raw: str) -> Option<f64> {
+    let s = raw.trim()
+    let lower_b = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        lower_b.push_byte(ascii_lower(s.byte(i)))
+    }
+    let low = lower_b.to_str() catch { std.Malformed { .. } => return .None }
+    let stripped = if (low.ends_with("px")) {
+        low[0..(low.len() - 2u64)].trim()
+    } else {
+        low
+    }
+    if (stripped.is_empty()) { return .None }
+    let v = std.num.parse_f64(stripped) catch {
+        std.Malformed { .. } => return .None
+    }
+    .Some(v)
+}
+
+fn parse_text_anchor(raw: str) -> Option<u8> {
+    let s = raw.trim()
+    let lower_b = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        lower_b.push_byte(ascii_lower(s.byte(i)))
+    }
+    let low = lower_b.to_str() catch { std.Malformed { .. } => return .None }
+    if (low == "middle") { return .Some(1u8) }
+    if (low == "end") { return .Some(2u8) }
+    if (low == "start") { return .Some(0u8) }
+    .None
+}
+
+fn apply_style_kv(mut st: SvgTextStyle, k_raw: str, v_raw: str) {
+    let k_trim = k_raw.trim()
+    let kb = std.bytes.Bytes.with_capacity(k_trim.len())
+    for i in 0..k_trim.len() {
+        kb.push_byte(ascii_lower(k_trim.byte(i)))
+    }
+    let k = kb.to_str() catch { std.Malformed { .. } => return }
+    let v = v_raw.trim()
+    if (v.is_empty()) { return }
+    if (k == "fill") {
+        st.fill = v.clone()
+    } else if (k == "font-size") {
+        if (parse_svg_len(v) is .Some(fs) && fs > 0.0) {
+            st.font_size = fs
+        }
+    } else if (k == "font-weight") {
+        st.font_weight = v.clone()
+    } else if (k == "text-anchor") {
+        if (parse_text_anchor(v) is .Some(a)) {
+            st.anchor = a
+        }
+    }
+}
+
+fn apply_inline_style_str(mut st: SvgTextStyle, raw: str) {
+    let decls = raw.split(";")
+    for i in 0..decls.len() {
+        let d = decls[i]
+        let colon = d.find(":") catch { NotFound => continue }
+        apply_style_kv(mut st, d[0..colon], d[(colon + 1u64)..d.len()])
+    }
+}
+
+fn apply_tag_text_attrs(mut st: SvgTextStyle, tag: [u8], is_text: bool) {
+    if (find_attr(tag, "style") is .Some((_, _, sv))) {
+        apply_inline_style_str(mut st, sv)
+    }
+    if (find_attr(tag, "fill") is .Some((_, _, fv))) {
+        apply_style_kv(mut st, "fill", fv)
+    }
+    if (find_attr(tag, "font-size") is .Some((_, _, fsv))) {
+        apply_style_kv(mut st, "font-size", fsv)
+    }
+    if (find_attr(tag, "font-weight") is .Some((_, _, fwv))) {
+        apply_style_kv(mut st, "font-weight", fwv)
+    }
+    if (find_attr(tag, "text-anchor") is .Some((_, _, tav))) {
+        apply_style_kv(mut st, "text-anchor", tav)
+    }
+    if (is_text) {
+        if (find_attr(tag, "x") is .Some((_, _, xv))) {
+            if (parse_svg_len(xv) is .Some(x_val)) {
+                st.x = x_val
+            }
+        }
+        if (find_attr(tag, "y") is .Some((_, _, yv))) {
+            if (parse_svg_len(yv) is .Some(y_val)) {
+                st.y = y_val
+            }
+        }
+    }
+}
+
+fn unescape_xml_entities(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let n = raw.len()
+    let i: u64 = 0u64
+    while (i < n) {
+        if (raw.byte(i) == 38u8) {
+            let semi_opt: Option<u64> = .None
+            let j = i + 1u64
+            while (j < n && j < i + 12u64) {
+                if (raw.byte(j) == 59u8) {
+                    semi_opt = .Some(j)
+                    break
+                }
+                j += 1u64
+            }
+            if (semi_opt is .Some(semi)) {
+                let ent = raw[(i + 1u64)..semi]
+                if (ent == "amp") { out.push_byte(38u8); i = semi + 1u64; continue }
+                if (ent == "lt") { out.push_byte(60u8); i = semi + 1u64; continue }
+                if (ent == "gt") { out.push_byte(62u8); i = semi + 1u64; continue }
+                if (ent == "quot") { out.push_byte(34u8); i = semi + 1u64; continue }
+                if (ent == "apos") { out.push_byte(39u8); i = semi + 1u64; continue }
+                if (ent.starts_with("#x") || ent.starts_with("#X")) {
+                    let hx = ent[2u64..ent.len()]
+                    let v: u64 = 0u64
+                    for hi in 0..hx.len() {
+                        if (!is_ascii_hex(hx.byte(hi))) { v = 0u64; break }
+                        v = v * 16u64 + hex_val(hx.byte(hi)).to_u64()
+                    }
+                    if (v > 0u64 && v <= 127u64) {
+                        out.push_byte(v.to_u8())
+                        i = semi + 1u64
+                        continue
+                    }
+                } else if (ent.starts_with("#")) {
+                    let num_s = ent[1u64..ent.len()]
+                    let v = std.num.parse_i64(num_s) catch {
+                        std.Malformed { .. } => 0
+                        std.Overflow { .. } => 0
+                    }
+                    if (v > 0 && v <= 127) {
+                        out.push_byte(v.to_u8())
+                        i = semi + 1u64
+                        continue
+                    }
+                }
+            }
+        }
+        out.push_byte(raw.byte(i))
+        i += 1u64
+    }
+    out.to_str() catch { std.Malformed { .. } => raw.clone() }
+}
+
+fn collapse_ws(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let prev_space = true
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if (is_ascii_space(b)) {
+            if (!prev_space) {
+                out.push_byte(32u8)
+                prev_space = true
+            }
+        } else {
+            out.push_byte(b)
+            prev_space = false
+        }
+    }
+    let s = out.to_str() catch { std.Malformed { .. } => raw.clone() }
+    s.trim()
+}
+
+fn is_bold_weight(raw: str) -> bool {
+    let s = raw.trim()
+    let lb = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        lb.push_byte(ascii_lower(s.byte(i)))
+    }
+    let low = lb.to_str() catch { std.Malformed { .. } => return false }
+    if (low == "bold" || low == "bolder") { return true }
+    let w = std.num.parse_i64(low) catch {
+        std.Malformed { .. } => return false
+        std.Overflow { .. } => return false
+    }
+    w >= 600
+}
+
+fn push_text_run(mut runs: Vec<SvgTextRun>, raw_text: str, st: SvgTextStyle) {
+    let cleaned = collapse_ws(unescape_xml_entities(raw_text))
+    if (cleaned.is_empty()) { return }
+    let .Some(col) = parse_color_rgba(st.fill) else { return }
+    if (col.a == 0u8) { return }
+    runs.push(SvgTextRun {
+        text: cleaned,
+        x: st.x,
+        y: st.y,
+        font_size: st.font_size,
+        bold: is_bold_weight(st.font_weight),
+        color: col,
+        anchor: st.anchor,
+    })
+}
+
+fn parse_svg_root_viewport(bytes: [u8]) -> SvgViewport {
+    let vp = SvgViewport { vb_x: 0.0, vb_y: 0.0, vb_w: 0.0, vb_h: 0.0 }
+    let .Some(svg_start) = find_bytes_ci(bytes, 0, "<svg") else { return vp }
+    let .Some(gt_idx) = find_byte(bytes, svg_start, 62u8) else { return vp }
+    let tag = bytes[svg_start..(gt_idx + 1u64)]
+    if (find_attr(tag, "viewBox") is .Some((_, _, vb_val))) {
+        let nums = split_viewbox_nums(vb_val)
+        if (nums.len() == 4u64) {
+            vp.vb_x = std.num.parse_f64(nums[0u64]) catch { std.Malformed { .. } => 0.0 }
+            vp.vb_y = std.num.parse_f64(nums[1u64]) catch { std.Malformed { .. } => 0.0 }
+            vp.vb_w = std.num.parse_f64(nums[2u64]) catch { std.Malformed { .. } => 0.0 }
+            vp.vb_h = std.num.parse_f64(nums[3u64]) catch { std.Malformed { .. } => 0.0 }
+        }
+    }
+    if (vp.vb_w <= 0.0) {
+        if (find_attr(tag, "width") is .Some((_, _, wv))) {
+            if (parse_svg_len(wv) is .Some(w_num) && w_num > 0.0) {
+                vp.vb_w = w_num
+            }
+        }
+    }
+    if (vp.vb_h <= 0.0) {
+        if (find_attr(tag, "height") is .Some((_, _, hv))) {
+            if (parse_svg_len(hv) is .Some(h_num) && h_num > 0.0) {
+                vp.vb_h = h_num
+            }
+        }
+    }
+    vp
+}
+
+fn tag_name_eq_ci(bytes: [u8], start: u64, end: u64, target: str) -> bool {
+    if (end - start != target.len()) { return false }
+    for i in 0..target.len() {
+        if (ascii_lower(bytes[start + i]) != ascii_lower(target.byte(i))) {
+            return false
+        }
+    }
+    true
+}
+
+/// Extract the root SVG viewport and all positioned `<text>` / `<tspan>` runs (with `<g>` inheritance).
+pub fn extract_svg_text_runs(src: str) -> (SvgViewport, Vec<SvgTextRun>) {
+    let data = std.bytes.of_str(src)
+    let bytes = data.view_of()
+    let vp = parse_svg_root_viewport(bytes)
+    let runs: Vec<SvgTextRun> = []
+    let stack: Vec<SvgTextStyle> = [
+        SvgTextStyle {
+            fill: "#FFFFFF",
+            font_size: 14.0,
+            font_weight: "normal",
+            anchor: 0u8,
+            x: 0.0,
+            y: 0.0,
+        },
+    ]
+    let in_text = false
+    let cur_text = std.bytes.Bytes.new()
+    let pos: u64 = 0u64
+    let n = bytes.len()
+
+    while (pos < n) {
+        let .Some(lt) = find_byte(bytes, pos, 60u8) else {
+            if (in_text) {
+                cur_text.push_bytes(bytes[pos..n])
+            }
+            break
+        }
+        if (in_text && lt > pos) {
+            cur_text.push_bytes(bytes[pos..lt])
+        }
+        let .Some(gt) = find_byte(bytes, lt, 62u8) else { break }
+
+        // Skip comments / declarations / processing instructions.
+        if (lt + 1u64 < n && (bytes[lt + 1u64] == 33u8 || bytes[lt + 1u64] == 63u8)) {
+            pos = gt + 1u64
+            continue
+        }
+
+        let is_close = lt + 1u64 < n && bytes[lt + 1u64] == 47u8
+        let name_start = if (is_close) { lt + 2u64 } else { lt + 1u64 }
+        let name_end = name_start
+        while (name_end < gt && !is_tag_delim(bytes[name_end])) {
+            name_end += 1u64
+        }
+        let self_close = !is_close && gt > lt && bytes[gt - 1u64] == 47u8
+        let is_g = tag_name_eq_ci(bytes, name_start, name_end, "g")
+        let is_svg = tag_name_eq_ci(bytes, name_start, name_end, "svg")
+        let is_text = tag_name_eq_ci(bytes, name_start, name_end, "text")
+        let is_tspan = tag_name_eq_ci(bytes, name_start, name_end, "tspan")
+
+        if (is_g || is_svg || is_text || is_tspan) {
+            if (is_close) {
+                if (stack.len() > 1u64) {
+                    let top = stack.pop() catch { NotFound { .. } => SvgTextStyle { fill: "#FFFFFF", font_size: 14.0, font_weight: "normal", anchor: 0u8, x: 0.0, y: 0.0 } }
+                    if (is_text) {
+                        let txt = bytes_to_str_lossy(cur_text.view_of())
+                        push_text_run(mut runs, txt, top)
+                        cur_text.clear()
+                        in_text = false
+                    } else if (is_tspan && in_text) {
+                        let txt = bytes_to_str_lossy(cur_text.view_of())
+                        push_text_run(mut runs, txt, top)
+                        cur_text.clear()
+                    }
+                }
+            } else {
+                if (is_tspan && in_text && cur_text.len() > 0u64) {
+                    let parent = clone_text_style(stack[stack.len() - 1u64])
+                    let txt = bytes_to_str_lossy(cur_text.view_of())
+                    push_text_run(mut runs, txt, parent)
+                    cur_text.clear()
+                }
+                let next_st = clone_text_style(stack[stack.len() - 1u64])
+                let tag_slice = bytes[lt..(gt + 1u64)]
+                apply_tag_text_attrs(mut next_st, tag_slice, is_text || is_tspan)
+                if (!self_close) {
+                    stack.push(next_st)
+                    if (is_text) {
+                        in_text = true
+                        cur_text.clear()
+                    }
+                }
+            }
+        }
+        pos = gt + 1u64
+    }
+    (vp, runs)
+}

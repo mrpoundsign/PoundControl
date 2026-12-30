@@ -1,0 +1,122 @@
+namespace pc_platform
+
+// Single-instance lock metadata, constant-time token check, and file-based
+// guard helpers. Mirrors internal/singleinstance/instance.go.
+
+pub const INSTANCE_LOCK_FILE: str = "instance.lock"
+pub const INSTANCE_INFO_FILE: str = "instance.json"
+pub const INSTANCE_CMD_SHOW: str = "show"
+
+@derive(Eq, Show, std.Json)
+pub struct InstanceEndpoint {
+    pub addr: str
+    pub token: str
+    pub pid: i32
+}
+
+@derive(Eq, Show)
+pub struct InstanceError {
+    pub message: str
+}
+
+// Constant-time equality comparison for instance wakeup tokens.
+pub fn constant_time_eq(a: str, b: str) -> bool {
+    if (a.len() != b.len()) {
+        return false
+    }
+    let diff: u8 = 0u8
+    for i in 0..a.len() {
+        diff = diff | (a.byte(i) ^ b.byte(i))
+    }
+    diff == 0u8
+}
+
+// Validates a loopback endpoint address (must be 127.0.0.1:<port>).
+pub fn is_valid_loopback_addr(addr: str) -> bool {
+    let t = addr.trim()
+    if (!t.starts_with("127.0.0.1:")) {
+        return false
+    }
+    let port_str = t[10..t.len()]
+    let port = std.num.parse_u64(port_str) catch {
+        std.Malformed { .. } => return false
+        std.Overflow { .. } => return false
+    }
+    port >= 1 && port <= 65535
+}
+
+// Parses a wakeup command line "<token> <cmd>" and validates token + command.
+pub fn validate_wakeup_command(line: str, expected_token: str) -> bool {
+    if (expected_token.is_empty()) {
+        return false
+    }
+    let trimmed = line.trim()
+    let space_idx = trimmed.find(" ") catch { NotFound { .. } => return false }
+    let tok = trimmed[0..space_idx].trim()
+    let cmd = trimmed[(space_idx + 1)..trimmed.len()].trim()
+    constant_time_eq(tok, expected_token) && cmd == INSTANCE_CMD_SHOW
+}
+
+pub fn encode_endpoint_json(ep: InstanceEndpoint) -> str {
+    std.json.encode(ep)
+}
+
+pub fn decode_endpoint_json(raw: str) -> InstanceEndpoint fails { InstanceError } {
+    let ep: InstanceEndpoint = std.json.decode(raw) catch {
+        err => fail InstanceError { message: "invalid instance endpoint JSON: ${err}" }
+    }
+    if (!is_valid_loopback_addr(ep.addr)) {
+        fail InstanceError { message: "invalid instance loopback address '${ep.addr}'" }
+    }
+    if (ep.token.trim().is_empty()) {
+        fail InstanceError { message: "missing instance wakeup token" }
+    }
+    ep
+}
+
+// Writes endpoint metadata into dir/instance.json using Fs capability (works with MemFs in tests).
+pub fn write_endpoint_file(dir: str, ep: InstanceEndpoint) needs { std.sys.Fs } fails { InstanceError } {
+    std.sys.Fs.make_dir_all(dir) catch {
+        err => fail InstanceError { message: "create instance dir: ${err}" }
+    }
+    let path = std.path.join(dir, INSTANCE_INFO_FILE)
+    let body = encode_endpoint_json(ep)
+    std.sys.write_text(path, body) catch {
+        err => fail InstanceError { message: "write instance info: ${err}" }
+    }
+}
+
+pub fn read_endpoint_file(dir: str) -> InstanceEndpoint needs { std.sys.Fs } fails { InstanceError } {
+    let path = std.path.join(dir, INSTANCE_INFO_FILE)
+    let raw = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => fail InstanceError { message: "read instance info: I/O error" }
+        std.Malformed { .. } => fail InstanceError { message: "read instance info: invalid UTF-8" }
+    }
+    decode_endpoint_json(raw)?
+}
+
+pub fn remove_endpoint_file(dir: str) needs { std.sys.Fs } fails { InstanceError } {
+    let path = std.path.join(dir, INSTANCE_INFO_FILE)
+    let exists = std.sys.Fs.exists(path) catch {
+        std.sys.IoError { .. } => fail InstanceError { message: "check instance info: I/O error" }
+    }
+    if (exists) {
+        std.sys.Fs.remove(path) catch {
+            std.sys.IoError { .. } => fail InstanceError { message: "remove instance info: I/O error" }
+        }
+    }
+}
+
+// Acquires the native OS single-instance lock (named mutex on Windows, flock on Linux).
+pub fn try_acquire_os_lock(lock_name_or_path: str) -> bool needs { SingleInstanceSys } {
+    provide { std.mem.Arena } {
+        let cs = std.ffi.CStr.from_str(lock_name_or_path) catch {
+            std.Malformed { .. } => return false
+        }
+        SingleInstanceSys.try_lock(cs) != 0
+    }
+}
+
+pub fn release_os_lock() needs { SingleInstanceSys } {
+    let _ = SingleInstanceSys.unlock()
+}

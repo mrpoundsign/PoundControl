@@ -1,0 +1,1615 @@
+namespace pc_wasm
+
+// Sandboxed WebAssembly plugin Provider with:
+// - Host allowlist enforcement (manifest + user-approved per-plugin hosts)
+// - HTTP timeout clamped to 15s / response body capped at 256 KiB (wired to pc-tls)
+// - WebSocket max 4 conns / 1 MiB message / 15s dial timeout (wired to pc-tls)
+// - Dynamic options cache max 32 keys x 2000 items
+// - Timers min 250 ms / max 16 per plugin
+// - Bounded 200-entry log ring buffer
+// - Restart backoff schedule 2s / 5s / 15s / 30s with 60s healthy reset
+// - Discovery (default wasm/ + extraPaths, root + 1 subdir deep, sorted, deduped)
+// - Hot reload & live catalog refresh flag (`take_actions_changed`) for pc-app
+
+/// Bounded ring buffer retaining the most recent 200 plugin log entries.
+pub struct LogRingBuffer {
+    pub cap: u64,
+    pub entries: Vec<LogEntry>,
+}
+
+/// Construct a LogRingBuffer with the given max capacity (defaults to 200 if 0).
+pub fn LogRingBuffer.new(cap: u64) -> LogRingBuffer {
+    let eff = if (cap == 0u64) { MAX_LOG_RING_ENTRIES } else { cap }
+    LogRingBuffer {
+        cap: eff,
+        entries: [],
+    }
+}
+
+/// Append a log message, evicting the oldest entry when full.
+pub fn LogRingBuffer.push(mut r: LogRingBuffer, plugin_uuid: str, message: str) {
+    if (r.cap == 0u64) {
+        return
+    }
+    if (r.entries.len() >= r.cap) {
+        let drop_n = (r.entries.len() - r.cap) + 1u64
+        let next: Vec<LogEntry> = Vec.with_capacity(r.cap)
+        for i in drop_n..r.entries.len() {
+            let e = r.entries[i]
+            next.push(LogEntry { plugin_uuid: e.plugin_uuid.clone(), message: e.message.clone() })
+        }
+        r.entries = next
+    }
+    r.entries.push(LogEntry {
+        plugin_uuid: plugin_uuid.clone(),
+        message: message.clone(),
+    })
+}
+
+/// Snapshot all buffered log entries (oldest first).
+pub fn LogRingBuffer.snapshot(r: LogRingBuffer) -> Vec<LogEntry> {
+    let out: Vec<LogEntry> = Vec.with_capacity(r.entries.len())
+    for e in r.entries {
+        out.push(LogEntry { plugin_uuid: e.plugin_uuid.clone(), message: e.message.clone() })
+    }
+    out
+}
+
+/// Clear all buffered entries and return the drained entries.
+pub fn LogRingBuffer.drain(mut r: LogRingBuffer) -> Vec<LogEntry> {
+    let out = r.snapshot()
+    r.entries.clear()
+    out
+}
+
+/// Return current entry count.
+pub fn LogRingBuffer.len(r: LogRingBuffer) -> u64 {
+    r.entries.len()
+}
+
+/// Named host interval timer registered via `pc_set_timer`.
+@derive(std.Eq, std.Show)
+pub struct TimerEntry {
+    pub timer_id: str,
+    pub context: str,
+    pub interval_ms: u32,
+    pub last_fired_ms: u64 = 0u64,
+}
+
+/// Per-plugin timer registry enforcing min 250 ms interval and max 16 active timers.
+pub struct TimerRegistry {
+    pub timers: Map<str, TimerEntry>,
+}
+
+/// Construct an empty TimerRegistry.
+pub fn TimerRegistry.new() -> TimerRegistry {
+    TimerRegistry { timers: Map.new() }
+}
+
+/// Configure, clamp, or cancel a named timer.
+/// Returns `0` OK, `-2` empty `timer_id`, or `-3` when max 16 timers reached.
+pub fn TimerRegistry.configure(mut reg: TimerRegistry, timer_id: str, slot_ctx: str, interval_ms: u32) -> i32 {
+    let tid = timer_id.trim()
+    if (tid.is_empty()) {
+        return -2
+    }
+    if (interval_ms == 0u32) {
+        let _ = reg.timers.remove(tid)
+        return 0
+    }
+    if (!reg.timers.contains(tid) && reg.timers.len() >= MAX_TIMERS_PER_PLUGIN) {
+        return -3
+    }
+    let clamped = if (interval_ms < MIN_TIMER_INTERVAL_MS) { MIN_TIMER_INTERVAL_MS } else { interval_ms }
+    reg.timers.insert(tid.clone(), TimerEntry {
+        timer_id: tid,
+        context: slot_ctx.clone(),
+        interval_ms: clamped,
+        last_fired_ms: 0u64,
+    })
+    0
+}
+
+/// Cancel all active timers for this plugin.
+pub fn TimerRegistry.clear(mut reg: TimerRegistry) {
+    reg.timers = Map.new()
+}
+
+/// Look up a timer by ID.
+pub fn TimerRegistry.get(reg: TimerRegistry, timer_id: str) -> Option<TimerEntry> {
+    reg.timers.lookup(timer_id)
+}
+
+/// Return active timer count.
+pub fn TimerRegistry.len(reg: TimerRegistry) -> u64 {
+    reg.timers.len()
+}
+
+/// Queued outbound WebSocket connection metadata enforced by `pc_ws_connect`.
+@derive(std.Eq, std.Show)
+pub struct WsConnEntry {
+    pub conn_id: str,
+    pub url: str,
+    pub headers: Map<str, str>,
+    pub timeout_ms: i32,
+}
+
+/// Queued outbound WebSocket text frame from `pc_ws_send`.
+@derive(std.Eq, std.Show)
+pub struct WsOutgoingFrame {
+    pub plugin_uuid: str,
+    pub conn_id: str,
+    pub data: str,
+}
+
+/// Pending visual patch emitted by `pc_update_visual`.
+@derive(std.Eq, std.Show)
+pub struct PendingVisualPatch {
+    pub plugin_uuid: str,
+    pub context: str,
+    pub patch: pc_plugin.VisualPatch,
+}
+
+/// Pending per-slot settings save emitted by `pc_save_settings`.
+@derive(std.Eq, std.Show)
+pub struct PendingSlotSettings {
+    pub plugin_uuid: str,
+    pub context: str,
+    pub settings: Map<str, std.json.Value>,
+}
+
+/// Pending navigation command emitted by `pc_deck_nav`.
+@derive(std.Eq, std.Show)
+pub struct PendingNavCommand {
+    pub plugin_uuid: str,
+    pub command: GuestNavCommand,
+}
+
+/// Per-plugin bounded dynamic options cache (max 32 keys x 2000 items).
+pub struct DynamicOptionsStore {
+    pub options: Map<str, Vec<pc_plugin.SelectOption>>,
+}
+
+/// Construct an empty DynamicOptionsStore.
+pub fn DynamicOptionsStore.new() -> DynamicOptionsStore {
+    DynamicOptionsStore { options: Map.new() }
+}
+
+/// Replace cached options for `key`. Passing empty slice clears `key`.
+/// Returns `0` OK, `-2` empty key, or `-3` key/item limit exceeded.
+pub fn DynamicOptionsStore.set(mut s: DynamicOptionsStore, key: str, raw_opts: [pc_plugin.SelectOption]) -> i32 {
+    let k = key.trim()
+    if (k.is_empty()) {
+        return -2
+    }
+    let cleaned: Vec<pc_plugin.SelectOption> = []
+    for opt in raw_opts {
+        let val = opt.value.trim()
+        let lbl = opt.label.trim()
+        if (lbl.is_empty()) {
+            lbl = val.clone()
+        }
+        if (val.is_empty() && lbl.is_empty()) {
+            continue
+        }
+        if (val.is_empty()) {
+            val = lbl.clone()
+        }
+        cleaned.push(pc_plugin.SelectOption { label: lbl, value: val })
+    }
+    if (cleaned.len() > MAX_DYNAMIC_OPTIONS_PER_KEY) {
+        return -3
+    }
+    if (cleaned.is_empty()) {
+        let _ = s.options.remove(k)
+        return 0
+    }
+    if (!s.options.contains(k) && s.options.len() >= MAX_DYNAMIC_OPTION_KEYS) {
+        return -3
+    }
+    s.options.insert(k, cleaned)
+    0
+}
+
+/// Retrieve a cloned copy of cached options for `key`.
+pub fn DynamicOptionsStore.get(s: DynamicOptionsStore, key: str) -> Vec<pc_plugin.SelectOption> {
+    let k = key.trim()
+    let .Some(found) = s.options.lookup(k) else {
+        return []
+    }
+    let out: Vec<pc_plugin.SelectOption> = Vec.with_capacity(found.len())
+    for opt in found {
+        out.push(pc_plugin.SelectOption { label: opt.label.clone(), value: opt.value.clone() })
+    }
+    out
+}
+
+/// Return true if any dynamic options are cached.
+pub fn DynamicOptionsStore.has_any(s: DynamicOptionsStore) -> bool {
+    s.options.len() > 0u64
+}
+
+/// Clear all cached dynamic options.
+pub fn DynamicOptionsStore.clear(mut s: DynamicOptionsStore) {
+    s.options = Map.new()
+}
+
+/// Tracks per-plugin auto-restart backoff attempts (2s / 5s / 15s / 30s) and 60s healthy reset.
+pub struct RestartBackoffTracker {
+    pub backoffs_ms: Vec<i64>,
+    pub healthy_reset_ms: i64,
+    pub attempts: Map<str, u64>,
+    pub last_start_ms: Map<str, i64>,
+}
+
+/// Construct a RestartBackoffTracker with PoundControl defaults.
+pub fn RestartBackoffTracker.new() -> RestartBackoffTracker {
+    RestartBackoffTracker {
+        backoffs_ms: default_restart_backoffs_ms(),
+        healthy_reset_ms: DEFAULT_HEALTHY_RESTART_RESET_MS,
+        attempts: Map.new(),
+        last_start_ms: Map.new(),
+    }
+}
+
+/// Record a successful plugin start timestamp (milliseconds).
+pub fn RestartBackoffTracker.record_start(mut t: RestartBackoffTracker, key: str, now_ms: i64) {
+    t.last_start_ms.insert(key.clone(), now_ms)
+}
+
+/// Compute the next restart delay in ms, or `.None` if max attempts are exhausted.
+pub fn RestartBackoffTracker.next_delay_ms(mut t: RestartBackoffTracker, key: str, now_ms: i64) -> Option<i64> {
+    if (t.backoffs_ms.is_empty()) {
+        return .None
+    }
+    if (t.last_start_ms.lookup(key) is .Some(started)) {
+        if (now_ms >= started && (now_ms - started) >= t.healthy_reset_ms) {
+            t.attempts.insert(key.clone(), 0u64)
+        }
+    }
+    let attempt = t.attempts.lookup(key) ?? 0u64
+    if (attempt >= t.backoffs_ms.len()) {
+        return .None
+    }
+    let delay = t.backoffs_ms[attempt]
+    if (delay < 10i64) {
+        delay = 10i64
+    }
+    t.attempts.insert(key.clone(), attempt + 1u64)
+    .Some(delay)
+}
+
+/// Reset attempt counters and start timestamps (e.g. on manual reload).
+pub fn RestartBackoffTracker.reset_all(mut t: RestartBackoffTracker) {
+    t.attempts = Map.new()
+    t.last_start_ms = Map.new()
+}
+
+/// Clamp an HTTP request timeout to `[1, MAX_HTTP_TIMEOUT_MS]` (default 10s, max 15s).
+pub fn clamp_http_timeout_ms(requested_ms: i64) -> i32 {
+    if (requested_ms <= 0i64) {
+        return DEFAULT_HTTP_TIMEOUT_MS
+    }
+    if (requested_ms > MAX_HTTP_TIMEOUT_MS.to_i64()) {
+        return MAX_HTTP_TIMEOUT_MS
+    }
+    requested_ms.to_i32()
+}
+
+/// Clamp a WebSocket dial timeout to `[1, MAX_WS_DIAL_TIMEOUT_MS]` (default 10s, max 15s).
+pub fn clamp_ws_dial_timeout_ms(requested_ms: i64) -> i32 {
+    if (requested_ms <= 0i64) {
+        return DEFAULT_WS_DIAL_TIMEOUT_MS
+    }
+    if (requested_ms > MAX_WS_DIAL_TIMEOUT_MS.to_i64()) {
+        return MAX_WS_DIAL_TIMEOUT_MS
+    }
+    requested_ms.to_i32()
+}
+
+/// Validate a sandboxed HTTP request and execute it via `pc-tls`.
+/// Enforces `allowed_hosts`, 15s timeout cap, and 256 KiB response body cap.
+pub fn execute_live_http(
+    allowed_hosts: [str],
+    req: GuestHTTPRequest,
+) -> GuestHTTPResponse needs { pc_tls.TlsSys, std.sys.Net, std.sys.Dns } {
+    if (!is_host_allowed(req.url, allowed_hosts)) {
+        return GuestHTTPResponse {
+            status: 403i64,
+            headers: Map.new(),
+            body: "",
+            error: "URL blocked by WebAssembly plugin permissions.allowedHosts sandbox",
+        }
+    }
+    let method = req.method.trim()
+    if (method.is_empty()) {
+        method = "GET"
+    }
+    let timeout_ms = clamp_http_timeout_ms(req.timeout_ms)
+    let hdrs: Vec<(str, str)> = []
+    req.headers.for_each { k, v =>
+        hdrs.push((k.clone(), v.clone()))
+    }
+    let opts = pc_tls.HttpOptions {
+        timeout_ms: timeout_ms,
+        max_body_bytes: MAX_HTTP_RESPONSE_BYTES,
+        max_redirects: 5u64,
+        follow_redirects: true,
+        tls: pc_tls.TlsOptions.strict(),
+    }
+    let stop_flag = std.sync.Atomic.new(false)
+    let body_bytes = std.bytes.of_str(req.body)
+    let res = pc_tls.http_request_raw_bytes_abortable_with_options(
+        method,
+        req.url,
+        hdrs.view_of(),
+        body_bytes.view_of(),
+        opts,
+        stop_flag,
+    )
+    match res {
+        .Ok(r) => {
+            let out_hdrs: Map<str, str> = Map.new()
+            for (k, v) in r.headers {
+                if (!out_hdrs.contains(k)) {
+                    out_hdrs.insert(k.clone(), v.clone())
+                }
+            }
+            let out_b = std.bytes.Bytes.with_capacity(r.body.len())
+            let take = if (r.body.len() > MAX_HTTP_RESPONSE_BYTES) { MAX_HTTP_RESPONSE_BYTES } else { r.body.len() }
+            for i in 0..take {
+                out_b.push_byte(r.body[i])
+            }
+            GuestHTTPResponse {
+                status: r.status.to_i64(),
+                headers: out_hdrs,
+                body: out_b.to_str() ?? "",
+                error: "",
+            }
+        },
+        .Err(msg) => GuestHTTPResponse {
+            status: 0i64,
+            headers: Map.new(),
+            body: "",
+            error: msg,
+        },
+    }
+}
+
+/// Validate and open a sandboxed outbound WebSocket via `pc-tls`.
+/// Returns `.Err((code, message))` matching `pc_ws_connect` codes (`-2` bad, `-3` blocked).
+pub fn open_live_ws(
+    allowed_hosts: [str],
+    req: GuestWSConnectRequest,
+) -> Result<pc_tls.WsClient, (i32, str)> needs { pc_tls.TlsSys, std.sys.Net, std.sys.Dns, std.sys.Clock } {
+    if (req.conn_id.trim().is_empty()) {
+        return .Err((-2, "connId is required"))
+    }
+    if (!is_ws_host_allowed(req.url, allowed_hosts)) {
+        return .Err((-3, "WebSocket URL blocked by permissions.allowedHosts"))
+    }
+    let timeout_ms = clamp_ws_dial_timeout_ms(req.timeout_ms)
+    let hdrs: Vec<(str, str)> = []
+    req.headers.for_each { k, v =>
+        let tk = k.trim()
+        if (!tk.is_empty()) {
+            hdrs.push((tk, v.clone()))
+        }
+    }
+    match pc_tls.WsClient.connect(req.url.trim(), hdrs.view_of(), timeout_ms) {
+        .Ok(cli) => .Ok(cli),
+        .Err(e) => .Err((-2, e)),
+    }
+}
+
+/// Return true if `name` ends with `.wasm` (case-insensitive).
+pub fn has_wasm_ext(name: str) -> bool {
+    ascii_lower(name).ends_with(".wasm")
+}
+
+/// Discover `.wasm` files in `default_dir` and `extra_paths`, scanning root + 1 subdir deep,
+/// deduplicating by normalized slash/case path and sorting case-insensitively while preserving
+/// host-flavor paths for filesystem reads.
+pub fn discover_wasm_files(default_dir: str, extra_paths: [str]) -> Vec<str> needs { std.sys.Fs } {
+    let flavor = std.path.host_flavor()
+    let candidates: Vec<str> = []
+    let def_t = default_dir.trim()
+    if (!def_t.is_empty()) {
+        candidates.push(def_t)
+    }
+    for ep in extra_paths {
+        let t = ep.trim()
+        if (!t.is_empty()) {
+            candidates.push(t)
+        }
+    }
+    let files: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for root in candidates {
+        if (!fs_exists(root)) {
+            continue
+        }
+        // If root is a single .wasm file, list fails cleanly and we add it directly.
+        let list_res: Option<Vec<std.sys.DirEntry>> = try {
+            Option.Some(std.sys.Fs.list(root)?)
+        } catch {
+            std.sys.IoError { .. } => Option.None
+        }
+        let .Some(entries) = list_res else {
+            if (has_wasm_ext(root)) {
+                let host_p = std.path.normalize_in(flavor, root)
+                let dedup_key = ascii_lower(normalize_slashes(host_p))
+                if (!seen.contains(dedup_key)) {
+                    let _ = seen.insert(dedup_key)
+                    files.push(host_p)
+                }
+            }
+            continue
+        }
+        for ent in entries {
+            let full = std.path.join_in(flavor, root, ent.name)
+            if (ent.kind != .Dir) {
+                if (has_wasm_ext(ent.name)) {
+                    let host_p = std.path.normalize_in(flavor, full)
+                    let dedup_key = ascii_lower(normalize_slashes(host_p))
+                    if (!seen.contains(dedup_key)) {
+                        let _ = seen.insert(dedup_key)
+                        files.push(host_p)
+                    }
+                }
+                continue
+            }
+            let sub_entries = std.sys.Fs.list(full) catch { std.sys.IoError { .. } => [] }
+            for sub in sub_entries {
+                if (sub.kind != .Dir && has_wasm_ext(sub.name)) {
+                    let sfull = std.path.join_in(flavor, full, sub.name)
+                    let host_p = std.path.normalize_in(flavor, sfull)
+                    let dedup_key = ascii_lower(normalize_slashes(host_p))
+                    if (!seen.contains(dedup_key)) {
+                        let _ = seen.insert(dedup_key)
+                        files.push(host_p)
+                    }
+                }
+            }
+        }
+    }
+    files.sort_by { a, b =>
+        let la = ascii_lower(a)
+        let lb = ascii_lower(b)
+        if (la < lb) {
+            .Less
+        } else if (la > lb) {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+    files
+}
+
+/// Configuration options for `WasmProvider`.
+pub struct ProviderOptions {
+    pub default_plugins_dir: str,
+    pub call_timeout_ms: u32,
+    pub max_memory_mb: u32,
+    pub fuel_limit: u64,
+    pub disable_auto_restart: bool,
+}
+
+/// Construct default `ProviderOptions` (32 MiB memory cap, 20s timeout).
+pub fn default_provider_options(default_plugins_dir: str) -> ProviderOptions {
+    ProviderOptions {
+        default_plugins_dir: default_plugins_dir.clone(),
+        call_timeout_ms: DEFAULT_CALL_TIMEOUT_MS,
+        max_memory_mb: MAX_MEMORY_MB,
+        fuel_limit: DEFAULT_FUEL_LIMIT,
+        disable_auto_restart: false,
+    }
+}
+
+/// Live state for one loaded (or errored/disabled) `.wasm` plugin instance.
+pub struct WasmInstance {
+    pub key: str,
+    pub path: str,
+    pub manifest: pc_plugin.Manifest,
+    pub allowed_hosts: Vec<str>,
+    pub state: PluginRunState,
+    pub err_msg: str,
+    pub vm: Option<WasmVm>,
+    pub timers: TimerRegistry,
+    pub ws_conns: Map<str, WsConnEntry>,
+    pub dynamic_options: DynamicOptionsStore,
+}
+
+fn empty_manifest_for_error(path: str) -> pc_plugin.Manifest {
+    pc_plugin.Manifest {
+        uuid: "",
+        name: path_base(path),
+        version: "",
+        author: "",
+        description: "",
+        icon: "",
+        category_icon: "",
+        provider: .Wasm,
+        required: false,
+        global_settings_schema: [],
+        actions: [],
+    }
+}
+
+/// Multi-plugin sandboxed WebAssembly host managing discovery, lifecycle, host import
+/// enforcement, dynamic catalogs, timers, WebSockets, logs, and restart backoffs.
+pub struct WasmProvider {
+    pub opts: ProviderOptions,
+    pub host_config: HostConfig,
+    pub instances: Map<str, WasmInstance>,
+    pub action_to_plugin: Map<str, str>,
+    pub disabled: Set<str>,
+    pub global_settings: Map<str, Map<str, std.json.Value>>,
+    pub logs: LogRingBuffer,
+    pub restart_tracker: RestartBackoffTracker,
+    pub pending_visuals: Vec<PendingVisualPatch>,
+    pub pending_slot_settings: Vec<PendingSlotSettings>,
+    pub pending_nav: Vec<PendingNavCommand>,
+    pub pending_ws_frames: Vec<WsOutgoingFrame>,
+    pub actions_changed: bool,
+    pub status_changed: bool,
+    pub dynamic_options_changed: bool,
+}
+
+/// Construct an empty `WasmProvider` ready for `load_bytes`, `load_file`, or `reload`.
+pub fn WasmProvider.new(opts: ProviderOptions) -> WasmProvider {
+    WasmProvider {
+        opts: ProviderOptions {
+            default_plugins_dir: opts.default_plugins_dir.clone(),
+            call_timeout_ms: opts.call_timeout_ms,
+            max_memory_mb: opts.max_memory_mb,
+            fuel_limit: opts.fuel_limit,
+            disable_auto_restart: opts.disable_auto_restart,
+        },
+        host_config: empty_host_config(),
+        instances: Map.new(),
+        action_to_plugin: Map.new(),
+        disabled: Set.new(),
+        global_settings: Map.new(),
+        logs: LogRingBuffer.new(MAX_LOG_RING_ENTRIES),
+        restart_tracker: RestartBackoffTracker.new(),
+        pending_visuals: [],
+        pending_slot_settings: [],
+        pending_nav: [],
+        pending_ws_frames: [],
+        actions_changed: false,
+        status_changed: false,
+        dynamic_options_changed: false,
+    }
+}
+
+fn clone_str_vec(src: [str]) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(src.len())
+    for s in src {
+        out.push(s.clone())
+    }
+    out
+}
+
+/// Compute effective allowed hosts = manifest `permissions.allowedHosts` + user-approved extras.
+pub fn WasmProvider.effective_allowed_hosts(p: WasmProvider, plugin_uuid: str, manifest_hosts: [str]) -> Vec<str> {
+    let merged: Vec<str> = clone_str_vec(manifest_hosts)
+    if (p.host_config.extra_plugin_hosts.lookup(plugin_uuid) is .Some(extras)) {
+        for h in extras {
+            merged.push(h.clone())
+        }
+    }
+    clean_host_list(merged.view_of())
+}
+
+/// Replace persisted `HostConfig` (extra search paths and per-plugin extra allowed hosts).
+pub fn WasmProvider.set_host_config(mut p: WasmProvider, cfg: HostConfig) {
+    p.host_config = HostConfig {
+        extra_paths: clean_path_list(cfg.extra_paths.view_of()),
+        extra_plugin_hosts: clean_extra_hosts_map(cfg.extra_plugin_hosts),
+    }
+    p.status_changed = true
+}
+
+/// Seed global settings for a plugin namespace (JSON object map).
+pub fn WasmProvider.set_global_settings(mut p: WasmProvider, plugin_uuid: str, settings: Map<str, std.json.Value>) {
+    p.global_settings.insert(plugin_uuid.trim(), pc_deck.clone_json_map(settings))
+}
+
+/// Read global settings for a plugin namespace (empty map if unset).
+pub fn WasmProvider.get_global_settings(p: WasmProvider, plugin_uuid: str) -> Map<str, std.json.Value> {
+    match p.global_settings.lookup(plugin_uuid.trim()) {
+        .Some(m) => pc_deck.clone_json_map(m),
+        .None => Map.new(),
+    }
+}
+
+/// Rebuild the action UUID -> plugin key routing index after load/reload/`pc_register_actions`.
+pub fn WasmProvider.rebuild_catalog(mut p: WasmProvider) {
+    let next: Map<str, str> = Map.new()
+    let keys = p.instances.keys_view()
+    let sorted_keys: Vec<str> = clone_str_vec(keys)
+    sorted_keys.sort()
+    for key in sorted_keys {
+        let .Some(inst_v) = p.instances.get_view(key) else {
+            continue
+        }
+        let keep_disabled = inst_v.state == .Stopped && p.disabled.contains(key) && !inst_v.manifest.uuid.is_empty()
+        if (inst_v.state != .Running && !keep_disabled) {
+            continue
+        }
+        for act in inst_v.manifest.actions {
+            if (!next.contains(act.uuid)) {
+                next.insert(act.uuid.clone(), key.clone())
+            }
+        }
+    }
+    p.action_to_plugin = next
+}
+
+/// Return all enabled (or disabled-preserving) plugin manifests.
+pub fn WasmProvider.manifests(p: WasmProvider) -> Vec<pc_plugin.Manifest> {
+    let out: Vec<pc_plugin.Manifest> = []
+    let sorted_keys: Vec<str> = clone_str_vec(p.instances.keys_view())
+    sorted_keys.sort()
+    for key in sorted_keys {
+        if (p.instances.get_view(key) is .Some(inst_v)) {
+            let keep_disabled = inst_v.state == .Stopped && p.disabled.contains(key) && !inst_v.manifest.uuid.is_empty()
+            if (inst_v.state == .Running || keep_disabled) {
+                out.push(pc_plugin.clone_manifest(inst_v.manifest))
+            }
+        }
+    }
+    out
+}
+
+/// Return all registered action descriptors across running/preserved plugins.
+pub fn WasmProvider.actions(p: WasmProvider) -> Vec<pc_plugin.ActionDescriptor> {
+    let out: Vec<pc_plugin.ActionDescriptor> = []
+    let seen: Set<str> = Set.new()
+    let sorted_keys: Vec<str> = clone_str_vec(p.instances.keys_view())
+    sorted_keys.sort()
+    for key in sorted_keys {
+        if (p.instances.get_view(key) is .Some(inst_v)) {
+            let keep_disabled = inst_v.state == .Stopped && p.disabled.contains(key) && !inst_v.manifest.uuid.is_empty()
+            if (inst_v.state != .Running && !keep_disabled) {
+                continue
+            }
+            for act in inst_v.manifest.actions {
+                if (!seen.contains(act.uuid)) {
+                    let _ = seen.insert(act.uuid.clone())
+                    out.push(pc_plugin.clone_action(act))
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Return sorted status cards for all discovered plugins.
+pub fn WasmProvider.plugins(p: WasmProvider) -> Vec<PluginStatus> {
+    let out: Vec<PluginStatus> = []
+    p.instances.for_each { _k, inst =>
+        let name = if (inst.manifest.name.is_empty()) {
+            path_base(inst.path)
+        } else {
+            inst.manifest.name.clone()
+        }
+        let user_hosts = match p.host_config.extra_plugin_hosts.lookup(inst.manifest.uuid) {
+            .Some(h) => clone_str_vec(h.view_of()),
+            .None => [],
+        }
+        out.push(PluginStatus {
+            uuid: inst.manifest.uuid.clone(),
+            name: name,
+            version: inst.manifest.version.clone(),
+            author: inst.manifest.author.clone(),
+            path: inst.path.clone(),
+            allowed_hosts: clone_str_vec(inst.allowed_hosts.view_of()),
+            user_allowed_hosts: user_hosts,
+            action_count: inst.manifest.actions.len().to_i64(),
+            has_global_settings: !inst.manifest.global_settings_schema.is_empty(),
+            state: inst.state,
+            error: inst.err_msg.clone(),
+        })
+    }
+    out.sort_by { a, b =>
+        let la = ascii_lower(a.name)
+        let lb = ascii_lower(b.name)
+        if (la < lb) {
+            .Less
+        } else if (la > lb) {
+            .Greater
+        } else if (a.path < b.path) {
+            .Less
+        } else if (a.path > b.path) {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+    out
+}
+
+fn parent_dir_or_root(path: str) -> str {
+    let norm = normalize_slashes(path.trim())
+    let end = norm.len()
+    while (end > 1u64 && norm.byte(end - 1u64) == '/') {
+        end -= 1u64
+    }
+    let last_slash = end
+    let found = false
+    for i in 0..end {
+        if (norm.byte(i) == '/') {
+            last_slash = i
+            found = true
+        }
+    }
+    if (!found) {
+        return ""
+    }
+    if (last_slash == 0u64) {
+        return "/"
+    }
+    norm[0..last_slash].clone()
+}
+
+/// Execute a single cooperative host import call against `p` and `inst_key`'s sandbox.
+fn handle_host_import(
+    mut p: WasmProvider,
+    vm: WasmVm,
+    plugin_uuid: str,
+    plugin_path: str,
+    allowed_hosts: [str],
+    hc: HostCall,
+    on_http: |GuestHTTPRequest| -> GuestHTTPResponse,
+) -> i32 needs { WasmSys } {
+    let imp = hc.import_id
+    if (imp == IMP_PC_LOG) {
+        let msg = match vm.read_guest_str(hc.arg0, hc.arg1) { .Ok(s) => s, .Err(_) => "" }
+        if (!msg.is_empty()) {
+            let pid = if (plugin_uuid.is_empty()) { path_base(plugin_path) } else { plugin_uuid.clone() }
+            p.logs.push(pid, msg)
+        }
+        return 0
+    }
+    if (imp == IMP_PC_UPDATE_VISUAL) {
+        let .Ok(ctx_s) = vm.read_guest_str(hc.arg0, hc.arg1) else { return -1 }
+        let .Ok(patch_s) = vm.read_guest_str(hc.arg2, hc.arg3) else { return -1 }
+        let patch = std.json.decode<pc_plugin.VisualPatch>(patch_s) catch {
+            std.json.Bad { .. } => return -2
+        }
+        if (patch.image_uri is .Some(img) && !img.is_empty()) {
+            let plugin_dir = parent_dir_or_root(plugin_path)
+            let sanitized = sanitize_wasm_image_uri(img, plugin_dir)
+            if (sanitized.is_empty()) {
+                patch.image_uri = .None
+            } else {
+                patch.image_uri = .Some(sanitized)
+            }
+        }
+        p.pending_visuals.push(PendingVisualPatch {
+            plugin_uuid: plugin_uuid.clone(),
+            context: ctx_s,
+            patch: patch,
+        })
+        return 0
+    }
+    if (imp == IMP_PC_SAVE_SETTINGS) {
+        let .Ok(ctx_s) = vm.read_guest_str(hc.arg0, hc.arg1) else { return -1 }
+        let .Ok(raw_s) = vm.read_guest_str(hc.arg2, hc.arg3) else { return -1 }
+        let settings = std.json.decode<Map<str, std.json.Value>>(raw_s) catch {
+            std.json.Bad { .. } => return -2
+        }
+        p.pending_slot_settings.push(PendingSlotSettings {
+            plugin_uuid: plugin_uuid.clone(),
+            context: ctx_s,
+            settings: pc_deck.clone_json_map(settings),
+        })
+        return 0
+    }
+    if (imp == IMP_PC_GET_GLOBAL_SETTINGS) {
+        let gs = p.get_global_settings(plugin_uuid)
+        let encoded = std.json.encode(gs)
+        let eb = std.bytes.of_str(encoded)
+        return vm.write_guest_response(hc.arg0, hc.arg1, eb.view_of())
+    }
+    if (imp == IMP_PC_SAVE_GLOBAL_SETTINGS) {
+        let .Ok(raw_s) = vm.read_guest_str(hc.arg0, hc.arg1) else { return -1 }
+        let gs = std.json.decode<Map<str, std.json.Value>>(raw_s) catch {
+            std.json.Bad { .. } => return -2
+        }
+        if (plugin_uuid.is_empty()) {
+            return -3
+        }
+        p.global_settings.insert(plugin_uuid.clone(), gs)
+        p.status_changed = true
+        return 0
+    }
+    if (imp == IMP_PC_HTTP_REQUEST) {
+        let .Ok(req_s) = vm.read_guest_str(hc.arg0, hc.arg1) else { return -1 }
+        let req = std.json.decode<GuestHTTPRequest>(req_s) catch {
+            std.json.Bad { expected, at, .. } => {
+                let err_resp = std.json.encode(GuestHTTPResponse {
+                    status: 400i64,
+                    headers: Map.new(),
+                    body: "",
+                    error: "invalid HTTP request JSON: expected ${expected} at byte ${at}",
+                })
+                return vm.write_guest_response(hc.arg2, hc.arg3, std.bytes.of_str(err_resp).view_of())
+            }
+        }
+        let resp = if (!is_host_allowed(req.url, allowed_hosts)) {
+            GuestHTTPResponse {
+                status: 403i64,
+                headers: Map.new(),
+                body: "",
+                error: "URL blocked by WebAssembly plugin permissions.allowedHosts sandbox",
+            }
+        } else {
+            let clamped = GuestHTTPRequest {
+                method: req.method,
+                url: req.url,
+                headers: req.headers,
+                body: req.body,
+                timeout_ms: clamp_http_timeout_ms(req.timeout_ms).to_i64(),
+            }
+            let got = on_http(clamped)
+            // Enforce 256 KiB HTTP response body cap even for injected transports.
+            let body_out = if (got.body.len() > MAX_HTTP_RESPONSE_BYTES) {
+                let cut = got.body.floor_char_boundary(MAX_HTTP_RESPONSE_BYTES)
+                got.body[0..cut].clone()
+            } else {
+                got.body
+            }
+            GuestHTTPResponse {
+                status: got.status,
+                headers: got.headers,
+                body: body_out,
+                error: got.error,
+            }
+        }
+        let encoded = std.json.encode(resp)
+        return vm.write_guest_response(hc.arg2, hc.arg3, std.bytes.of_str(encoded).view_of())
+    }
+    if (imp == IMP_PC_SET_TIMER) {
+        let .Ok(tid) = vm.read_guest_str(hc.arg0, hc.arg1) else { return -1 }
+        let .Ok(sctx) = vm.read_guest_str(hc.arg2, hc.arg3) else { return -1 }
+        let interval = hc.arg4
+        let .Some(inst_v) = p.instances.get_view(plugin_uuid) else {
+            return -3
+        }
+        // Replace timer entry in place via remove + insert.
+        let inst = p.instances.remove(plugin_uuid)
+        let .Some(cur) = inst else { return -3 }
+        let rc = cur.timers.configure(tid, sctx, interval)
+        p.instances.insert(plugin_uuid.clone(), cur)
+        return rc
+    }
+    if (imp == IMP_PC_DECK_NAV) {
+        let .Ok(raw_s) = vm.read_guest_str(hc.arg0, hc.arg1) else { return -1 }
+        let cmd = std.json.decode<GuestNavCommand>(raw_s) catch {
+            std.json.Bad { .. } => return -2
+        }
+        let act = cmd.action
+        let valid = act == "nextPage" || act == "prevPage" || act == "goToPage" || act == "openFolder" || act == "closeFolder" || act == "switchProfile"
+        if (!valid) {
+            return -4
+        }
+        p.pending_nav.push(PendingNavCommand {
+            plugin_uuid: plugin_uuid.clone(),
+            command: cmd,
+        })
+        return 0
+    }
+    if (imp == IMP_PC_REGISTER_ACTIONS) {
+        let .Ok(raw_s) = vm.read_guest_str(hc.arg0, hc.arg1) else { return -1 }
+        let guest_acts = std.json.decode<Vec<GuestAction>>(raw_s) catch {
+            std.json.Bad { .. } => return -2
+        }
+        let .Some(cur) = p.instances.remove(plugin_uuid) else {
+            return -3
+        }
+        let plugin_dir = parent_dir_or_root(cur.path)
+        let converted: Vec<pc_plugin.ActionDescriptor> = []
+        let seen: Set<str> = Set.new()
+        for ga in guest_acts {
+            let desc = guest_action_to_plugin_action(ga, cur.manifest.uuid, cur.manifest.name, plugin_dir)
+            if (desc.uuid.is_empty() || seen.contains(desc.uuid)) {
+                continue
+            }
+            let _ = seen.insert(desc.uuid.clone())
+            converted.push(desc)
+        }
+        cur.manifest.actions = converted
+        p.instances.insert(plugin_uuid.clone(), cur)
+        p.rebuild_catalog()
+        p.actions_changed = true
+        return 0
+    }
+    if (imp == IMP_PC_WS_CONNECT) {
+        let .Ok(req_s) = vm.read_guest_str(hc.arg0, hc.arg1) else { return -1 }
+        let req = std.json.decode<GuestWSConnectRequest>(req_s) catch {
+            std.json.Bad { .. } => return -2
+        }
+        let conn_id = req.conn_id.trim()
+        if (conn_id.is_empty()) {
+            return -2
+        }
+        if (!is_ws_host_allowed(req.url, allowed_hosts)) {
+            return -3
+        }
+        let .Some(cur) = p.instances.remove(plugin_uuid) else {
+            return -2
+        }
+        if (!cur.ws_conns.contains(conn_id) && cur.ws_conns.len() >= MAX_WS_CONNS_PER_PLUGIN) {
+            p.instances.insert(plugin_uuid.clone(), cur)
+            return -4
+        }
+        let timeout_ms = clamp_ws_dial_timeout_ms(req.timeout_ms)
+        cur.ws_conns.insert(conn_id.clone(), WsConnEntry {
+            conn_id: conn_id,
+            url: req.url.trim(),
+            headers: req.headers,
+            timeout_ms: timeout_ms,
+        })
+        p.instances.insert(plugin_uuid.clone(), cur)
+        return 0
+    }
+    if (imp == IMP_PC_WS_SEND) {
+        let .Ok(raw_id) = vm.read_guest_str(hc.arg0, hc.arg1) else { return -1 }
+        let conn_id = raw_id.trim()
+        if (conn_id.is_empty()) {
+            return -2
+        }
+        let msg_len = hc.arg3.to_u64()
+        if (msg_len > MAX_WS_MESSAGE_BYTES) {
+            return -5
+        }
+        let .Ok(msg) = vm.read_guest_str(hc.arg2, hc.arg3) else { return -1 }
+        let .Some(inst_v) = p.instances.get_view(plugin_uuid) else {
+            return -3
+        }
+        if (!inst_v.ws_conns.contains(conn_id)) {
+            return -3
+        }
+        p.pending_ws_frames.push(WsOutgoingFrame {
+            plugin_uuid: plugin_uuid.clone(),
+            conn_id: conn_id,
+            data: msg,
+        })
+        return 0
+    }
+    if (imp == IMP_PC_WS_CLOSE) {
+        let .Ok(raw_id) = vm.read_guest_str(hc.arg0, hc.arg1) else { return -1 }
+        let conn_id = raw_id.trim()
+        if (conn_id.is_empty()) {
+            return -2
+        }
+        let .Some(cur) = p.instances.remove(plugin_uuid) else {
+            return 0
+        }
+        let _ = cur.ws_conns.remove(conn_id)
+        p.instances.insert(plugin_uuid.clone(), cur)
+        return 0
+    }
+    if (imp == IMP_PC_SET_DYNAMIC_OPTIONS) {
+        let .Ok(key) = vm.read_guest_str(hc.arg0, hc.arg1) else { return -1 }
+        let .Ok(raw_s) = vm.read_guest_str(hc.arg2, hc.arg3) else { return -1 }
+        let opts = std.json.decode<Vec<pc_plugin.SelectOption>>(raw_s) catch {
+            std.json.Bad { .. } => return -2
+        }
+        let .Some(cur) = p.instances.remove(plugin_uuid) else {
+            return -3
+        }
+        let rc = cur.dynamic_options.set(key, opts.view_of())
+        p.instances.insert(plugin_uuid.clone(), cur)
+        if (rc == 0) {
+            p.dynamic_options_changed = true
+        }
+        return rc
+    }
+    -1
+}
+
+/// Default offline HTTP stub returning 503 when no transport callback is supplied.
+pub fn offline_http_stub(req: GuestHTTPRequest) -> GuestHTTPResponse {
+    GuestHTTPResponse {
+        status: 503i64,
+        headers: Map.new(),
+        body: "",
+        error: "offline wasm HTTP transport: ${req.url}",
+    }
+}
+
+/// Load a `.wasm` plugin from raw bytes, run `_initialize` and `pc_manifest`, validate,
+/// and register it in `p`. Duplicate UUIDs are skipped (returns `.Ok(false)`).
+pub fn WasmProvider.load_bytes(
+    mut p: WasmProvider,
+    path: str,
+    wasm_bytes: [u8],
+) -> Result<bool, str> needs { WasmSys } {
+    let err_key = "err:${path}"
+    let vm_res = WasmVm.load(wasm_bytes, p.opts.max_memory_mb, p.opts.fuel_limit)
+    let .Ok(vm) = vm_res else {
+        let err_msg = match vm_res { .Err(e) => e, .Ok(_) => "load failed" }
+        p.instances.insert(err_key.clone(), WasmInstance {
+            key: err_key,
+            path: path.clone(),
+            manifest: empty_manifest_for_error(path),
+            allowed_hosts: [],
+            state: .Error,
+            err_msg: err_msg.clone(),
+            vm: .None,
+            timers: TimerRegistry.new(),
+            ws_conns: Map.new(),
+            dynamic_options: DynamicOptionsStore.new(),
+        })
+        p.status_changed = true
+        return .Err(err_msg)
+    }
+
+    if (!vm.has_required_exports()) {
+        let msg = "missing required PoundControl exports (_initialize, pc_alloc, pc_manifest, pc_handle_event)"
+        vm.close()
+        p.instances.insert(err_key.clone(), WasmInstance {
+            key: err_key,
+            path: path.clone(),
+            manifest: empty_manifest_for_error(path),
+            allowed_hosts: [],
+            state: .Error,
+            err_msg: msg.clone(),
+            vm: .None,
+            timers: TimerRegistry.new(),
+            ws_conns: Map.new(),
+            dynamic_options: DynamicOptionsStore.new(),
+        })
+        p.status_changed = true
+        return .Err(msg)
+    }
+
+    let timeout = if (p.opts.call_timeout_ms > 0u32) { p.opts.call_timeout_ms } else { DEFAULT_CALL_TIMEOUT_MS }
+    let init_res = vm.run_export(EXP_INITIALIZE, 0u32, 0u32, timeout) { hc =>
+        handle_host_import(mut p, vm, "", path, [], hc, offline_http_stub)
+    }
+    if (init_res is .Err(e)) {
+        let wasi_logs = vm.drain_logs()
+        if (!wasi_logs.is_empty()) {
+            p.logs.push(path_base(path), wasi_logs)
+        }
+        vm.close()
+        p.instances.insert(err_key.clone(), WasmInstance {
+            key: err_key,
+            path: path.clone(),
+            manifest: empty_manifest_for_error(path),
+            allowed_hosts: [],
+            state: .Error,
+            err_msg: "wasm _initialize failed: ${e}",
+            vm: .None,
+            timers: TimerRegistry.new(),
+            ws_conns: Map.new(),
+            dynamic_options: DynamicOptionsStore.new(),
+        })
+        p.status_changed = true
+        return .Err("wasm _initialize failed: ${e}")
+    }
+
+    let manifest_res = vm.read_manifest_json(timeout) { hc =>
+        handle_host_import(mut p, vm, "", path, [], hc, offline_http_stub)
+    }
+    let .Ok(raw_json) = manifest_res else {
+        let msg = match manifest_res { .Err(e) => e, .Ok(_) => "pc_manifest failed" }
+        vm.close()
+        p.instances.insert(err_key.clone(), WasmInstance {
+            key: err_key,
+            path: path.clone(),
+            manifest: empty_manifest_for_error(path),
+            allowed_hosts: [],
+            state: .Error,
+            err_msg: msg.clone(),
+            vm: .None,
+            timers: TimerRegistry.new(),
+            ws_conns: Map.new(),
+            dynamic_options: DynamicOptionsStore.new(),
+        })
+        p.status_changed = true
+        return .Err(msg)
+    }
+
+    let gm_res: Result<GuestManifest, str> = try {
+        Result.Ok(std.json.decode<GuestManifest>(raw_json)?)
+    } catch {
+        std.json.Bad { expected, at, .. } => Result.Err("decode pc_manifest JSON: expected ${expected} at byte ${at}")
+    }
+    let .Ok(gm) = gm_res else {
+        let msg = match gm_res { .Err(e) => e, .Ok(_) => "bad manifest JSON" }
+        vm.close()
+        p.instances.insert(err_key.clone(), WasmInstance {
+            key: err_key,
+            path: path.clone(),
+            manifest: empty_manifest_for_error(path),
+            allowed_hosts: [],
+            state: .Error,
+            err_msg: msg.clone(),
+            vm: .None,
+            timers: TimerRegistry.new(),
+            ws_conns: Map.new(),
+            dynamic_options: DynamicOptionsStore.new(),
+        })
+        p.status_changed = true
+        return .Err(msg)
+    }
+
+    let plugin_dir = parent_dir_or_root(path)
+    let pm = guest_manifest_to_plugin_manifest(gm, plugin_dir)
+    let val_res: Result<(), str> = try {
+        pc_plugin.validate_manifest(pm)?
+        Result.Ok(())
+    } catch {
+        pc_plugin.PluginError { message } => Result.Err("invalid manifest: ${message}")
+    }
+    if (val_res is .Err(msg)) {
+        vm.close()
+        p.instances.insert(err_key.clone(), WasmInstance {
+            key: err_key,
+            path: path.clone(),
+            manifest: empty_manifest_for_error(path),
+            allowed_hosts: [],
+            state: .Error,
+            err_msg: msg.clone(),
+            vm: .None,
+            timers: TimerRegistry.new(),
+            ws_conns: Map.new(),
+            dynamic_options: DynamicOptionsStore.new(),
+        })
+        p.status_changed = true
+        return .Err(msg)
+    }
+
+    // Skip duplicate plugin UUIDs per discovery contract.
+    let uuid = pm.uuid.clone()
+    if (p.instances.contains(uuid)) {
+        vm.close()
+        return .Ok(false)
+    }
+
+    let is_disabled = p.disabled.contains(uuid)
+    let st: PluginRunState = if (is_disabled) { .Stopped } else { .Running }
+    let vm_opt: Option<WasmVm> = if (is_disabled) {
+        vm.close()
+        .None
+    } else {
+        .Some(vm)
+    }
+    let hosts = clean_host_list(gm.permissions.allowed_hosts.view_of())
+    p.instances.insert(uuid.clone(), WasmInstance {
+        key: uuid,
+        path: path.clone(),
+        manifest: pm,
+        allowed_hosts: hosts,
+        state: st,
+        err_msg: "",
+        vm: vm_opt,
+        timers: TimerRegistry.new(),
+        ws_conns: Map.new(),
+        dynamic_options: DynamicOptionsStore.new(),
+    })
+    p.rebuild_catalog()
+    p.status_changed = true
+    p.actions_changed = true
+    .Ok(true)
+}
+
+/// Load a single `.wasm` file from disk into `p`.
+pub fn WasmProvider.load_file(mut p: WasmProvider, path: str) -> Result<bool, str> needs { WasmSys, std.sys.Fs } {
+    let bytes = read_bounded_wasm_file(path)?
+    p.load_bytes(path, bytes.view_of())
+}
+
+/// Close all loaded VM instances, clear timers/WS/catalog, and reset restart tracker.
+pub fn WasmProvider.stop_all(mut p: WasmProvider) needs { WasmSys } {
+    let keys: Vec<str> = clone_str_vec(p.instances.keys_view())
+    for k in keys {
+        if (p.instances.remove(k) is .Some(inst)) {
+            if (inst.vm is .Some(vm_val)) {
+                let vm_owned = vm_val
+                vm_owned.close()
+            }
+        }
+    }
+    p.instances = Map.new()
+    p.action_to_plugin = Map.new()
+    p.restart_tracker.reset_all()
+}
+
+/// Close the provider and release all VM resources.
+pub fn WasmProvider.close(mut p: WasmProvider) needs { WasmSys } {
+    p.stop_all()
+}
+
+/// Stop active modules and hot-reload all discovered `.wasm` files from `default_plugins_dir` + `extra_paths`.
+pub fn WasmProvider.reload(mut p: WasmProvider) -> u64 needs { WasmSys, std.sys.Fs } {
+    p.stop_all()
+    let files = discover_wasm_files(p.opts.default_plugins_dir, p.host_config.extra_paths.view_of())
+    let loaded: u64 = 0u64
+    for path in files {
+        match p.load_file(path) {
+            .Ok(added) => {
+                if (added) {
+                    loaded += 1u64
+                }
+            },
+            .Err(_) => (),
+        }
+    }
+    p.status_changed = true
+    p.actions_changed = true
+    loaded
+}
+
+fn WasmProvider.invoke_instance_export(
+    mut p: WasmProvider,
+    plugin_uuid: str,
+    export_id: i32,
+    payload_opt: Option<str>,
+    timeout_ms: u32,
+    poison_on_nonzero: bool,
+    on_http: |GuestHTTPRequest| -> GuestHTTPResponse,
+) -> Result<i32, str> needs { WasmSys } {
+    let .Some(inst) = p.instances.remove(plugin_uuid) else {
+        return .Err("wasmplugin: unknown plugin '${plugin_uuid}'")
+    }
+    if (inst.state != .Running) {
+        let name = inst.manifest.name.clone()
+        p.instances.insert(plugin_uuid.clone(), inst)
+        return .Err("wasmplugin: plugin '${name}' is not running")
+    }
+    let .Some(vm) = inst.vm else {
+        let name = inst.manifest.name.clone()
+        p.instances.insert(plugin_uuid.clone(), inst)
+        return .Err("wasmplugin: plugin '${name}' has no active VM")
+    }
+    if (!vm.has_export(export_id)) {
+        p.instances.insert(plugin_uuid.clone(), inst)
+        return .Ok(0)
+    }
+
+    let eff_hosts = p.effective_allowed_hosts(plugin_uuid, inst.allowed_hosts.view_of())
+    let inst_path = inst.path.clone()
+    let inst_uuid = inst.manifest.uuid.clone()
+
+    // Put instance back temporarily so host imports (`pc_set_timer`, `pc_register_actions`, etc.) can mutate it.
+    let saved_vm = vm
+    inst.vm = .None
+    p.instances.insert(plugin_uuid.clone(), inst)
+
+    let eff_timeout = if (timeout_ms > 0u32) { timeout_ms } else { DEFAULT_CALL_TIMEOUT_MS }
+    let call_res = match payload_opt {
+        .Some(payload_str) => {
+            let pb = std.bytes.of_str(payload_str)
+            saved_vm.call_with_bytes(export_id, pb.view_of(), eff_timeout) { hc =>
+                handle_host_import(mut p, saved_vm, inst_uuid, inst_path, eff_hosts.view_of(), hc, on_http)
+            }
+        },
+        .None => {
+            let r = saved_vm.run_export(export_id, 0u32, 0u32, eff_timeout) { hc =>
+                handle_host_import(mut p, saved_vm, inst_uuid, inst_path, eff_hosts.view_of(), hc, on_http)
+            }
+            let r_i32: Result<i32, str> = match r {
+                .Ok(v) => .Ok(v.to_i32()),
+                .Err(e) => .Err(e),
+            }
+            r_i32
+        },
+    }
+
+    let wasi_logs = saved_vm.drain_logs()
+    if (!wasi_logs.is_empty()) {
+        p.logs.push(inst_uuid, wasi_logs)
+    }
+
+    // Reclaim instance and store VM / error state.
+    if (p.instances.remove(plugin_uuid) is .Some(updated)) {
+        match call_res {
+            .Ok(rc) => {
+                updated.vm = .Some(saved_vm)
+                p.instances.insert(plugin_uuid.clone(), updated)
+                if (poison_on_nonzero && rc != 0) {
+                    return .Err("wasmplugin: call failed (code ${rc})")
+                }
+                .Ok(rc)
+            },
+            .Err(err_msg) => {
+                updated.state = .Error
+                updated.err_msg = err_msg.clone()
+                updated.timers.clear()
+                updated.ws_conns = Map.new()
+                if (saved_vm.is_poisoned()) {
+                    saved_vm.close()
+                    updated.vm = .None
+                } else {
+                    updated.vm = .Some(saved_vm)
+                }
+                p.logs.push(inst_uuid, "wasm plugin failed: ${err_msg}")
+                p.instances.insert(plugin_uuid.clone(), updated)
+                p.rebuild_catalog()
+                p.status_changed = true
+                .Err(err_msg)
+            },
+        }
+    } else {
+        saved_vm.close()
+        .Err("wasmplugin: instance disappeared during call")
+    }
+}
+
+/// Dispatch an `ActionEvent` to its owning Wasm module's `pc_handle_event` export.
+pub fn WasmProvider.dispatch_with_http(
+    mut p: WasmProvider,
+    ev: pc_plugin.ActionEvent,
+    on_http: |GuestHTTPRequest| -> GuestHTTPResponse,
+) -> Result<(), str> needs { WasmSys } {
+    let .Some(key) = p.action_to_plugin.lookup(ev.action_uuid) else {
+        return .Err("wasmplugin: unknown action '${ev.action_uuid}'")
+    }
+    let raw = std.json.encode(ev)
+    let rc = p.invoke_instance_export(key, EXP_HANDLE_EVENT, .Some(raw), p.opts.call_timeout_ms, false, on_http)?
+    if (rc != 0) {
+        return .Err("wasmplugin: action '${ev.action_uuid}' failed (code ${rc})")
+    }
+    .Ok(())
+}
+
+/// Dispatch an `ActionEvent` using the offline HTTP stub (or live wrapper below).
+pub fn WasmProvider.dispatch(mut p: WasmProvider, ev: pc_plugin.ActionEvent) -> Result<(), str> needs { WasmSys } {
+    p.dispatch_with_http(ev, offline_http_stub)
+}
+
+/// Invoke optional `pc_on_start()` export on a running plugin.
+pub fn WasmProvider.on_start_with_http(
+    mut p: WasmProvider,
+    plugin_uuid: str,
+    on_http: |GuestHTTPRequest| -> GuestHTTPResponse,
+) -> Result<(), str> needs { WasmSys } {
+    let rc = p.invoke_instance_export(plugin_uuid.trim(), EXP_ON_START, .None, p.opts.call_timeout_ms, false, on_http)?
+    if (rc != 0) {
+        p.logs.push(plugin_uuid.trim(), "pc_on_start returned code ${rc}")
+    }
+    .Ok(())
+}
+
+/// Return `(plugin_uuid, timer_id, context)` tuples for all due timers on running instances.
+/// First observation initializes `last_fired_ms = now_ms` so timers fire `interval_ms` later
+/// (after `pc_on_start()` performs the initial poll).
+pub fn WasmProvider.take_due_timers(mut p: WasmProvider, now_ms: u64) -> Vec<(str, str, str)> {
+    let due: Vec<(str, str, str)> = []
+    let uuids: Vec<str> = []
+    p.instances.for_each { uid, _ => uuids.push(uid.clone()) }
+    for uid in uuids {
+        let .Some(inst) = p.instances.remove(uid) else { continue }
+        if (inst.state == .Running && !inst.timers.timers.is_empty()) {
+            let tkeys: Vec<str> = []
+            inst.timers.timers.for_each { tk, _ => tkeys.push(tk.clone()) }
+            for tk in tkeys {
+                if (inst.timers.timers.remove(tk) is .Some(ent)) {
+                    let next_ent = ent
+                    if (next_ent.last_fired_ms == 0u64) {
+                        next_ent.last_fired_ms = if (now_ms == 0u64) { 1u64 } else { now_ms }
+                    } else if (now_ms >= next_ent.last_fired_ms + next_ent.interval_ms.to_u64()) {
+                        next_ent.last_fired_ms = now_ms
+                        due.push((uid.clone(), next_ent.timer_id.clone(), next_ent.context.clone()))
+                    }
+                    inst.timers.timers.insert(tk.clone(), next_ent)
+                }
+            }
+        }
+        p.instances.insert(uid.clone(), inst)
+    }
+    due
+}
+
+/// Invoke optional `pc_on_timer(ptr, len)` export for a fired timer.
+pub fn WasmProvider.tick_timer_with_http(
+    mut p: WasmProvider,
+    plugin_uuid: str,
+    timer_id: str,
+    slot_ctx: str,
+    on_http: |GuestHTTPRequest| -> GuestHTTPResponse,
+) -> Result<(), str> needs { WasmSys } {
+    let payload = std.json.encode(GuestTimerEvent {
+        timer_id: timer_id.clone(),
+        context: slot_ctx.clone(),
+    })
+    let _ = p.invoke_instance_export(plugin_uuid.trim(), EXP_ON_TIMER, .Some(payload), p.opts.call_timeout_ms, false, on_http)?
+    .Ok(())
+}
+
+/// Invoke optional `pc_on_global_settings(ptr, len)` export.
+pub fn WasmProvider.on_global_settings_changed_with_http(
+    mut p: WasmProvider,
+    plugin_uuid: str,
+    settings: Map<str, std.json.Value>,
+    on_http: |GuestHTTPRequest| -> GuestHTTPResponse,
+) -> Result<(), str> needs { WasmSys } {
+    let pid = plugin_uuid.trim()
+    p.global_settings.insert(pid.clone(), pc_deck.clone_json_map(settings))
+    let payload = std.json.encode(settings)
+    let _ = p.invoke_instance_export(pid, EXP_ON_GLOBAL_SETTINGS, .Some(payload), p.opts.call_timeout_ms, false, on_http)?
+    .Ok(())
+}
+
+/// Invoke optional `pc_on_config_action(ptr, len)` export with extended 20s timeout.
+/// Non-zero return codes report an error without poisoning or stopping the plugin.
+pub fn WasmProvider.on_config_action_with_http(
+    mut p: WasmProvider,
+    plugin_uuid: str,
+    action_key: str,
+    settings: Map<str, std.json.Value>,
+    on_http: |GuestHTTPRequest| -> GuestHTTPResponse,
+) -> Result<(), str> needs { WasmSys } {
+    let pid = plugin_uuid.trim()
+    let act = action_key.trim()
+    if (pid.is_empty()) {
+        return .Err("wasmplugin: plugin UUID cannot be empty")
+    }
+    if (act.is_empty()) {
+        return .Err("wasmplugin: config action key cannot be empty")
+    }
+    let payload = std.json.encode(GuestConfigActionEvent {
+        action: act.clone(),
+        settings: pc_deck.clone_json_map(settings),
+    })
+    let ext_timeout = if (p.opts.call_timeout_ms > (MAX_HTTP_TIMEOUT_MS.to_u32() + 5000u32)) {
+        p.opts.call_timeout_ms
+    } else {
+        MAX_HTTP_TIMEOUT_MS.to_u32() + 5000u32
+    }
+    let rc = p.invoke_instance_export(pid, EXP_ON_CONFIG_ACTION, .Some(payload), ext_timeout, false, on_http)?
+    if (rc != 0) {
+        return .Err("wasmplugin: config action '${act}' failed (code ${rc})")
+    }
+    .Ok(())
+}
+
+/// Invoke optional `pc_on_ws_event(ptr, len)` export.
+pub fn WasmProvider.on_ws_event_with_http(
+    mut p: WasmProvider,
+    plugin_uuid: str,
+    ev: GuestWSEvent,
+    on_http: |GuestHTTPRequest| -> GuestHTTPResponse,
+) -> Result<(), str> needs { WasmSys } {
+    let payload = std.json.encode(ev)
+    let _ = p.invoke_instance_export(plugin_uuid.trim(), EXP_ON_WS_EVENT, .Some(payload), p.opts.call_timeout_ms, false, on_http)?
+    .Ok(())
+}
+
+/// Return cached dynamic options matching `options_key` from the first enabled running plugin.
+pub fn WasmProvider.dynamic_options(p: WasmProvider, options_key: str) -> Vec<pc_plugin.SelectOption> {
+    let key = options_key.trim()
+    if (key.is_empty()) {
+        return []
+    }
+    let sorted_keys: Vec<str> = clone_str_vec(p.instances.keys_view())
+    sorted_keys.sort()
+    for pid in sorted_keys {
+        if (p.disabled.contains(pid)) {
+            continue
+        }
+        if (p.instances.get_view(pid) is .Some(inst_v)) {
+            if (inst_v.state != .Running) {
+                continue
+            }
+            let opts = inst_v.dynamic_options.get(key)
+            if (!opts.is_empty()) {
+                return opts
+            }
+        }
+    }
+    []
+}
+
+/// Enable or disable a plugin by UUID, unloading its VM when disabled while keeping manifest metadata.
+pub fn WasmProvider.set_plugin_enabled(mut p: WasmProvider, plugin_uuid: str, enabled: bool) -> Result<(), str> needs { WasmSys, std.sys.Fs } {
+    let pid = plugin_uuid.trim()
+    if (pid.is_empty()) {
+        return .Ok(())
+    }
+    if (!enabled) {
+        let _ = p.disabled.insert(pid.clone())
+        if (p.instances.remove(pid) is .Some(inst)) {
+            let had_dyn = inst.dynamic_options.has_any()
+            inst.timers.clear()
+            inst.ws_conns = Map.new()
+            inst.dynamic_options.clear()
+            if (inst.vm is .Some(vm_val)) {
+                let vm_owned = vm_val
+                vm_owned.close()
+                inst.vm = .None
+            }
+            inst.state = .Stopped
+            inst.err_msg = ""
+            p.instances.insert(pid, inst)
+            p.rebuild_catalog()
+            p.status_changed = true
+            if (had_dyn) {
+                p.dynamic_options_changed = true
+            }
+        }
+        return .Ok(())
+    }
+    let _ = p.disabled.remove(pid)
+    let .Some(existing) = p.instances.remove(pid) else {
+        return .Ok(())
+    }
+    if (existing.state == .Running) {
+        p.instances.insert(pid, existing)
+        return .Ok(())
+    }
+    let path = existing.path.clone()
+    let prev_manifest = existing.manifest
+    let prev_hosts = existing.allowed_hosts
+    let res = p.load_file(path)
+    if (res is .Err(e)) {
+        // Restore prior metadata on failure so Settings can still display/retry it.
+        if (p.instances.remove("err:${path}") is .Some(err_inst)) {
+            err_inst.key = pid.clone()
+            err_inst.manifest = prev_manifest
+            err_inst.allowed_hosts = prev_hosts
+            p.instances.insert(pid, err_inst)
+        }
+        p.rebuild_catalog()
+        p.status_changed = true
+        return .Err(e)
+    }
+    p.rebuild_catalog()
+    p.status_changed = true
+    p.actions_changed = true
+    .Ok(())
+}
+
+/// Consume and clear the `actions_changed` live-catalog-refresh flag (for `pc-app`).
+pub fn WasmProvider.take_actions_changed(mut p: WasmProvider) -> bool {
+    let v = p.actions_changed
+    p.actions_changed = false
+    v
+}
+
+/// Consume and clear the `status_changed` flag (for `pc-app`).
+pub fn WasmProvider.take_status_changed(mut p: WasmProvider) -> bool {
+    let v = p.status_changed
+    p.status_changed = false
+    v
+}
+
+/// Consume and clear the `dynamic_options_changed` flag (for `pc-app`).
+pub fn WasmProvider.take_dynamic_options_changed(mut p: WasmProvider) -> bool {
+    let v = p.dynamic_options_changed
+    p.dynamic_options_changed = false
+    v
+}
+
+/// Drain pending `pc_update_visual` patches queued during guest execution.
+pub fn WasmProvider.drain_visual_patches(mut p: WasmProvider) -> Vec<PendingVisualPatch> {
+    std.mem.take(mut p.pending_visuals)
+}
+
+/// Drain pending `pc_save_settings` updates queued during guest execution.
+pub fn WasmProvider.drain_slot_settings(mut p: WasmProvider) -> Vec<PendingSlotSettings> {
+    std.mem.take(mut p.pending_slot_settings)
+}
+
+/// Drain pending `pc_deck_nav` commands queued during guest execution.
+pub fn WasmProvider.drain_nav_commands(mut p: WasmProvider) -> Vec<PendingNavCommand> {
+    std.mem.take(mut p.pending_nav)
+}
+
+/// Drain pending `pc_ws_send` text frames queued during guest execution.
+pub fn WasmProvider.drain_ws_frames(mut p: WasmProvider) -> Vec<WsOutgoingFrame> {
+    std.mem.take(mut p.pending_ws_frames)
+}
+
+/// Drain buffered plugin log entries (up to 200 most recent).
+pub fn WasmProvider.drain_logs(mut p: WasmProvider) -> Vec<LogEntry> {
+    p.logs.drain()
+}

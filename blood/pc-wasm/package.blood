@@ -1,0 +1,40 @@
+Package {
+    name: "pc_wasm"
+    version: "0.2.1"
+    deps: [
+        Dep { name: "pc-deck", source: .Path { path: "../pc-deck" } }
+        Dep { name: "pc-plugin", source: .Path { path: "../pc-plugin" } }
+        Dep { name: "pc-tls", source: .Path { path: "../pc-tls" }, allow_ffi: true }
+    ]
+    ffi: Ffi {
+        symbols: [
+            "pc_wasm_load"
+            "pc_wasm_free"
+            "pc_wasm_has_export"
+            "pc_wasm_has_required_exports"
+            "pc_wasm_alloc"
+            "pc_wasm_guest_free"
+            "pc_wasm_mem_write"
+            "pc_wasm_mem_read"
+            "pc_wasm_mem_size"
+            "pc_wasm_set_deadline_ms"
+            "pc_wasm_set_fuel"
+            "pc_wasm_read_logs"
+            "pc_wasm_call_begin"
+            "pc_wasm_call_step"
+            "pc_wasm_call_host_reply"
+            "pc_wasm_is_poisoned"
+            "pc_wasm_last_error"
+        ]
+        linux: Link {
+            c_sources: ["wasm_vm.c"]
+            libs: ["m"]
+            c_flags: ["-O3", "-Wall", "-Wextra", "-std=c99"]
+        }
+        windows: Link {
+            c_sources: ["wasm_vm.c"]
+            libs: ["bcrypt"]
+            c_flags: ["-O3", "-Wall", "-Wextra", "-std=c99"]
+        }
+    }
+}

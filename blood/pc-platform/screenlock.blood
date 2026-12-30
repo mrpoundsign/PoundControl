@@ -1,0 +1,55 @@
+namespace pc_platform
+
+// Screen-lock state detection helpers and native ScreenLockSys wrapper.
+// Mirrors internal/screenlock/.
+
+@derive(Copy, Eq, Show)
+pub enum LockState {
+    Unlocked,
+    Locked,
+    Unsupported,
+}
+
+@derive(Copy, Eq, Show)
+pub enum LockEvent {
+    None,
+    Locked,
+    Unlocked,
+}
+
+pub fn parse_wts_session_flags(flags: u32) -> LockState {
+    if (flags == 0u32) {
+        .Locked
+    } else if (flags == 1u32) {
+        .Unlocked
+    } else {
+        .Unsupported
+    }
+}
+
+pub fn is_locked_desktop_name(name: str) -> bool {
+    let lower = ascii_lower_str(name.trim())
+    lower == "winlogon" || lower == "screen-saver"
+}
+
+pub fn query_screen_lock() -> LockState needs { ScreenLockSys } {
+    let r = ScreenLockSys.is_locked()
+    if (r == 1) {
+        .Locked
+    } else if (r == 0) {
+        .Unlocked
+    } else {
+        .Unsupported
+    }
+}
+
+pub fn poll_screen_lock_event() -> LockEvent needs { ScreenLockSys } {
+    let ev = ScreenLockSys.poll_event()
+    if (ev == 1) {
+        .Locked
+    } else if (ev == 2) {
+        .Unlocked
+    } else {
+        .None
+    }
+}

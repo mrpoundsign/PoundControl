@@ -1,0 +1,808 @@
+namespace pc_sdplugin
+
+// Pure-Blood HTML Property Inspector scraper converting Elgato standard HTML controls
+// and sdpi-components into declarative `pc_plugin.SettingField` descriptors.
+// Ported from pkg/sdplugin/htmlschema.go.
+
+struct HtmlNode {
+    pub is_text: bool,
+    pub tag: str,
+    pub text: str,
+    pub attrs: Vec<(str, str)>,
+    pub children: Vec<u64>,
+    pub parent: Option<u64>,
+}
+
+priv fn is_ws_byte(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+priv fn is_name_char(b: u8) -> bool {
+    (b >= 'a' && b <= 'z')
+        || (b >= 'A' && b <= 'Z')
+        || (b >= '0' && b <= '9')
+        || b == '-' || b == '_' || b == ':' || b == '.'
+}
+
+priv fn is_void_tag(tag: str) -> bool {
+    tag == "area" || tag == "base" || tag == "br" || tag == "col" || tag == "embed"
+        || tag == "hr" || tag == "img" || tag == "input" || tag == "link"
+        || tag == "meta" || tag == "param" || tag == "source" || tag == "track" || tag == "wbr"
+}
+
+priv fn is_raw_text_tag(tag: str) -> bool {
+    tag == "script" || tag == "style"
+}
+
+priv fn decode_html_entities(raw: str) -> str {
+    if (!raw.contains("&")) {
+        return raw.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let i: u64 = 0
+    while (i < raw.len()) {
+        let b = raw.byte(i)
+        if (b != '&') {
+            out.push_byte(b)
+            i += 1
+            continue
+        }
+        let semi: Option<u64> = .None
+        let limit = if (i + 12 < raw.len()) { i + 12 } else { raw.len() }
+        for j in (i + 1)..limit {
+            if (raw.byte(j) == ';') {
+                semi = .Some(j)
+                break
+            }
+        }
+        let .Some(end) = semi else {
+            out.push_byte(b)
+            i += 1
+            continue
+        }
+        let ent = raw[(i + 1)..end].clone()
+        let low = ascii_lower(ent)
+        if (low == "amp") {
+            out.push_byte('&')
+        } else if (low == "lt") {
+            out.push_byte('<')
+        } else if (low == "gt") {
+            out.push_byte('>')
+        } else if (low == "quot") {
+            out.push_byte('"')
+        } else if (low == "apos" || low == "#39" || low == "#x27") {
+            out.push_byte('\'')
+        } else if (low == "nbsp") {
+            out.push_byte(' ')
+        } else if (low.starts_with("#x") && low.len() > 2) {
+            let hex_s = low[2..low.len()].clone()
+            let code = std.num.parse_u64_radix(hex_s, 16) catch {
+                std.Overflow => 0,
+                std.Malformed => 0,
+            }
+            if (code > 0 && code < 128) {
+                out.push_byte(code.to_u8())
+            } else {
+                out.push_str("&$ent;")
+            }
+        } else if (low.starts_with("#") && low.len() > 1) {
+            let dec_s = low[1..low.len()].clone()
+            let code = std.num.parse_u64(dec_s) catch {
+                std.Overflow => 0,
+                std.Malformed => 0,
+            }
+            if (code > 0 && code < 128) {
+                out.push_byte(code.to_u8())
+            } else {
+                out.push_str("&$ent;")
+            }
+        } else {
+            out.push_str("&$ent;")
+        }
+        i = end + 1
+    }
+    out.to_str() catch { std.Malformed { .. } => raw.clone() }
+}
+
+priv fn parse_html_tree(src: str) -> Vec<HtmlNode> {
+    let nodes: Vec<HtmlNode> = []
+    nodes.push(HtmlNode {
+        is_text: false,
+        tag: "#root",
+        text: "",
+        attrs: [],
+        children: [],
+        parent: .None,
+    })
+    let stack: Vec<u64> = [0]
+    let i: u64 = 0
+    let n = src.len()
+
+    while (i < n) {
+        let b = src.byte(i)
+        if (b != '<') {
+            let start = i
+            while (i < n && src.byte(i) != '<') {
+                i += 1
+            }
+            let raw_txt = src[start..i].clone()
+            let decoded = decode_html_entities(raw_txt)
+            let parent_id = stack[stack.len() - 1]
+            let id = nodes.len()
+            nodes.push(HtmlNode {
+                is_text: true,
+                tag: "",
+                text: decoded,
+                attrs: [],
+                children: [],
+                parent: .Some(parent_id),
+            })
+            nodes[parent_id].children.push(id)
+            continue
+        }
+
+        // Comment <!-- ... -->
+        if (i + 3 < n && src.byte(i + 1) == '!' && src.byte(i + 2) == '-' && src.byte(i + 3) == '-') {
+            let end_idx = src.find_from("-->", i + 4) catch { NotFound => n }
+            i = if (end_idx < n) { end_idx + 3 } else { n }
+            continue
+        }
+        // Doctype / declaration <!...> or <?...>
+        if (i + 1 < n && (src.byte(i + 1) == '!' || src.byte(i + 1) == '?')) {
+            let gt = src.find_from(">", i + 2) catch { NotFound => n }
+            i = if (gt < n) { gt + 1 } else { n }
+            continue
+        }
+        // Closing tag </tag>
+        if (i + 1 < n && src.byte(i + 1) == '/') {
+            let start = i + 2
+            while (start < n && is_ws_byte(src.byte(start))) {
+                start += 1
+            }
+            let end = start
+            while (end < n && is_name_char(src.byte(end))) {
+                end += 1
+            }
+            let close_tag = ascii_lower(src[start..end].clone())
+            let gt = src.find_from(">", end) catch { NotFound => n }
+            i = if (gt < n) { gt + 1 } else { n }
+
+            // Pop matching tag from stack (never pop root 0).
+            let found_pos: Option<u64> = .None
+            let s_idx = stack.len()
+            while (s_idx > 1) {
+                s_idx -= 1
+                if (nodes[stack[s_idx]].tag == close_tag) {
+                    found_pos = .Some(s_idx)
+                    break
+                }
+            }
+            if (found_pos is .Some(pos)) {
+                while (stack.len() > pos) {
+                    let _ = stack.pop() catch { NotFound => 0 }
+                }
+            }
+            continue
+        }
+
+        // Opening tag <tag attr="val" ...>
+        let t_start = i + 1
+        if (t_start >= n || !is_name_char(src.byte(t_start))) {
+            i += 1
+            continue
+        }
+        let t_end = t_start
+        while (t_end < n && is_name_char(src.byte(t_end))) {
+            t_end += 1
+        }
+        let tag = ascii_lower(src[t_start..t_end].clone())
+        let j = t_end
+        let attrs: Vec<(str, str)> = []
+        let self_close = false
+
+        while (j < n) {
+            while (j < n && is_ws_byte(src.byte(j))) {
+                j += 1
+            }
+            if (j >= n) {
+                break
+            }
+            let ch = src.byte(j)
+            if (ch == '>') {
+                j += 1
+                break
+            }
+            if (ch == '/' && j + 1 < n && src.byte(j + 1) == '>') {
+                self_close = true
+                j += 2
+                break
+            }
+            let a_start = j
+            while (j < n && is_name_char(src.byte(j))) {
+                j += 1
+            }
+            if (j == a_start) {
+                j += 1
+                continue
+            }
+            let attr_name = ascii_lower(src[a_start..j].clone())
+            while (j < n && is_ws_byte(src.byte(j))) {
+                j += 1
+            }
+            let attr_val = ""
+            if (j < n && src.byte(j) == '=') {
+                j += 1
+                while (j < n && is_ws_byte(src.byte(j))) {
+                    j += 1
+                }
+                if (j < n && (src.byte(j) == '"' || src.byte(j) == '\'')) {
+                    let quote = src.byte(j)
+                    j += 1
+                    let v_start = j
+                    while (j < n && src.byte(j) != quote) {
+                        j += 1
+                    }
+                    attr_val = decode_html_entities(src[v_start..j].clone())
+                    if (j < n) {
+                        j += 1
+                    }
+                } else {
+                    let v_start = j
+                    while (j < n && !is_ws_byte(src.byte(j)) && src.byte(j) != '>') {
+                        j += 1
+                    }
+                    attr_val = decode_html_entities(src[v_start..j].clone())
+                }
+            }
+            attrs.push((attr_name, attr_val))
+        }
+        i = j
+
+        let parent_id = stack[stack.len() - 1]
+        // Implicitly close <option> when another <option> starts.
+        if (tag == "option" && nodes[parent_id].tag == "option" && stack.len() > 1) {
+            let _ = stack.pop() catch { NotFound => 0 }
+            parent_id = stack[stack.len() - 1]
+        }
+
+        let id = nodes.len()
+        let is_raw = is_raw_text_tag(tag)
+        nodes.push(HtmlNode {
+            is_text: false,
+            tag: tag.clone(),
+            text: "",
+            attrs,
+            children: [],
+            parent: .Some(parent_id),
+        })
+        nodes[parent_id].children.push(id)
+
+        if (is_raw && !self_close) {
+            let close_pat = "</$tag"
+            let low_rest = ascii_lower(src[i..n].clone())
+            let rel = low_rest.find(close_pat) catch { NotFound => low_rest.len() }
+            if (rel < low_rest.len()) {
+                let after = src.find_from(">", i + rel) catch { NotFound => n }
+                i = if (after < n) { after + 1 } else { n }
+            } else {
+                i = n
+            }
+            continue
+        }
+
+        if (!self_close && !is_void_tag(tag)) {
+            stack.push(id)
+        }
+    }
+    nodes
+}
+
+priv fn attr_val(nodes: Vec<HtmlNode>, id: u64, name: str) -> Option<str> {
+    let want = ascii_lower(name)
+    let attrs = nodes[id].attrs.view_of()
+    for i in 0..attrs.len() {
+        let (k, v) = attrs[i]
+        if (k == want) {
+            return .Some(v.clone())
+        }
+    }
+    .None
+}
+
+priv fn has_attr(nodes: Vec<HtmlNode>, id: u64, name: str) -> bool {
+    attr_val(nodes, id, name).is_some()
+}
+
+priv fn collapse_ws(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let in_ws = true
+    let pending_space = false
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if (is_ws_byte(b)) {
+            if (!in_ws) {
+                pending_space = true
+            }
+            in_ws = true
+        } else {
+            if (pending_space) {
+                out.push_byte(' ')
+                pending_space = false
+            }
+            out.push_byte(b)
+            in_ws = false
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => s.trim() }
+}
+
+priv fn collect_node_text(nodes: Vec<HtmlNode>, id: u64, mut buf: std.bytes.Bytes) {
+    if (nodes[id].is_text) {
+        buf.push_str(nodes[id].text)
+        return
+    }
+    let ch = nodes[id].children.view_of()
+    for i in 0..ch.len() {
+        collect_node_text(nodes, ch[i], mut buf)
+    }
+}
+
+priv fn node_text(nodes: Vec<HtmlNode>, id: u64) -> str {
+    let buf = std.bytes.Bytes.new()
+    collect_node_text(nodes, id, mut buf)
+    let raw = buf.to_str() catch { std.Malformed { .. } => return "" }
+    collapse_ws(raw)
+}
+
+priv fn first_direct_child_text(nodes: Vec<HtmlNode>, parent_id: u64, child_tag: str) -> str {
+    let want = ascii_lower(child_tag)
+    let ch = nodes[parent_id].children.view_of()
+    for i in 0..ch.len() {
+        let cid = ch[i]
+        if (!nodes[cid].is_text && nodes[cid].tag == want) {
+            let txt = node_text(nodes, cid)
+            if (!txt.is_empty()) {
+                return txt
+            }
+        }
+    }
+    ""
+}
+
+priv fn contains_class_token(cls: str, want: str) -> bool {
+    let lower_want = ascii_lower(want)
+    let norm = ascii_lower(cls).replace("\t", " ").replace("\n", " ").replace("\r", " ")
+    let parts = norm.split(" ")
+    for i in 0..parts.len() {
+        if (parts[i] == lower_want) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn contains_form_control(nodes: Vec<HtmlNode>, id: u64) -> bool {
+    let ch = nodes[id].children.view_of()
+    for i in 0..ch.len() {
+        let cid = ch[i]
+        if (nodes[cid].is_text) {
+            continue
+        }
+        let tag = nodes[cid].tag
+        if (tag.starts_with("sdpi-") || tag == "input" || tag == "select" || tag == "textarea") {
+            return true
+        }
+        if (contains_form_control(nodes, cid)) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn extract_sibling_heading(nodes: Vec<HtmlNode>, id: u64) -> str {
+    if (nodes[id].is_text) {
+        return ""
+    }
+    if (has_attr(nodes, id, "data-action")) {
+        return ""
+    }
+    if (contains_form_control(nodes, id)) {
+        return ""
+    }
+    let tag = nodes[id].tag
+    let is_heading = tag == "h1" || tag == "h2" || tag == "h3" || tag == "h4" || tag == "h5" || tag == "h6"
+    if (!is_heading) {
+        if (attr_val(nodes, id, "class") is .Some(cls)) {
+            if (contains_class_token(cls, "sdpi-heading") || contains_class_token(cls, "sdpi-item-heading")) {
+                is_heading = true
+            }
+        }
+    }
+    if (!is_heading) {
+        return ""
+    }
+    node_text(nodes, id)
+}
+
+priv fn find_label_in_container(nodes: Vec<HtmlNode>, container_id: u64, control_id: u64) -> str {
+    let ch = nodes[container_id].children.view_of()
+    for i in 0..ch.len() {
+        let cid = ch[i]
+        if (cid == control_id || nodes[cid].is_text) {
+            continue
+        }
+        if (nodes[cid].tag == "label") {
+            let txt = node_text(nodes, cid)
+            if (!txt.is_empty()) {
+                return txt
+            }
+        }
+        if (attr_val(nodes, cid, "class") is .Some(cls)) {
+            if (cls.contains("sdpi-item-label")) {
+                let txt = node_text(nodes, cid)
+                if (!txt.is_empty()) {
+                    return txt
+                }
+            }
+        }
+    }
+    ""
+}
+
+/// Convert snake_case, kebab-case, dot.case, or camelCase keys to Title Case labels.
+pub fn humanize_key(key: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(key.len() + 8)
+    let prev_upper = false
+    for i in 0..key.len() {
+        let b = key.byte(i)
+        if (b == '_' || b == '-' || b == '.') {
+            out.push_byte(' ')
+            prev_upper = false
+            continue
+        }
+        let is_upper = b >= 'A' && b <= 'Z'
+        if (i > 0 && is_upper && !prev_upper) {
+            out.push_byte(' ')
+        }
+        if (i == 0 && b >= 'a' && b <= 'z') {
+            out.push_byte(b - 32)
+        } else {
+            out.push_byte(b)
+        }
+        prev_upper = is_upper
+    }
+    let raw = out.to_str() catch { std.Malformed { .. } => key.clone() }
+    raw.trim()
+}
+
+priv fn infer_control_label(nodes: Vec<HtmlNode>, id: u64, key: str) -> str {
+    if (attr_val(nodes, id, "label") is .Some(lbl)) {
+        let t = lbl.trim()
+        if (!t.is_empty()) {
+            return t
+        }
+    }
+    if (attr_val(nodes, id, "aria-label") is .Some(al)) {
+        let t = al.trim()
+        if (!t.is_empty()) {
+            return t
+        }
+    }
+    let cur = nodes[id].parent
+    while (cur is .Some(pid)) {
+        if (pid == 0 || nodes[pid].is_text) {
+            break
+        }
+        let ptag = nodes[pid].tag
+        if (ptag == "sdpi-item") {
+            if (attr_val(nodes, pid, "label") is .Some(plbl)) {
+                let t = plbl.trim()
+                if (!t.is_empty()) {
+                    return t
+                }
+            }
+        }
+        let found = find_label_in_container(nodes, pid, id)
+        if (!found.is_empty()) {
+            return found
+        }
+        if (ptag == "body" || ptag == "form" || has_attr(nodes, pid, "data-action")) {
+            break
+        }
+        cur = nodes[pid].parent
+    }
+    humanize_key(key)
+}
+
+priv fn resolve_setting_key(nodes: Vec<HtmlNode>, id: u64, tag: str) -> Option<str> {
+    let supported = tag.starts_with("sdpi-") || tag == "input" || tag == "select" || tag == "textarea"
+    if (!supported) {
+        return .None
+    }
+    if (attr_val(nodes, id, "data-setting") is .Some(v)) {
+        let t = v.trim()
+        if (!t.is_empty()) {
+            return .Some(t)
+        }
+    }
+    if (attr_val(nodes, id, "setting") is .Some(v)) {
+        let t = v.trim()
+        if (!t.is_empty()) {
+            return .Some(t)
+        }
+    }
+    if (attr_val(nodes, id, "class") is .Some(cls)) {
+        if (cls.contains("sdpi-item-value")) {
+            if (attr_val(nodes, id, "id") is .Some(elem_id)) {
+                let t = elem_id.trim()
+                if (!t.is_empty()) {
+                    return .Some(t)
+                }
+            }
+            if (attr_val(nodes, id, "name") is .Some(elem_name)) {
+                let t = elem_name.trim()
+                if (!t.is_empty()) {
+                    return .Some(t)
+                }
+            }
+        }
+    }
+    if (attr_val(nodes, id, "name") is .Some(name_val)) {
+        let t = name_val.trim()
+        if (!t.is_empty()) {
+            return .Some(t)
+        }
+    }
+    .None
+}
+
+priv fn parse_numeric_json(raw: str) -> Option<std.json.Value> {
+    let s = raw.trim()
+    if (s.is_empty()) {
+        return .None
+    }
+    let is_int = try {
+        let _ = std.num.parse_i64(s)?
+        true
+    } catch {
+        std.Overflow => false,
+        std.Malformed => false,
+    }
+    if (is_int) {
+        return .Some(.Number { value: std.json.Number { text: s } })
+    }
+    let is_flt = try {
+        let _ = std.num.parse_f64(s)?
+        true
+    } catch {
+        std.Malformed => false,
+    }
+    if (is_flt) {
+        return .Some(.Number { value: std.json.Number { text: s } })
+    }
+    .None
+}
+
+priv fn collect_select_options(nodes: Vec<HtmlNode>, id: u64, mut opts: Vec<pc_plugin.SelectOption>, cur_def: str) -> str {
+    let def_val = cur_def.clone()
+    let ch = nodes[id].children.view_of()
+    for i in 0..ch.len() {
+        let cid = ch[i]
+        if (nodes[cid].is_text) {
+            continue
+        }
+        if (nodes[cid].tag == "option") {
+            let label = node_text(nodes, cid)
+            let val = match attr_val(nodes, cid, "value") {
+                .Some(v) => v.trim(),
+                .None => label.clone(),
+            }
+            let eff_label = if (label.is_empty()) { val.clone() } else { label }
+            if (!val.is_empty()) {
+                opts.push(pc_plugin.SelectOption { label: eff_label, value: val.clone() })
+                if (has_attr(nodes, cid, "selected") || def_val.is_empty()) {
+                    def_val = val.clone()
+                }
+            }
+        } else {
+            def_val = collect_select_options(nodes, cid, mut opts, def_val)
+        }
+    }
+    def_val
+}
+
+priv fn parse_control_node(
+    nodes: Vec<HtmlNode>,
+    id: u64,
+    target_action: str,
+    active_scope: str,
+    section: str,
+) -> Option<pc_plugin.SettingField> {
+    if (!active_scope.is_empty() && !target_action.is_empty() && ascii_lower(active_scope) != ascii_lower(target_action)) {
+        return .None
+    }
+    let tag = nodes[id].tag
+    let .Some(key) = resolve_setting_key(nodes, id, tag) else {
+        return .None
+    }
+    let label = infer_control_label(nodes, id, key)
+    let placeholder = match attr_val(nodes, id, "placeholder") {
+        .Some(ph) => ph.trim(),
+        .None => "",
+    }
+    let field = pc_plugin.new_setting_field(key, label, .Text)
+    field.section = section.clone()
+    field.placeholder = placeholder
+
+    if (tag == "sdpi-checkbox") {
+        field.field_type = .Bool
+        if (attr_val(nodes, id, "default") is .Some(def_s)) {
+            field.default_value = .Some(.Bool { value: ascii_lower(def_s.trim()) == "true" })
+        } else {
+            field.default_value = .Some(.Bool { value: has_attr(nodes, id, "checked") })
+        }
+        return .Some(field)
+    }
+    if (tag == "sdpi-password") {
+        field.field_type = .Password
+        return .Some(field)
+    }
+    if (tag == "sdpi-textarea") {
+        field.field_type = .Multiline
+        if (attr_val(nodes, id, "default") is .Some(def_s)) {
+            field.default_value = .Some(.Str { value: def_s })
+        }
+        return .Some(field)
+    }
+    if (tag == "sdpi-range") {
+        field.field_type = .Number
+        if (attr_val(nodes, id, "default") is .Some(def_s)) {
+            field.default_value = parse_numeric_json(def_s)
+        }
+        return .Some(field)
+    }
+    if (tag == "sdpi-color") {
+        field.field_type = .Color
+        if (attr_val(nodes, id, "default") is .Some(def_s)) {
+            field.default_value = .Some(.Str { value: def_s.trim() })
+        }
+        return .Some(field)
+    }
+    if (tag == "sdpi-select" || tag == "select") {
+        let opts: Vec<pc_plugin.SelectOption> = []
+        let def_opt = ""
+        def_opt = collect_select_options(nodes, id, mut opts, def_opt)
+        field.options = opts
+        if (attr_val(nodes, id, "default") is .Some(def_s) && !def_s.trim().is_empty()) {
+            field.default_value = .Some(.Str { value: def_s.trim() })
+        } else if (!def_opt.is_empty()) {
+            field.default_value = .Some(.Str { value: def_opt })
+        }
+        field.field_type = if (field.options.is_empty()) { .Text } else { .Select }
+        return .Some(field)
+    }
+    if (tag == "textarea") {
+        field.field_type = .Multiline
+        let txt = node_text(nodes, id)
+        if (!txt.is_empty()) {
+            field.default_value = .Some(.Str { value: txt })
+        }
+        return .Some(field)
+    }
+    if (tag == "sdpi-textfield") {
+        field.field_type = .Text
+        if (attr_val(nodes, id, "default") is .Some(def_s)) {
+            field.default_value = .Some(.Str { value: def_s })
+        }
+        return .Some(field)
+    }
+    if (tag == "input") {
+        let typ = match attr_val(nodes, id, "type") {
+            .Some(t) if !t.trim().is_empty() => ascii_lower(t.trim()),
+            _ => "text",
+        }
+        if (typ == "hidden" || typ == "button" || typ == "submit" || typ == "reset" || typ == "file") {
+            return .None
+        }
+        if (typ == "checkbox") {
+            field.field_type = .Bool
+            field.default_value = .Some(.Bool { value: has_attr(nodes, id, "checked") })
+        } else if (typ == "password") {
+            field.field_type = .Password
+        } else if (typ == "number" || typ == "range") {
+            field.field_type = .Number
+            if (attr_val(nodes, id, "value") is .Some(v)) {
+                field.default_value = parse_numeric_json(v)
+            }
+        } else if (typ == "color") {
+            field.field_type = .Color
+            if (attr_val(nodes, id, "value") is .Some(v) && !v.trim().is_empty()) {
+                field.default_value = .Some(.Str { value: v.trim() })
+            }
+        } else {
+            field.field_type = .Text
+            if (attr_val(nodes, id, "value") is .Some(v) && !v.trim().is_empty()) {
+                field.default_value = .Some(.Str { value: v })
+            }
+        }
+        return .Some(field)
+    }
+    .None
+}
+
+priv fn walk_html_node(
+    nodes: Vec<HtmlNode>,
+    id: u64,
+    target_action: str,
+    active_scope: str,
+    section: str,
+    mut fields: Vec<pc_plugin.SettingField>,
+    mut seen: Set<str>,
+) {
+    let cur_scope = active_scope.clone()
+    let cur_section = section.clone()
+
+    if (!nodes[id].is_text) {
+        if (has_attr(nodes, id, "global")) {
+            return
+        }
+        if (attr_val(nodes, id, "data-action") is .Some(sc)) {
+            cur_scope = sc.trim()
+            cur_section = ""
+        }
+        if (attr_val(nodes, id, "data-section") is .Some(sec)) {
+            let trimmed = sec.trim()
+            if (!trimmed.is_empty()) {
+                cur_section = trimmed
+            }
+        }
+        let tag = nodes[id].tag
+        if (tag == "details") {
+            let hdr = first_direct_child_text(nodes, id, "summary")
+            if (!hdr.is_empty()) {
+                cur_section = hdr
+            }
+        } else if (tag == "fieldset") {
+            let hdr = first_direct_child_text(nodes, id, "legend")
+            if (!hdr.is_empty()) {
+                cur_section = hdr
+            }
+        }
+        if (parse_control_node(nodes, id, target_action, cur_scope, cur_section) is .Some(field)) {
+            if (!seen.contains(field.key)) {
+                let _ = seen.insert(field.key.clone())
+                fields.push(field)
+            }
+        }
+    }
+
+    let running_section = cur_section
+    let ch = nodes[id].children.view_of()
+    for i in 0..ch.len() {
+        let cid = ch[i]
+        if (!nodes[cid].is_text) {
+            if (has_attr(nodes, cid, "global")) {
+                continue
+            }
+            let hdr = extract_sibling_heading(nodes, cid)
+            if (!hdr.is_empty()) {
+                running_section = hdr
+                continue
+            }
+        }
+        walk_html_node(nodes, cid, target_action, cur_scope, running_section, mut fields, mut seen)
+    }
+}
+
+/// Parse an Elgato Stream Deck HTML Property Inspector document and extract
+/// declarative `pc_plugin.SettingField` entries for `action_uuid`.
+pub fn extract_html_schema(html_text: str, action_uuid: str) -> Vec<pc_plugin.SettingField> {
+    if (html_text.trim().is_empty()) {
+        return []
+    }
+    let nodes = parse_html_tree(html_text)
+    let fields: Vec<pc_plugin.SettingField> = []
+    let seen: Set<str> = Set.new()
+    walk_html_node(nodes, 0, action_uuid, "", "", mut fields, mut seen)
+    fields
+}

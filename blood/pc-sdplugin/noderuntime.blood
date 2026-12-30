@@ -1,0 +1,291 @@
+namespace pc_sdplugin
+
+// Node.js runtime discovery, version parsing & gating, and managed LTS download URL builder.
+// Ported from pkg/sdplugin/noderuntime.go.
+
+pub const DEFAULT_MANAGED_NODE_VERSION: str = "v22.14.0"
+pub const DEFAULT_NODE_DIST_BASE_URL: str = "https://nodejs.org/dist"
+
+/// Discovered or managed Node.js runtime status.
+@derive(std.Eq, std.Show, std.Json)
+pub struct NodeRuntimeInfo {
+    pub found: bool = false,
+    pub usable: bool = false,
+    @std.Json(omit_empty)
+    pub path: str = "",
+    @std.Json(omit_empty)
+    pub version: str = "",
+    pub major: i64 = 0,
+    @std.Json(omit_empty)
+    pub source: str = "", // "custom", "managed", "path", "elgato"
+    @std.Json(omit_empty)
+    pub error: str = "",
+}
+
+/// Platform-specific Node.js LTS archive download descriptor.
+@derive(std.Eq, std.Show)
+pub struct NodeArchiveSpec {
+    pub archive_name: str,
+    pub inner_path: str,
+    pub dest_rel: str,
+    pub is_zip: bool,
+    pub download_url: str,
+    pub shasums_url: str,
+}
+
+/// Parse `node -v` output (e.g. `"v22.14.0\n"`, `"20.11.1"`) into `("v22.14.0", 22)`.
+pub fn parse_node_version(raw: str) -> Option<(str, i64)> {
+    let trimmed = raw.trim()
+    if (trimmed.is_empty()) {
+        return .None
+    }
+    let first_line = try {
+        let pos = trimmed.find("\n")?
+        trimmed[0..pos].trim()
+    } catch {
+        NotFound => trimmed
+    }
+    let token = try {
+        let pos = first_line.find(" ")?
+        first_line[0..pos].trim()
+    } catch {
+        NotFound => first_line
+    }
+    let clean = trim_prefix(trim_prefix(token, "v"), "V")
+    if (clean.is_empty()) {
+        return .None
+    }
+    let major_str = try {
+        let pos = clean.find(".")?
+        clean[0..pos].clone()
+    } catch {
+        NotFound => clean.clone()
+    }
+    let major = std.num.parse_i64(major_str) catch {
+        std.Overflow => return .None,
+        std.Malformed => return .None,
+    }
+    if (major <= 0) {
+        return .None
+    }
+    .Some(("v$clean", major))
+}
+
+/// Build the official nodejs.org archive spec & download URLs for `(version, os_name, arch_name)`.
+pub fn node_archive_spec(
+    version: str,
+    os_name: str,
+    arch_name: str,
+) -> NodeArchiveSpec fails { SDPluginError } {
+    let ver = if (version.trim().is_empty()) {
+        DEFAULT_MANAGED_NODE_VERSION
+    } else if (version.trim().starts_with("v")) {
+        version.trim()
+    } else {
+        "v${version.trim()}"
+    }
+    let arch = ascii_lower(arch_name)
+    let arch_token = if (arch == "amd64" || arch == "x86_64") {
+        "x64"
+    } else if (arch == "arm64" || arch == "aarch64") {
+        "arm64"
+    } else {
+        fail .UnsupportedPlatform { detail: "unsupported CPU architecture for Node.js download: $arch_name" }
+    }
+
+    let base_url = "$DEFAULT_NODE_DIST_BASE_URL/$ver"
+    let shasums_url = "$base_url/SHASUMS256.txt"
+    let os = ascii_lower(os_name)
+
+    if (os == "windows") {
+        let base = "node-$ver-win-$arch_token"
+        let archive_name = "$base.zip"
+        return NodeArchiveSpec {
+            archive_name: archive_name.clone(),
+            inner_path: "$base/node.exe",
+            dest_rel: "node.exe",
+            is_zip: true,
+            download_url: "$base_url/$archive_name",
+            shasums_url,
+        }
+    }
+    if (os == "linux") {
+        let base = "node-$ver-linux-$arch_token"
+        let archive_name = "$base.tar.gz"
+        return NodeArchiveSpec {
+            archive_name: archive_name.clone(),
+            inner_path: "$base/bin/node",
+            dest_rel: "bin/node",
+            is_zip: false,
+            download_url: "$base_url/$archive_name",
+            shasums_url,
+        }
+    }
+    if (os == "darwin" || os == "macos") {
+        let base = "node-$ver-darwin-$arch_token"
+        let archive_name = "$base.tar.gz"
+        return NodeArchiveSpec {
+            archive_name: archive_name.clone(),
+            inner_path: "$base/bin/node",
+            dest_rel: "bin/node",
+            is_zip: false,
+            download_url: "$base_url/$archive_name",
+            shasums_url,
+        }
+    }
+    fail .UnsupportedPlatform { detail: "unsupported OS for Node.js download: $os_name" }
+}
+
+/// Return the managed Node.js executable path under `managed_dir`.
+pub fn managed_binary_path(managed_dir: str, os_name: str) -> str {
+    let dir = managed_dir.trim()
+    if (dir.is_empty()) {
+        return ""
+    }
+    if (ascii_lower(os_name) == "windows") {
+        return join_path(dir, "node.exe")
+    }
+    join_path(dir, "bin/node")
+}
+
+/// Return known Elgato-bundled Node.js paths for `os_name`.
+pub fn default_elgato_node_paths(os_name: str, program_files: str) -> Vec<str> {
+    let os = ascii_lower(os_name)
+    if (os == "windows") {
+        let out: Vec<str> = []
+        let pf = program_files.trim()
+        if (!pf.is_empty()) {
+            out.push(join_path(pf, "Elgato/StreamDeck/nodejs/node.exe"))
+        }
+        let fallback = "C:/Program Files/Elgato/StreamDeck/nodejs/node.exe"
+        if (!out.contains(fallback)) {
+            out.push(fallback)
+        }
+        return out
+    }
+    if (os == "darwin" || os == "macos") {
+        return ["/Applications/Elgato Stream Deck.app/Contents/Resources/nodejs/bin/node"]
+    }
+    []
+}
+
+/// Build candidate `(source, path)` entries in precedence order:
+/// custom -> managed -> PATH -> Elgato bundled.
+pub fn node_runtime_candidates(
+    custom_path: str,
+    managed_dir: str,
+    path_candidates: [str],
+    elgato_paths: [str],
+    os_name: str,
+) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let cp = custom_path.trim()
+    if (!cp.is_empty()) {
+        out.push(("custom", cp))
+    }
+    let managed = managed_binary_path(managed_dir, os_name)
+    if (!managed.is_empty()) {
+        out.push(("managed", managed))
+    }
+    for i in 0..path_candidates.len() {
+        let p = path_candidates[i].trim()
+        if (!p.is_empty()) {
+            out.push(("path", p))
+        }
+    }
+    for i in 0..elgato_paths.len() {
+        let ep = elgato_paths[i].trim()
+        if (!ep.is_empty()) {
+            out.push(("elgato", ep))
+        }
+    }
+    out
+}
+
+/// Resolve a usable Node.js executable meeting `min_major` (default 20).
+/// Uses `std.sys.Fs` for existence checks and an injected `probe_version(path) -> Option<str>`
+/// callback so unit tests never spawn subprocesses.
+pub fn resolve_node_runtime(
+    custom_path: str,
+    managed_dir: str,
+    path_candidates: [str],
+    elgato_paths: [str],
+    min_major: i64,
+    os_name: str,
+    probe_version: (str) -> Option<str>,
+) -> NodeRuntimeInfo needs { std.sys.Fs } {
+    let req_major = if (min_major <= 0) { DEFAULT_MIN_NODE_MAJOR } else { min_major }
+    let candidates = node_runtime_candidates(custom_path, managed_dir, path_candidates, elgato_paths, os_name)
+    let too_old: Option<NodeRuntimeInfo> = .None
+
+    for i in 0..candidates.len() {
+        let (source, path) = candidates[i]
+        let src_owned = source.clone()
+        let path_owned = path.clone()
+        if (!fs_exists(path_owned)) {
+            continue
+        }
+        let .Some(raw_ver) = probe_version(path_owned) else {
+            continue
+        }
+        let .Some((ver, major)) = parse_node_version(raw_ver) else {
+            continue
+        }
+        if (major >= req_major) {
+            return NodeRuntimeInfo {
+                found: true,
+                usable: true,
+                path: path_owned,
+                version: ver,
+                major,
+                source: src_owned,
+                error: "",
+            }
+        }
+        if (too_old.is_none()) {
+            too_old = .Some(NodeRuntimeInfo {
+                found: true,
+                usable: false,
+                path: path_owned.clone(),
+                version: ver.clone(),
+                major,
+                source: src_owned,
+                error: "Node.js $ver at $path_owned is older than required v$req_major",
+            })
+        }
+    }
+
+    match too_old {
+        .Some(old) => old,
+        .None => NodeRuntimeInfo {
+            found: false,
+            usable: false,
+            path: "",
+            version: "",
+            major: 0,
+            source: "",
+            error: "Node.js >= v$req_major runtime not found",
+        },
+    }
+}
+
+/// Extract the SHA-256 hex digest for `archive_name` from a Node.js `SHASUMS256.txt` body.
+pub fn parse_node_shasums(shasums_text: str, archive_name: str) -> Option<str> {
+    let lines = shasums_text.lines()
+    for i in 0..lines.len() {
+        let line = lines[i].trim()
+        if (line.is_empty()) {
+            continue
+        }
+        let sp = line.find(" ") catch { NotFound => continue }
+        let hash = ascii_lower(line[0..sp].trim())
+        let rest = line[(sp + 1)..line.len()].trim()
+        if (rest.starts_with("*")) {
+            rest = rest[1..rest.len()].trim()
+        }
+        if (hash.len() == 64 && rest == archive_name) {
+            return .Some(hash)
+        }
+    }
+    .None
+}

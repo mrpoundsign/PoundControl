@@ -1,0 +1,494 @@
+namespace pc_webdeck
+
+// Pure-Blood Edwards25519 group & scalar arithmetic for RFC 9382 SPAKE2 pairing.
+// Matches Go `filippo.io/edwards25519` and browser `static/crypto.js` wire-for-wire.
+//
+// Field elements use 16 signed 64-bit limbs (radix 2^16, TweetNaCl-style) so every
+// multiplication intermediate fits comfortably in i64 with zero heap allocations.
+
+/// Error returned by Edwards25519 decoding and curve checks.
+@derive(std.Eq, std.Show)
+pub struct EdwardsError {
+    pub message: str
+}
+
+priv fn ed_err(msg: str) -> EdwardsError {
+    EdwardsError { message: msg.clone() }
+}
+
+/// Field element in GF(2^255 - 19), 16 signed limbs (TweetNaCl layout).
+@derive(Copy)
+struct Gf {
+    pub l: [i64; 16],
+}
+
+fn gf_zero() -> Gf {
+    Gf { l: [0i64; 16] }
+}
+
+fn gf_one() -> Gf {
+    let a: [i64; 16] = [0i64; 16]
+    a[0] = 1i64
+    Gf { l: a }
+}
+
+fn gf_from_bytes(b: [u8; 32]) -> Gf {
+    let o: [i64; 16] = [0i64; 16]
+    for i in 0..16u64 {
+        o[i] = b[2 * i].to_i64() + (b[2 * i + 1].to_i64() << 8)
+    }
+    o[15] = o[15] & 0x7fffi64
+    Gf { l: o }
+}
+
+fn gf_carry(mut o: Gf) -> Gf {
+    for i in 0..16u64 {
+        o.l[i] = o.l[i] + 65536i64
+        let c = o.l[i] >> 16
+        if (i < 15u64) {
+            o.l[i + 1] = o.l[i + 1] + c - 1i64
+        } else {
+            o.l[0] = o.l[0] + 38i64 * (c - 1i64)
+        }
+        o.l[i] = o.l[i] - (c << 16)
+    }
+    o
+}
+
+fn gf_sel25519(p: Gf, q: Gf, bit: i64) -> (Gf, Gf) {
+    let c = ~(bit - 1i64)
+    let op: [i64; 16] = [0i64; 16]
+    let oq: [i64; 16] = [0i64; 16]
+    for i in 0..16u64 {
+        let t = c & (p.l[i] ^ q.l[i])
+        op[i] = p.l[i] ^ t
+        oq[i] = q.l[i] ^ t
+    }
+    (Gf { l: op }, Gf { l: oq })
+}
+
+fn gf_add(a: Gf, b: Gf) -> Gf {
+    let o: [i64; 16] = [0i64; 16]
+    for i in 0..16u64 {
+        o[i] = a.l[i] + b.l[i]
+    }
+    Gf { l: o }
+}
+
+fn gf_sub(a: Gf, b: Gf) -> Gf {
+    let o: [i64; 16] = [0i64; 16]
+    for i in 0..16u64 {
+        o[i] = a.l[i] - b.l[i]
+    }
+    Gf { l: o }
+}
+
+fn gf_mul(a: Gf, b: Gf) -> Gf {
+    let t: [i64; 31] = [0i64; 31]
+    for i in 0..16u64 {
+        for j in 0..16u64 {
+            t[i + j] = t[i + j] + a.l[i] * b.l[j]
+        }
+    }
+    for i in 0..15u64 {
+        t[i] = t[i] + 38i64 * t[i + 16]
+    }
+    let o: [i64; 16] = [0i64; 16]
+    for i in 0..16u64 {
+        o[i] = t[i]
+    }
+    let g_in = Gf { l: o }
+    let r = gf_carry(mut g_in)
+    gf_carry(mut r)
+}
+
+fn gf_sq(a: Gf) -> Gf {
+    gf_mul(a, a)
+}
+
+fn gf_to_bytes(n: Gf) -> [u8; 32] {
+    let n_cp = Gf { l: n.l }
+    let t = gf_carry(mut n_cp)
+    t = gf_carry(mut t)
+    t = gf_carry(mut t)
+    let m: [i64; 16] = [0i64; 16]
+    for _ in 0..2u64 {
+        m[0] = t.l[0] - 0xffedi64
+        for i in 1..15u64 {
+            m[i] = t.l[i] - 0xffffi64 - ((m[i - 1] >> 16) & 1i64)
+            m[i - 1] = m[i - 1] & 0xffffi64
+        }
+        m[15] = t.l[15] - 0x7fffi64 - ((m[14] >> 16) & 1i64)
+        let b = (m[15] >> 16) & 1i64
+        m[14] = m[14] & 0xffffi64
+        let (nt, _) = gf_sel25519(t, Gf { l: m }, 1i64 - b)
+        t = nt
+    }
+    let o: [u8; 32] = [0u8; 32]
+    for i in 0..16u64 {
+        o[2 * i] = (t.l[i] & 0xffi64).to_u8()
+        o[2 * i + 1] = ((t.l[i] >> 8) & 0xffi64).to_u8()
+    }
+    o
+}
+
+fn gf_eq(a: Gf, b: Gf) -> bool {
+    let ab = gf_to_bytes(a)
+    let bb = gf_to_bytes(b)
+    std.crypto.ct_eq(ab, bb)
+}
+
+fn gf_is_zero(a: Gf) -> bool {
+    let z: [u8; 32] = [0u8; 32]
+    std.crypto.ct_eq(gf_to_bytes(a), z)
+}
+
+fn gf_par25519(a: Gf) -> u8 {
+    let d = gf_to_bytes(a)
+    d[0] & 1u8
+}
+
+fn gf_inv(i: Gf) -> Gf {
+    let c = i
+    let a = 253i64
+    while (a >= 0i64) {
+        c = gf_sq(c)
+        if (a != 2i64 && a != 4i64) {
+            c = gf_mul(c, i)
+        }
+        a -= 1i64
+    }
+    c
+}
+
+fn gf_pow2523(i: Gf) -> Gf {
+    let c = i
+    let a = 250i64
+    while (a >= 0i64) {
+        c = gf_sq(c)
+        if (a != 1i64) {
+            c = gf_mul(c, i)
+        }
+        a -= 1i64
+    }
+    c
+}
+
+fn gf_const_d() -> Gf {
+    // -121665/121666 mod (2^255 - 19)
+    Gf {
+        l: [
+            0x78a3i64, 0x1359i64, 0x4dcai64, 0x75ebi64,
+            0xd8abi64, 0x4141i64, 0x0a4di64, 0x0070i64,
+            0xe898i64, 0x7779i64, 0x4079i64, 0x8cc7i64,
+            0xfe73i64, 0x2b6fi64, 0x6ceei64, 0x5203i64,
+        ],
+    }
+}
+
+fn gf_const_d2() -> Gf {
+    // 2 * D mod (2^255 - 19)
+    Gf {
+        l: [
+            0xf159i64, 0x26b2i64, 0x9b94i64, 0xebd6i64,
+            0xb156i64, 0x8283i64, 0x149ai64, 0x00e0i64,
+            0xd130i64, 0xeef3i64, 0x80f2i64, 0x198ei64,
+            0xfce7i64, 0x56dfi64, 0xd9dci64, 0x2406i64,
+        ],
+    }
+}
+
+fn gf_const_i() -> Gf {
+    // sqrt(-1) mod (2^255 - 19)
+    Gf {
+        l: [
+            0xa0b0i64, 0x4a0ei64, 0x1b27i64, 0xc4eei64,
+            0xe478i64, 0xad2fi64, 0x1806i64, 0x2f43i64,
+            0xd7a7i64, 0x3dfbi64, 0x0099i64, 0x2b4di64,
+            0xdf0bi64, 0x4fc1i64, 0x2480i64, 0x2b83i64,
+        ],
+    }
+}
+
+fn gf_const_base_x() -> Gf {
+    Gf {
+        l: [
+            0xd51ai64, 0x8f25i64, 0x2d60i64, 0xc956i64,
+            0xa7b2i64, 0x9525i64, 0xc760i64, 0x692ci64,
+            0xdc5ci64, 0xfdd6i64, 0xe231i64, 0xc0a4i64,
+            0x53fei64, 0xcd6ei64, 0x36d3i64, 0x2169i64,
+        ],
+    }
+}
+
+fn gf_const_base_y() -> Gf {
+    Gf {
+        l: [
+            0x6658i64, 0x6666i64, 0x6666i64, 0x6666i64,
+            0x6666i64, 0x6666i64, 0x6666i64, 0x6666i64,
+            0x6666i64, 0x6666i64, 0x6666i64, 0x6666i64,
+            0x6666i64, 0x6666i64, 0x6666i64, 0x6666i64,
+        ],
+    }
+}
+
+/// Extended twisted Edwards point (X : Y : Z : T) with X*Y = Z*T.
+@derive(Copy)
+pub struct EdPoint {
+    x: Gf,
+    y: Gf,
+    z: Gf,
+    t: Gf,
+}
+
+/// Identity element (0, 1) of Edwards25519.
+pub fn ed_identity() -> EdPoint {
+    EdPoint {
+        x: gf_zero(),
+        y: gf_one(),
+        z: gf_one(),
+        t: gf_zero(),
+    }
+}
+
+/// Standard base point G of Edwards25519.
+pub fn ed_base_point() -> EdPoint {
+    let bx = gf_const_base_x()
+    let by = gf_const_base_y()
+    EdPoint {
+        x: bx,
+        y: by,
+        z: gf_one(),
+        t: gf_mul(bx, by),
+    }
+}
+
+/// Add two extended Edwards25519 points (complete addition law).
+pub fn ed_add(p: EdPoint, q: EdPoint) -> EdPoint {
+    let a = gf_mul(gf_sub(p.y, p.x), gf_sub(q.y, q.x))
+    let b = gf_mul(gf_add(p.y, p.x), gf_add(q.y, q.x))
+    let c = gf_mul(gf_mul(p.t, q.t), gf_const_d2())
+    let d = gf_mul(gf_add(p.z, p.z), q.z)
+    let e = gf_sub(b, a)
+    let f = gf_sub(d, c)
+    let g = gf_add(d, c)
+    let h = gf_add(b, a)
+    EdPoint {
+        x: gf_mul(e, f),
+        y: gf_mul(g, h),
+        z: gf_mul(f, g),
+        t: gf_mul(e, h),
+    }
+}
+
+/// Negate an Edwards25519 point: -(x, y) = (-x, y).
+pub fn ed_neg(p: EdPoint) -> EdPoint {
+    EdPoint {
+        x: gf_sub(gf_zero(), p.x),
+        y: p.y,
+        z: p.z,
+        t: gf_sub(gf_zero(), p.t),
+    }
+}
+
+/// Subtract two Edwards25519 points: p - q.
+pub fn ed_sub(p: EdPoint, q: EdPoint) -> EdPoint {
+    ed_add(p, ed_neg(q))
+}
+
+/// Double an Edwards25519 point.
+pub fn ed_double(p: EdPoint) -> EdPoint {
+    ed_add(p, p)
+}
+
+/// Multiply point by cofactor h = 8.
+pub fn ed_mult_by_cofactor(p: EdPoint) -> EdPoint {
+    ed_double(ed_double(ed_double(p)))
+}
+
+/// Constant-time conditional swap of two points based on bit (0 or 1).
+fn ed_cswap(p: EdPoint, q: EdPoint, bit: i64) -> (EdPoint, EdPoint) {
+    let (x0, x1) = gf_sel25519(p.x, q.x, bit)
+    let (y0, y1) = gf_sel25519(p.y, q.y, bit)
+    let (z0, z1) = gf_sel25519(p.z, q.z, bit)
+    let (t0, t1) = gf_sel25519(p.t, q.t, bit)
+    (
+        EdPoint { x: x0, y: y0, z: z0, t: t0 },
+        EdPoint { x: x1, y: y1, z: z1, t: t1 },
+    )
+}
+
+/// Projective point equality check.
+pub fn ed_equal(p: EdPoint, q: EdPoint) -> bool {
+    let x_eq = gf_eq(gf_mul(p.x, q.z), gf_mul(q.x, p.z))
+    let y_eq = gf_eq(gf_mul(p.y, q.z), gf_mul(q.y, p.z))
+    x_eq && y_eq
+}
+
+/// Report whether `p` is the identity point (0, 1).
+pub fn ed_is_identity(p: EdPoint) -> bool {
+    ed_equal(p, ed_identity())
+}
+
+/// Encode an Edwards25519 point to its canonical 32-byte little-endian form.
+pub fn ed_encode(p: EdPoint) -> [u8; 32] {
+    let zi = gf_inv(p.z)
+    let tx = gf_mul(p.x, zi)
+    let ty = gf_mul(p.y, zi)
+    let out = gf_to_bytes(ty)
+    out[31] = out[31] ^ (gf_par25519(tx) << 7)
+    out
+}
+
+/// Strictly decode a canonical 32-byte Edwards25519 point (rejects non-canonical y and off-curve points).
+pub fn ed_decode(bytes: [u8]) -> EdPoint fails { EdwardsError } {
+    if (bytes.len() != 32u64) {
+        fail ed_err("invalid Edwards25519 point length")
+    }
+    let raw: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 {
+        raw[i] = bytes[i]
+    }
+    let sign = raw[31] >> 7
+    let y = gf_from_bytes(raw)
+    // Reject non-canonical y >= 2^255 - 19 by re-encoding and checking equality.
+    let y_canon = gf_to_bytes(y)
+    let masked_raw: [u8; 32] = raw
+    masked_raw[31] = masked_raw[31] & 0x7fu8
+    if (!std.crypto.ct_eq(y_canon, masked_raw)) {
+        fail ed_err("non-canonical Edwards25519 y coordinate")
+    }
+    let y2 = gf_sq(y)
+    let num = gf_sub(y2, gf_one())
+    let den = gf_add(gf_mul(y2, gf_const_d()), gf_one())
+    let den2 = gf_sq(den)
+    let den4 = gf_sq(den2)
+    let den7 = gf_mul(gf_mul(den4, den2), den)
+    let x = gf_mul(gf_mul(num, gf_mul(den2, den)), gf_pow2523(gf_mul(num, den7)))
+    let chk = gf_mul(gf_sq(x), den)
+    if (!gf_eq(chk, num)) {
+        if (gf_eq(chk, gf_sub(gf_zero(), num))) {
+            x = gf_mul(x, gf_const_i())
+        } else {
+            fail ed_err("point not on Edwards25519 curve")
+        }
+    }
+    if (gf_is_zero(x) && sign == 1u8) {
+        fail ed_err("invalid negative zero x coordinate")
+    }
+    if (gf_par25519(x) != sign) {
+        x = gf_sub(gf_zero(), x)
+    }
+    EdPoint {
+        x,
+        y,
+        z: gf_one(),
+        t: gf_mul(x, y),
+    }
+}
+
+/// Scalar modulo the prime subgroup order L = 2^252 + 27742317777372353535851937790883648493.
+@derive(Copy)
+pub struct EdScalar {
+    pub bytes: [u8; 32],
+}
+
+/// Group order L in little-endian bytes.
+fn ed_order_l() -> [i64; 32] {
+    [
+        0xedi64, 0xd3i64, 0xf5i64, 0x5ci64, 0x1ai64, 0x63i64, 0x12i64, 0x58i64,
+        0xd6i64, 0x9ci64, 0xf7i64, 0xa2i64, 0xdei64, 0xf9i64, 0xdei64, 0x14i64,
+        0x00i64, 0x00i64, 0x00i64, 0x00i64, 0x00i64, 0x00i64, 0x00i64, 0x00i64,
+        0x00i64, 0x00i64, 0x00i64, 0x00i64, 0x00i64, 0x00i64, 0x00i64, 0x10i64,
+    ]
+}
+
+/// Reduce a 64-byte little-endian integer modulo L (TweetNaCl modL).
+pub fn ed_scalar_from_uniform(uniform: [u8; 64]) -> EdScalar {
+    let x: [i64; 64] = [0i64; 64]
+    for i in 0..64u64 {
+        x[i] = uniform[i].to_i64()
+    }
+    let l = ed_order_l()
+    let i: u64 = 63u64
+    while (i >= 32u64) {
+        let carry: i64 = 0i64
+        let j = i - 32u64
+        let limit = i - 12u64
+        while (j < limit) {
+            x[j] = x[j] + carry - 16i64 * x[i] * l[j - (i - 32u64)]
+            carry = (x[j] + 128i64) >> 8
+            x[j] = x[j] - (carry << 8)
+            j += 1u64
+        }
+        x[j] = x[j] + carry
+        x[i] = 0i64
+        i -= 1u64
+    }
+    let carry: i64 = 0i64
+    for j in 0..32u64 {
+        x[j] = x[j] + carry - (x[31] >> 4) * l[j]
+        carry = x[j] >> 8
+        x[j] = x[j] & 255i64
+    }
+    for j in 0..32u64 {
+        x[j] = x[j] - carry * l[j]
+    }
+    let out: [u8; 32] = [0u8; 32]
+    for j in 0..32u64 {
+        if (j < 31u64) {
+            x[j + 1] = x[j + 1] + (x[j] >> 8)
+        }
+        out[j] = (x[j] & 255i64).to_u8()
+    }
+    EdScalar { bytes: out }
+}
+
+/// Report whether a scalar is zero.
+pub fn ed_scalar_is_zero(s: EdScalar) -> bool {
+    let z: [u8; 32] = [0u8; 32]
+    std.crypto.ct_eq(s.bytes, z)
+}
+
+/// Constant-time scalar multiplication `s * p` on Edwards25519 (256-step ladder).
+pub fn ed_scalar_mult(s: EdScalar, p: EdPoint) -> EdPoint {
+    let r0 = ed_identity()
+    let r1 = p
+    let i: u64 = 256u64
+    while (i > 0u64) {
+        i -= 1u64
+        let bit = ((s.bytes[i >> 3] >> (i & 7u64).to_u8()) & 1u8).to_i64()
+        let (s0, s1) = ed_cswap(r0, r1, bit)
+        let n1 = ed_add(s0, s1)
+        let n0 = ed_double(s0)
+        let (o0, o1) = ed_cswap(n0, n1, bit)
+        r0 = o0
+        r1 = o1
+    }
+    r0
+}
+
+/// Scalar multiplication by the standard base point G: `s * G`.
+pub fn ed_scalar_base_mult(s: EdScalar) -> EdPoint {
+    ed_scalar_mult(s, ed_base_point())
+}
+
+/// RFC 9382 Edwards25519 point M:
+/// d048032c6ea0b6d697ddc2e86bda85a33adac920f1bf18e1b0c6d166a5cecdaf
+pub fn spake2_point_m() -> EdPoint fails { EdwardsError } {
+    let hex_str = "d048032c6ea0b6d697ddc2e86bda85a33adac920f1bf18e1b0c6d166a5cecdaf"
+    let raw = std.enc.hex_decode_vec(hex_str) catch {
+        std.Malformed { .. } => fail ed_err("invalid RFC 9382 point M hex")
+    }
+    ed_decode(raw.view_of())?
+}
+
+/// RFC 9382 Edwards25519 point N:
+/// d3bfb518f44f3430f29d0c92af503865a1ed3281dc69b35dd868ba85f886c4ab
+pub fn spake2_point_n() -> EdPoint fails { EdwardsError } {
+    let hex_str = "d3bfb518f44f3430f29d0c92af503865a1ed3281dc69b35dd868ba85f886c4ab"
+    let raw = std.enc.hex_decode_vec(hex_str) catch {
+        std.Malformed { .. } => fail ed_err("invalid RFC 9382 point N hex")
+    }
+    ed_decode(raw.view_of())?
+}

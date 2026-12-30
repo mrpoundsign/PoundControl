@@ -1,0 +1,403 @@
+namespace pc_tls
+
+fn hex20(h: [u8; 20]) -> str {
+    let digits = "0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(40u64)
+    for i in 0..20u64 {
+        let b = h[i].to_u64()
+        out.push_byte(digits.byte(b >> 4))
+        out.push_byte(digits.byte(b & 0x0Fu64))
+    }
+    out.to_str() ?? ""
+}
+
+test "pc_tls version and TlsOptions helpers" {
+    assert version() == "0.2.1"
+    let s = TlsOptions.strict()
+    assert !s.insecure_skip_verify && s.ca_pem.is_empty()
+    let ins = TlsOptions.insecure()
+    assert ins.insecure_skip_verify && ins.ca_pem.is_empty()
+    let ca = TlsOptions.with_ca_pem("-----BEGIN CERTIFICATE-----\nABC\n-----END CERTIFICATE-----\n")
+    assert !ca.insecure_skip_verify && !ca.ca_pem.is_empty()
+}
+
+test "parse_url supports http/https, ports, ipv4, ipv6, queries, fragments" {
+    let .Some(u1) = parse_url("https://api.example.com/v1/hook?token=xyz#frag") else {
+        assert false
+        return
+    }
+    assert u1.is_tls
+    assert u1.host == "api.example.com"
+    assert u1.port == 443u16
+    assert u1.path == "/v1/hook?token=xyz"
+
+    let .Some(u2) = parse_url("http://127.0.0.1:4455/obs") else {
+        assert false
+        return
+    }
+    assert !u2.is_tls
+    assert u2.host == "127.0.0.1"
+    assert u2.port == 4455u16
+    assert u2.path == "/obs"
+
+    let .Some(u3) = parse_url("https://example.com?foo=bar") else {
+        assert false
+        return
+    }
+    assert u3.host == "example.com"
+    assert u3.port == 443u16
+    assert u3.path == "/?foo=bar"
+
+    let .Some(u4) = parse_url("http://[::1]:8080/ws") else {
+        assert false
+        return
+    }
+    assert !u4.is_tls
+    assert u4.host == "::1"
+    assert u4.port == 8080u16
+    assert u4.path == "/ws"
+    assert format_host_header(u4) == "[::1]:8080"
+
+    assert parse_url("ftp://example.com/file") is .None
+    assert parse_url("https://example.com:99999/") is .None
+    assert parse_url("https://example.com:abc/") is .None
+    assert parse_url("https:///only-path") is .None
+}
+
+test "response header parsing and case-insensitive lookup" {
+    let raw = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 42\r\nX-Custom: Pound\r\n\r\n"
+    let p = parse_response_headers(raw)
+    assert p.status == 200
+    assert p.content_length == 42i64
+    assert !p.chunked
+    assert p.content_type == "application/json"
+    assert (find_header_value(p.headers.view_of(), "x-custom") ?? "") == "Pound"
+    assert find_header_value(p.headers.view_of(), "missing") is .None
+
+    let chunked_raw = "HTTP/1.1 302 Found\r\nTransfer-Encoding: chunked\r\nLocation: /next\r\n\r\n"
+    let pc = parse_response_headers(chunked_raw)
+    assert pc.status == 302
+    assert pc.chunked
+    assert pc.location == "/next"
+}
+
+test "build_http_request preserves custom headers and avoids duplicates" {
+    let .Some(u) = parse_url("https://hooks.example.com/trigger?id=7") else {
+        assert false
+        return
+    }
+    let hdrs: Vec<(str, str)> = [
+        ("Authorization", "Bearer tok123")
+        ("X-Deck-Key", "0,1")
+        ("User-Agent", "CustomUA/1.0")
+    ]
+    let req = build_http_request("POST", u, hdrs.view_of(), "{\"ok\":true}")
+    assert req.starts_with("POST /trigger?id=7 HTTP/1.1\r\n")
+    assert req.contains("Host: hooks.example.com\r\n")
+    assert req.contains("Authorization: Bearer tok123\r\n")
+    assert req.contains("X-Deck-Key: 0,1\r\n")
+    assert req.contains("User-Agent: CustomUA/1.0\r\n")
+    assert !req.contains("User-Agent: PoundControl/0.2\r\n")
+    assert req.contains("Accept-Encoding: identity\r\n")
+    assert req.contains("Connection: close\r\n")
+    assert req.contains("Content-Length: 11\r\n")
+    assert req.ends_with("\r\n\r\n{\"ok\":true}")
+
+    let ws_req = build_ws_upgrade_request(u, "dGhlIHNhbXBsZSBub25jZQ==", [])
+    assert ws_req.contains("Connection: Upgrade\r\n")
+    assert ws_req.contains("User-Agent: PoundControl/0.2\r\n")
+    assert !ws_req.contains("Connection: close\r\n")
+}
+
+test "chunked transfer decoder bulk and incremental" {
+    let raw = std.bytes.of_str("5;ext=1\r\nhello\r\n6\r\n world\r\n0\r\nX-Trailer: ok\r\n\r\n")
+    let dec = decode_chunked_body(raw.view_of())
+    assert (slice_to_str(dec.view_of()) ?? "") == "hello world"
+
+    let stream_dec = ChunkedDecoder.new()
+    let acc = std.bytes.Bytes.new()
+    let rv = raw.view_of()
+    let pos: u64 = 0u64
+    let finished = false
+    while (pos < rv.len()) {
+        let end = std.num.min<u64>(pos + 3u64, rv.len())
+        let res = stream_dec.feed(rv[pos..end]) { sl =>
+            acc.push_bytes(sl)
+            true
+        }
+        assert res is .Ok(_)
+        if (res is .Ok(true)) {
+            finished = true
+        }
+        pos = end
+    }
+    assert finished
+    assert (acc.to_str() ?? "") == "hello world"
+}
+
+test "redirect resolution, method preservation, and cross-origin header stripping" {
+    let .Some(base) = parse_url("https://example.com/dir/page.html?x=1") else {
+        assert false
+        return
+    }
+    assert resolve_redirect(base, "https://other.test/a") == "https://other.test/a"
+    assert resolve_redirect(base, "//cdn.example.com/pack.zip") == "https://cdn.example.com/pack.zip"
+    assert resolve_redirect(base, "/root/path") == "https://example.com/root/path"
+    assert resolve_redirect(base, "next.html") == "https://example.com/dir/next.html"
+    assert resolve_redirect(base, "?y=2") == "https://example.com/dir/page.html?y=2"
+
+    let (m307, b307) = redirect_method_and_body(307, "POST", "payload")
+    assert m307 == "POST" && b307 == "payload"
+    let (m303, b303) = redirect_method_and_body(303, "POST", "payload")
+    assert m303 == "GET" && b303 == ""
+    let (m302, b302) = redirect_method_and_body(302, "POST", "payload")
+    assert m302 == "GET" && b302 == ""
+
+    let .Some(same) = parse_url("https://example.com/other") else { assert false; return }
+    let .Some(cross) = parse_url("https://other.example.net/hook") else { assert false; return }
+    let hdrs: Vec<(str, str)> = [
+        ("Authorization", "Bearer secret")
+        ("Cookie", "sid=1")
+        ("X-Custom", "keep")
+    ]
+    assert filter_headers_for_redirect(hdrs.view_of(), base, same).len() == 3u64
+    let kept = filter_headers_for_redirect(hdrs.view_of(), base, cross)
+    assert kept.len() == 1u64 && kept[0].0 == "X-Custom"
+}
+
+test "sha1 rfc 3174, base64, and rfc 6455 accept key" {
+    let h = sha1(std.bytes.of_str("abc").view_of())
+    assert hex20(h) == "a9993e364706816aba3e25717850c26c9cd0d89d"
+    assert ws_base64_encode(std.bytes.of_str("foobar").view_of()) == "Zm9vYmFy"
+    assert ws_accept_key("dGhlIHNhbXBsZSBub25jZQ==") == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+}
+
+test "ws url parser, handshake validation, framing, and overflow guard" {
+    let .Ok(u1) = parse_ws_url("wss://obs.local:4455/ws?v=5") else {
+        assert false
+        return
+    }
+    assert u1.is_tls && u1.host == "obs.local" && u1.port == 4455u16 && u1.path == "/ws?v=5"
+    assert parse_wss_url("ws://127.0.0.1:4455/") is .Err(_)
+
+    let accept = ws_accept_key("dGhlIHNhbXBsZSBub25jZQ==")
+    assert validate_ws_upgrade_response("HTTP/1.1 101 Switching Protocols\r\nSec-WebSocket-Accept: ${accept}", accept) is .Ok(_)
+    assert validate_ws_upgrade_response("HTTP/1.1 101 Switching Protocols\r\nSec-WebSocket-Accept: wrong", accept) is .Err(_)
+    assert validate_ws_upgrade_response("HTTP/1.1 403 Forbidden\r\n", accept) is .Err(_)
+
+    let mask: [u8; 4] = [0x37u8, 0xFAu8, 0x21u8, 0x3Du8]
+    let payload = std.bytes.of_str("Hello OBS!")
+    let frame = encode_ws_client_frame(0x01u8, payload.view_of(), mask)
+    let .Some(dec) = try_decode_ws_frame(frame.view_of()) else {
+        assert false
+        return
+    }
+    assert dec.fin && dec.masked && dec.opcode == 0x01u8 && dec.consumed == frame.len()
+    assert ws_bytes_to_str(dec.payload) == "Hello OBS!"
+
+    // Extended 16-bit payload length (>125 bytes)
+    let big: Vec<u8> = Vec.filled(300u64, 0x42u8)
+    let big_fr = encode_ws_client_frame(0x02u8, big.view_of(), mask)
+    let .Some(bdec) = try_decode_ws_frame(big_fr.view_of()) else {
+        assert false
+        return
+    }
+    assert bdec.fin && bdec.opcode == 0x02u8 && bdec.payload.len() == 300u64
+
+    // Crafted 64-bit length overflow must return None cleanly
+    let crafted: Vec<u8> = [0x82u8, 0x7Fu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8]
+    assert try_decode_ws_frame(crafted.view_of()) is .None
+
+    // Partial frame returns None until complete
+    assert try_decode_ws_frame(frame.view_of()[0..5]) is .None
+}
+
+test "ws fragmented message reassembly with ping and close reason" {
+    let asm = WsAssembler.new([])
+    let f1 = encode_ws_server_frame(false, 0x01u8, std.bytes.of_str("Hel").view_of())
+    let ping = encode_ws_server_frame(true, 0x09u8, std.bytes.of_str("p1").view_of())
+    let f2 = encode_ws_server_frame(false, 0x00u8, std.bytes.of_str("lo ").view_of())
+    let f3 = encode_ws_server_frame(true, 0x00u8, std.bytes.of_str("Deck!").view_of())
+    let close_payload = std.bytes.Bytes.new()
+    close_payload.push_u16_be(1000u16)
+    close_payload.push_str("bye")
+    let close = encode_ws_server_frame(true, 0x08u8, close_payload.view_of())
+
+    asm.push_bytes(f1.view_of())
+    asm.push_bytes(ping.view_of())
+    asm.push_bytes(f2.view_of())
+    asm.push_bytes(f3.view_of())
+    asm.push_bytes(close.view_of())
+
+    assert asm.next_event() is .Some(.Ping(_))
+    assert asm.next_event() == .Some(.Text("Hello Deck!"))
+    assert asm.next_event() == .Some(.Closed("bye"))
+    assert asm.next_event() is .None
+
+    let bad = WsAssembler.new(encode_ws_server_frame(true, 0x00u8, std.bytes.of_str("oops").view_of()))
+    assert bad.next_event() is .Some(.Error(_))
+}
+
+test "http_request loopback enforces max_body_bytes and decodes chunked body" {
+    provide { TlsSys, std.sys.Host, std.tasks.PoolTasks } {
+        let bind_addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0u16 }
+        let listener = try {
+            std.sys.Net.listen(bind_addr, std.sys.ListenOptions {})?
+        } catch {
+            std.sys.IoError { .. } => {
+                assert false
+                return
+            }
+        }
+        let port = try {
+            std.sys.Net.local_port(listener)?
+        } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Net.close_quiet(move listener)
+                assert false
+                return
+            }
+        }
+        scope {
+            let srv = fork {
+                for _req_idx in 0..2 {
+                    let accept_res: Option<std.os.Fd> = try {
+                        .Some(std.sys.Net.accept(listener)?)
+                    } catch {
+                        std.sys.IoError { .. } => .None
+                    }
+                    match (move accept_res) {
+                        .Some(cli) => {
+                            let tmp = std.bytes.Bytes.with_capacity(4096u64)
+                            let _ = std.sys.Net.recv_upto(cli, mut tmp, 4096u64) catch { std.sys.IoError { .. } => 0u64 }
+                            let wire = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Type: text/plain\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n"
+                            let _ = try {
+                                std.sys.Net.send(cli, std.bytes.of_str(wire).view_of())?
+                                true
+                            } catch {
+                                std.sys.IoError { .. } => false
+                            }
+                            std.sys.Net.close_quiet(move cli)
+                        }
+                        .None => ()
+                    }
+                }
+            }
+
+            let ok_res = http_request_with_options(
+                "GET",
+                "http://127.0.0.1:${port}/ok",
+                [("X-Test", "1")],
+                "",
+                HttpOptions { timeout_ms: 2000, max_body_bytes: 64u64 },
+            )
+            let too_big_res = http_request_with_options(
+                "GET",
+                "http://127.0.0.1:${port}/big",
+                [],
+                "",
+                HttpOptions { timeout_ms: 2000, max_body_bytes: 5u64 },
+            )
+            let _ = std.tasks.Task.join_ok(move srv)
+            std.sys.Net.close_quiet(move listener)
+
+            let .Ok(resp) = ok_res else {
+                assert false
+                return
+            }
+            assert resp.status == 200
+            assert resp.body == "hello world"
+            assert (resp.header("content-type") ?? "") == "text/plain"
+
+            match (too_big_res) {
+                .Err(msg) => assert msg.contains("max_body_bytes")
+                .Ok(_) => assert false
+            }
+        }
+    }
+}
+
+test "WsClient loopback handshake, text frame echo, and close" {
+    provide { TlsSys, std.sys.Host, std.tasks.PoolTasks } {
+        let bind_addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0u16 }
+        let listener = try {
+            std.sys.Net.listen(bind_addr, std.sys.ListenOptions {})?
+        } catch {
+            std.sys.IoError { .. } => {
+                assert false
+                return
+            }
+        }
+        let port = try {
+            std.sys.Net.local_port(listener)?
+        } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Net.close_quiet(move listener)
+                assert false
+                return
+            }
+        }
+        scope {
+            let srv = fork {
+                let accept_res: Option<std.os.Fd> = try {
+                    .Some(std.sys.Net.accept(listener)?)
+                } catch {
+                    std.sys.IoError { .. } => .None
+                }
+                match (move accept_res) {
+                    .Some(cli) => {
+                        let tmp = std.bytes.Bytes.with_capacity(4096u64)
+                        let _ = std.sys.Net.recv_upto(cli, mut tmp, 4096u64) catch { std.sys.IoError { .. } => 0u64 }
+                        let req_str = tmp.to_str() ?? ""
+                        let client_key = ""
+                        for ln in req_str.split("\r\n") {
+                            let low = std.text.ascii_lower_str(ln)
+                            if (low.starts_with("sec-websocket-key:")) {
+                                client_key = ln[18..ln.len()].trim()
+                            }
+                        }
+                        let accept = ws_accept_key(client_key)
+                        let resp_head = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n"
+                        let _ = try {
+                            std.sys.Net.send(cli, std.bytes.of_str(resp_head).view_of())?
+                            true
+                        } catch {
+                            std.sys.IoError { .. } => false
+                        }
+                        // Read client masked text frame and echo it unmasked
+                        tmp.clear()
+                        let n = std.sys.Net.recv_upto(cli, mut tmp, 4096u64) catch { std.sys.IoError { .. } => 0u64 }
+                        if (n > 0u64) {
+                            if (try_decode_ws_frame(tmp.view_of()) is .Some(fr)) {
+                                let echo = encode_ws_server_frame(true, fr.opcode, fr.payload.view_of())
+                                let _ = try {
+                                    std.sys.Net.send(cli, echo.view_of())?
+                                    true
+                                } catch {
+                                    std.sys.IoError { .. } => false
+                                }
+                            }
+                        }
+                        std.sys.Net.close_quiet(move cli)
+                    }
+                    .None => ()
+                }
+            }
+
+            let ws_res = WsClient.connect("ws://127.0.0.1:${port}/ws", [], 2000)
+            match (ws_res) {
+                .Ok(ws) => {
+                    assert ws.send_text("{\"op\":1}")
+                    let ev = ws.recv(2000)
+                    assert ev == .Text("{\"op\":1}")
+                    WsClient.close(move ws)
+                }
+                .Err(_) => {
+                    assert false
+                }
+            }
+            let _ = std.tasks.Task.join_ok(move srv)
+            std.sys.Net.close_quiet(move listener)
+        }
+    }
+}

@@ -1,0 +1,1339 @@
+namespace pc_deck
+
+// Deck configuration tree, palette normalization, legacy settings migration,
+// validation, deep cloning, JSON serde, and DeckModel navigation engine.
+
+priv const OBS_AUDIO_VOLUME_ACTION_UUID: str = "com.github.mrpoundsign.poundcontrol.obs.audio.volume"
+priv const CORE_MULTI_ACTION_UUID: str = "com.github.mrpoundsign.poundcontrol.core.multiaction"
+
+/// Generate a random RFC 4122 v4 UUID string (falling back to nil UUID only if OS RNG fails).
+pub fn new_uuid() -> str needs { std.sys.Random } {
+    let u = std.Uuid.v4() catch {
+        std.os.Errno { .. } => return "00000000-0000-4000-8000-000000000000"
+    }
+    u.text()
+}
+
+/// Named hex color entry in the user's reusable global palette.
+@derive(std.Eq, std.Show, std.Json)
+pub struct ColorSwatch {
+    pub name: str,
+    pub hex: str,
+}
+
+/// Built-in Obsidian Slate accent & background swatches.
+pub fn default_color_palette() -> Vec<ColorSwatch> {
+    [
+        ColorSwatch { name: "Sky Blue", hex: "#38BDF8" },
+        ColorSwatch { name: "Emerald", hex: "#22C55E" },
+        ColorSwatch { name: "Amber", hex: "#FBBF24" },
+        ColorSwatch { name: "Rose", hex: "#EF4444" },
+        ColorSwatch { name: "Violet", hex: "#A855F7" },
+        ColorSwatch { name: "Slate", hex: "#94A3B8" },
+    ]
+}
+
+priv fn is_hex_byte(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+priv fn ascii_upper_byte(b: u8) -> u8 {
+    if (b >= 'a' && b <= 'f') {
+        return b - 32
+    }
+    b
+}
+
+/// Validate a 3- or 6-digit hex color (with or without '#') and return uppercase "#RRGGBB".
+pub fn normalize_hex_color(raw: str) -> Option<str> {
+    let trimmed = raw.trim()
+    let s = if (trimmed.starts_with("#")) {
+        trimmed[1..trimmed.len()].clone()
+    } else {
+        trimmed
+    }
+    let n = s.len()
+    if (n != 3 && n != 6) {
+        return .None
+    }
+    for i in 0..n {
+        if (!is_hex_byte(s.byte(i))) {
+            return .None
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(7)
+    out.push_byte('#')
+    if (n == 3) {
+        for i in 0..3 {
+            let up = ascii_upper_byte(s.byte(i))
+            out.push_byte(up)
+            out.push_byte(up)
+        }
+    } else {
+        for i in 0..6 {
+            out.push_byte(ascii_upper_byte(s.byte(i)))
+        }
+    }
+    let text = out.to_str() catch { std.Malformed { .. } => return .None }
+    .Some(text)
+}
+
+/// Canonicalize hex colors, trim names, and deduplicate swatches by hex.
+/// `None` seeds `default_color_palette()`; `Some(empty)` preserves an intentionally empty palette.
+pub fn normalize_color_palette(input: Option<Vec<ColorSwatch>>) -> Vec<ColorSwatch> {
+    let .Some(swatches) = input else {
+        return default_color_palette()
+    }
+    let out: Vec<ColorSwatch> = []
+    let seen: Set<str> = Set.new()
+    for sw in swatches {
+        let .Some(hex) = normalize_hex_color(sw.hex) else {
+            continue
+        }
+        if (seen.contains(hex)) {
+            continue
+        }
+        let _ = seen.insert(hex.clone())
+        let trimmed_name = sw.name.trim()
+        let name = if (trimmed_name.is_empty()) { hex.clone() } else { trimmed_name }
+        out.push(ColorSwatch { name, hex })
+    }
+    out
+}
+
+/// Trim, deduplicate, and sort disabled plugin UUIDs cleanly.
+pub fn normalize_disabled_plugins(input: Vec<str>) -> Vec<str> {
+    let seen: Set<str> = Set.new()
+    let out: Vec<str> = []
+    for raw in input {
+        let id = raw.trim()
+        if (id.is_empty()) {
+            continue
+        }
+        if (seen.contains(id)) {
+            continue
+        }
+        let _ = seen.insert(id.clone())
+        out.push(id)
+    }
+    out.sort()
+    out
+}
+
+/// Persisted action binding and configuration for one keypad slot or dial.
+@derive(std.Eq, std.Show, std.Json)
+pub struct SlotConfig {
+    pub context: str,
+    @std.Json(rename: "actionUuid")
+    pub action_uuid: str,
+    @std.Json(omit_empty)
+    pub title: str,
+    @std.Json(omit_empty)
+    pub color: str,
+    @std.Json(rename: "backgroundColor", omit_empty)
+    pub background_color: str,
+    @std.Json(rename: "backgroundImage", omit_empty)
+    pub background_image: str,
+    @std.Json(omit_empty)
+    pub icon: str,
+    @std.Json(rename: "overridePluginIcon", default)
+    pub override_plugin_icon: bool,
+    @std.Json(rename: "hideTitle", default)
+    pub hide_title: bool,
+    @std.Json(omit_empty)
+    pub hotkey: str,
+    @std.Json(default)
+    pub state: i64,
+    @std.Json(omit_empty)
+    pub settings: Map<str, std.json.Value>,
+}
+
+/// Construct a new empty SlotConfig with the given context and action UUID.
+pub fn new_slot(context: str, action_uuid: str) -> SlotConfig {
+    SlotConfig {
+        context: context.clone(),
+        action_uuid: action_uuid.clone(),
+        title: "",
+        color: "",
+        background_color: "",
+        background_image: "",
+        icon: "",
+        override_plugin_icon: false,
+        hide_title: false,
+        hotkey: "",
+        state: 0,
+        settings: Map.new(),
+    }
+}
+
+/// Deep-clone a JSON value map.
+pub fn clone_json_map(src: Map<str, std.json.Value>) -> Map<str, std.json.Value> {
+    let out: Map<str, std.json.Value> = Map.new()
+    src.for_each { k, v =>
+        out.insert(k.clone(), v.clone())
+    }
+    out
+}
+
+/// Deep-clone a SlotConfig.
+pub fn clone_slot(s: SlotConfig) -> SlotConfig {
+    SlotConfig {
+        context: s.context.clone(),
+        action_uuid: s.action_uuid.clone(),
+        title: s.title.clone(),
+        color: s.color.clone(),
+        background_color: s.background_color.clone(),
+        background_image: s.background_image.clone(),
+        icon: s.icon.clone(),
+        override_plugin_icon: s.override_plugin_icon,
+        hide_title: s.hide_title,
+        hotkey: s.hotkey.clone(),
+        state: s.state,
+        settings: clone_json_map(s.settings),
+    }
+}
+
+/// Deep-clone a map of slot configs.
+pub fn clone_slot_map(src: Map<str, SlotConfig>) -> Map<str, SlotConfig> {
+    let out: Map<str, SlotConfig> = Map.new()
+    src.for_each { k, v =>
+        out.insert(k.clone(), clone_slot(v))
+    }
+    out
+}
+
+/// Single page of keypad slots and encoder dials within a profile.
+@derive(std.Eq, std.Show, std.Json)
+pub struct Page {
+    pub id: str,
+    pub name: str,
+    @std.Json(omit_empty)
+    pub slots: Map<str, SlotConfig>,
+    @std.Json(omit_empty)
+    pub dials: Map<str, SlotConfig>,
+}
+
+/// Construct an empty page.
+pub fn new_page(id: str, name: str) -> Page {
+    Page {
+        id: id.clone(),
+        name: name.clone(),
+        slots: Map.new(),
+        dials: Map.new(),
+    }
+}
+
+/// Deep-clone a Page and all its slots/dials.
+pub fn clone_page(p: Page) -> Page {
+    Page {
+        id: p.id.clone(),
+        name: p.name.clone(),
+        slots: clone_slot_map(p.slots),
+        dials: clone_slot_map(p.dials),
+    }
+}
+
+/// Nested sub-deck container addressable by ID inside a profile.
+@derive(std.Eq, std.Show, std.Json)
+pub struct Folder {
+    pub id: str,
+    pub name: str,
+    @std.Json(omit_empty)
+    pub slots: Map<str, SlotConfig>,
+    @std.Json(omit_empty)
+    pub dials: Map<str, SlotConfig>,
+}
+
+/// Construct an empty folder.
+pub fn new_folder(id: str, name: str) -> Folder {
+    Folder {
+        id: id.clone(),
+        name: name.clone(),
+        slots: Map.new(),
+        dials: Map.new(),
+    }
+}
+
+/// Deep-clone a Folder and all its slots/dials.
+pub fn clone_folder(f: Folder) -> Folder {
+    Folder {
+        id: f.id.clone(),
+        name: f.name.clone(),
+        slots: clone_slot_map(f.slots),
+        dials: clone_slot_map(f.dials),
+    }
+}
+
+/// Deck grid geometry, encoder dial count, pages, and folders.
+@derive(std.Eq, std.Show, std.Json)
+pub struct Profile {
+    pub id: str,
+    pub name: str,
+    pub grid: GridSize,
+    @std.Json(default)
+    pub dials: i64,
+    pub pages: Vec<Page>,
+    @std.Json(omit_empty)
+    pub folders: Map<str, Folder>,
+}
+
+/// Construct a new profile with one empty "Page 1".
+pub fn new_profile(id: str, name: str, grid: GridSize, dials: i64) -> Profile needs { std.sys.Random } {
+    Profile {
+        id: id.clone(),
+        name: name.clone(),
+        grid,
+        dials,
+        pages: [new_page(new_uuid(), "Page 1")],
+        folders: Map.new(),
+    }
+}
+
+/// Deep-clone a Profile.
+pub fn clone_profile(p: Profile) -> Profile {
+    let pages: Vec<Page> = []
+    for pg in p.pages {
+        pages.push(clone_page(pg))
+    }
+    let folders: Map<str, Folder> = Map.new()
+    p.folders.for_each { k, f =>
+        folders.insert(k.clone(), clone_folder(f))
+    }
+    Profile {
+        id: p.id.clone(),
+        name: p.name.clone(),
+        grid: p.grid,
+        dials: p.dials,
+        pages,
+        folders,
+    }
+}
+
+/// Global user preferences stored alongside profiles (optional companion view).
+@derive(std.Eq, std.Show, std.Json)
+pub struct GlobalSettings {
+    @std.Json(rename: "allowActionsWhileLocked", default)
+    pub allow_actions_while_locked: bool,
+    @std.Json(rename: "colorPalette")
+    pub color_palette: Vec<ColorSwatch>,
+    @std.Json(rename: "disabledPlugins", omit_empty)
+    pub disabled_plugins: Vec<str>,
+    @std.Json(rename: "pluginSettings", omit_empty)
+    pub plugin_settings: Map<str, Map<str, std.json.Value>>,
+}
+
+/// Top-level persisted PoundControl configuration document (wire-compatible with Go `deck.Config`).
+@derive(std.Eq, std.Show, std.Json)
+pub struct Config {
+    @std.Json(rename: "schemaVersion")
+    pub schema_version: i64,
+    @std.Json(rename: "activeProfileId")
+    pub active_profile_id: str,
+    pub profiles: Vec<Profile>,
+    @std.Json(rename: "colorPalette")
+    pub color_palette: Vec<ColorSwatch>,
+    @std.Json(rename: "pluginSettings", omit_empty)
+    pub plugin_settings: Map<str, Map<str, std.json.Value>>,
+    @std.Json(rename: "disabledPlugins", omit_empty)
+    pub disabled_plugins: Vec<str>,
+    @std.Json(rename: "allowActionsWhileLocked", default)
+    pub allow_actions_while_locked: bool,
+}
+
+/// Extract GlobalSettings view from a Config.
+pub fn global_settings_of(c: Config) -> GlobalSettings {
+    let ps: Map<str, Map<str, std.json.Value>> = Map.new()
+    c.plugin_settings.for_each { pid, settings =>
+        ps.insert(pid.clone(), clone_json_map(settings))
+    }
+    GlobalSettings {
+        allow_actions_while_locked: c.allow_actions_while_locked,
+        color_palette: c.color_palette.clone(),
+        disabled_plugins: c.disabled_plugins.clone(),
+        plugin_settings: ps,
+    }
+}
+
+/// Valid baseline configuration with a 5x3 "Default" profile and 4 dials.
+pub fn default_config() -> Config needs { std.sys.Random } {
+    let prof_id = new_uuid()
+    let prof = new_profile(prof_id, "Default", default_grid(), 4)
+    Config {
+        schema_version: CURRENT_SCHEMA_VERSION,
+        active_profile_id: prof_id,
+        profiles: [prof],
+        color_palette: default_color_palette(),
+        plugin_settings: Map.new(),
+        disabled_plugins: [],
+        allow_actions_while_locked: false,
+    }
+}
+
+/// Deep-clone an entire Config tree.
+pub fn clone_config(c: Config) -> Config {
+    let profiles: Vec<Profile> = []
+    for p in c.profiles {
+        profiles.push(clone_profile(p))
+    }
+    let palette: Vec<ColorSwatch> = []
+    for sw in c.color_palette {
+        palette.push(ColorSwatch { name: sw.name.clone(), hex: sw.hex.clone() })
+    }
+    let ps: Map<str, Map<str, std.json.Value>> = Map.new()
+    c.plugin_settings.for_each { pid, settings =>
+        ps.insert(pid.clone(), clone_json_map(settings))
+    }
+    let disabled: Vec<str> = []
+    for id in c.disabled_plugins {
+        disabled.push(id.clone())
+    }
+    Config {
+        schema_version: c.schema_version,
+        active_profile_id: c.active_profile_id.clone(),
+        profiles,
+        color_palette: palette,
+        plugin_settings: ps,
+        disabled_plugins: disabled,
+        allow_actions_while_locked: c.allow_actions_while_locked,
+    }
+}
+
+/// Encode Config as compact JSON text matching Go `deck.Config`.
+pub fn encode_config(c: Config) -> str {
+    std.json.encode(c)
+}
+
+/// Encode Config as 2-space indented JSON text with trailing newline.
+pub fn encode_config_pretty(c: Config) -> str fails { std.json.Bad } {
+    let raw = std.json.encode(c)
+    let pretty = std.json.format_pretty(raw)?
+    "$pretty\n"
+}
+
+/// Decode Config from JSON text. Accepts legacy configs missing optional fields.
+pub fn decode_config(raw: str) -> Config fails { std.json.Bad } {
+    std.json.decode<Config>(raw)?
+}
+
+priv fn normalize_slot_config(mut slot: SlotConfig) needs { std.sys.Random } {
+    if (slot.context.trim().is_empty()) {
+        slot.context = new_uuid()
+    }
+    let .Some(hex_fg) = normalize_hex_color(slot.color) else {
+        slot.color = slot.color.trim()
+        let .Some(hex_bg) = normalize_hex_color(slot.background_color) else {
+            slot.background_color = slot.background_color.trim()
+            slot.background_image = slot.background_image.trim()
+            return
+        }
+        slot.background_color = hex_bg
+        slot.background_image = slot.background_image.trim()
+        return
+    }
+    slot.color = hex_fg
+    let .Some(hex_bg) = normalize_hex_color(slot.background_color) else {
+        slot.background_color = slot.background_color.trim()
+        slot.background_image = slot.background_image.trim()
+        return
+    }
+    slot.background_color = hex_bg
+    slot.background_image = slot.background_image.trim()
+}
+
+priv fn normalize_slot_map(src: Map<str, SlotConfig>) -> Map<str, SlotConfig> needs { std.sys.Random } {
+    let out: Map<str, SlotConfig> = Map.new()
+    src.for_each { k, s =>
+        let cp = clone_slot(s)
+        normalize_slot_config(mut cp)
+        out.insert(k.clone(), cp)
+    }
+    out
+}
+
+priv fn normalize_dial_map(src: Map<str, SlotConfig>) -> Map<str, SlotConfig> needs { std.sys.Random } {
+    let out: Map<str, SlotConfig> = Map.new()
+    src.for_each { k, s =>
+        let parsed = parse_dial_key(k) catch { DeckError { .. } => return }
+        let cp = clone_slot(s)
+        normalize_slot_config(mut cp)
+        out.insert(dial_key(parsed), cp)
+    }
+    out
+}
+
+/// Fill missing defaults, canonicalize colors/IDs, and run legacy settings migration in place.
+pub fn normalize_config(mut c: Config) needs { std.sys.Random } {
+    if (c.schema_version <= 0) {
+        c.schema_version = CURRENT_SCHEMA_VERSION
+    }
+    if (c.color_palette.is_empty()) {
+        c.color_palette = default_color_palette()
+    } else {
+        c.color_palette = normalize_color_palette(.Some(c.color_palette))
+    }
+    c.disabled_plugins = normalize_disabled_plugins(c.disabled_plugins)
+    if (c.profiles.is_empty()) {
+        let def = default_config()
+        c.profiles = def.profiles
+        c.active_profile_id = def.active_profile_id
+        return
+    }
+
+    let active_found = false
+    for i in 0..c.profiles.len() {
+        let prof = clone_profile(c.profiles[i])
+        if (prof.id.trim().is_empty()) {
+            prof.id = new_uuid()
+        }
+        if (prof.name.trim().is_empty()) {
+            prof.name = "Profile ${i + 1}"
+        }
+        let grid_ok = true
+        validate_grid(prof.grid) catch { DeckError { .. } => grid_ok = false }
+        if (!grid_ok) {
+            prof.grid = default_grid()
+        }
+        if (prof.dials < 0) {
+            prof.dials = 0
+        }
+        if (prof.dials > MAX_DIALS) {
+            prof.dials = MAX_DIALS
+        }
+        if (prof.pages.is_empty()) {
+            prof.pages = [new_page(new_uuid(), "Page 1")]
+        }
+        let norm_pages: Vec<Page> = []
+        for j in 0..prof.pages.len() {
+            let pg = clone_page(prof.pages[j])
+            if (pg.id.trim().is_empty()) {
+                pg.id = new_uuid()
+            }
+            if (pg.name.trim().is_empty()) {
+                pg.name = "Page ${j + 1}"
+            }
+            pg.slots = normalize_slot_map(pg.slots)
+            pg.dials = normalize_dial_map(pg.dials)
+            norm_pages.push(pg)
+        }
+        prof.pages = norm_pages
+
+        let norm_folders: Map<str, Folder> = Map.new()
+        prof.folders.for_each { id, f =>
+            let fc = clone_folder(f)
+            if (fc.id.trim().is_empty()) {
+                fc.id = id.clone()
+            }
+            if (fc.name.trim().is_empty()) {
+                fc.name = "Folder"
+            }
+            fc.slots = normalize_slot_map(fc.slots)
+            fc.dials = normalize_dial_map(fc.dials)
+            norm_folders.insert(id.clone(), fc)
+        }
+        prof.folders = norm_folders
+
+        if (prof.id == c.active_profile_id) {
+            active_found = true
+        }
+        c.profiles[i] = prof
+    }
+
+    if (!active_found) {
+        c.active_profile_id = c.profiles[0].id.clone()
+    }
+    let _ = migrate_legacy_settings(mut c)
+}
+
+/// Convert legacy OBS dB volume (-100..0 dB) to cubic fader percentage (0..100, 0.5% step).
+pub fn obs_db_to_fader_pct(db: f64) -> f64 {
+    if (std.f64.is_nan(db) || (std.f64.is_infinite(db) && db < 0.0) || db <= -100.0) {
+        return 0.0
+    }
+    if (db >= 0.0) {
+        return 100.0
+    }
+    let mul = std.f64.pow(10.0, db / 20.0)
+    let pct = std.f64.round(std.f64.cbrt(mul) * 100.0 * 2.0) / 2.0
+    if (pct < 0.0) {
+        return 0.0
+    }
+    if (pct > 100.0) {
+        return 100.0
+    }
+    pct
+}
+
+/// Convert legacy OBS dB step delta to fader percentage step delta.
+pub fn obs_step_db_to_step_pct(step_db: f64) -> f64 {
+    if (std.f64.is_nan(step_db) || step_db == 0.0) {
+        return 5.0
+    }
+    let mag = std.f64.round(std.f64.abs(step_db) * 2.5 * 2.0) / 2.0
+    let clamped = if (mag < 0.5) {
+        0.5
+    } else if (mag > 100.0) {
+        100.0
+    } else {
+        mag
+    }
+    std.f64.copysign(clamped, step_db)
+}
+
+priv fn parse_legacy_float_value(v: std.json.Value) -> Option<f64> {
+    match v {
+        .Number { value } => {
+            let f = std.num.parse_f64(value.text.trim()) catch { std.Malformed { .. } => return .None }
+            if (std.f64.is_nan(f) || std.f64.is_infinite(f)) {
+                return .None
+            }
+            .Some(f)
+        },
+        .Str { value } => {
+            let f = std.num.parse_f64(value.trim()) catch { std.Malformed { .. } => return .None }
+            if (std.f64.is_nan(f) || std.f64.is_infinite(f)) {
+                return .None
+            }
+            .Some(f)
+        },
+        _ => .None,
+    }
+}
+
+priv fn migrate_obs_volume_settings(mut settings: Map<str, std.json.Value>) -> bool {
+    if (settings.len() == 0) {
+        return false
+    }
+    let changed = false
+    if settings.lookup("targetDb") is .Some(raw_target) {
+        if (!settings.contains("targetPct")) {
+            if parse_legacy_float_value(raw_target) is .Some(db) {
+                settings.insert("targetPct", std.json.Value.from_f64(obs_db_to_fader_pct(db)))
+            }
+        }
+        let _ = settings.remove("targetDb")
+        changed = true
+    }
+    if settings.lookup("stepDb") is .Some(raw_step) {
+        if (!settings.contains("stepPct")) {
+            if parse_legacy_float_value(raw_step) is .Some(step_db) {
+                settings.insert("stepPct", std.json.Value.from_f64(obs_step_db_to_step_pct(step_db)))
+            }
+        }
+        let _ = settings.remove("stepDb")
+        changed = true
+    }
+    if settings.lookup("pushAction") is .Some(raw_push) {
+        if raw_push.as_str() is .Some(push) {
+            if (push == "reset_0db") {
+                settings.insert("pushAction", .Str { value: "reset_100" })
+                changed = true
+            }
+        }
+    }
+    changed
+}
+
+@derive(std.Json)
+priv struct MultiActionStep {
+    @std.Json(rename: "actionUuid")
+    action_uuid: str,
+    @std.Json(omit_empty)
+    settings: Map<str, std.json.Value>,
+}
+
+priv fn migrate_slot_legacy_settings(mut slot: SlotConfig) -> bool {
+    if (slot.settings.len() == 0) {
+        return false
+    }
+    if (slot.action_uuid == OBS_AUDIO_VOLUME_ACTION_UUID) {
+        return migrate_obs_volume_settings(mut slot.settings)
+    }
+    if (slot.action_uuid == CORE_MULTI_ACTION_UUID) {
+        let .Some(raw_val) = slot.settings.lookup("steps") else {
+            return false
+        }
+        let .Some(raw_steps) = raw_val.as_str() else {
+            return false
+        }
+        if (raw_steps.trim().is_empty()) {
+            return false
+        }
+        let steps = std.json.decode<Vec<MultiActionStep>>(raw_steps) catch {
+            std.json.Bad { .. } => return false
+        }
+        let step_changed = false
+        for i in 0..steps.len() {
+            let st = MultiActionStep {
+                action_uuid: steps[i].action_uuid.clone(),
+                settings: clone_json_map(steps[i].settings),
+            }
+            if (st.action_uuid != OBS_AUDIO_VOLUME_ACTION_UUID) {
+                continue
+            }
+            if (migrate_obs_volume_settings(mut st.settings)) {
+                steps[i] = st
+                step_changed = true
+            }
+        }
+        if (!step_changed) {
+            return false
+        }
+        slot.settings.insert("steps", .Str { value: std.json.encode(steps) })
+        return true
+    }
+    false
+}
+
+priv fn migrate_slot_map(mut slots: Map<str, SlotConfig>) -> bool {
+    let changed = false
+    let keys: Vec<str> = []
+    slots.for_each { k, _ => keys.push(k.clone()) }
+    for k in keys {
+        if slots.lookup(k) is .Some(slot) {
+            let cp = clone_slot(slot)
+            if (migrate_slot_legacy_settings(mut cp)) {
+                slots.insert(k.clone(), cp)
+                changed = true
+            }
+        }
+    }
+    changed
+}
+
+/// Upgrade legacy slot settings (OBS Audio Volume dB fields & Multi-Action steps) in place.
+/// Returns true if any slot or step was modified.
+pub fn migrate_legacy_settings(mut c: Config) -> bool {
+    let changed = false
+    for i in 0..c.profiles.len() {
+        let prof = clone_profile(c.profiles[i])
+        let prof_changed = false
+        for j in 0..prof.pages.len() {
+            let pg = clone_page(prof.pages[j])
+            let s_ch = migrate_slot_map(mut pg.slots)
+            let d_ch = migrate_slot_map(mut pg.dials)
+            if (s_ch || d_ch) {
+                prof.pages[j] = pg
+                prof_changed = true
+            }
+        }
+        let fkeys: Vec<str> = []
+        prof.folders.for_each { k, _ => fkeys.push(k.clone()) }
+        for fk in fkeys {
+            if prof.folders.lookup(fk) is .Some(f) {
+                let fc = clone_folder(f)
+                let s_ch = migrate_slot_map(mut fc.slots)
+                let d_ch = migrate_slot_map(mut fc.dials)
+                if (s_ch || d_ch) {
+                    prof.folders.insert(fk.clone(), fc)
+                    prof_changed = true
+                }
+            }
+        }
+        if (prof_changed) {
+            c.profiles[i] = prof
+            changed = true
+        }
+    }
+    changed
+}
+
+priv fn validate_slot_container(
+    label: str,
+    slots: Map<str, SlotConfig>,
+    dials: Map<str, SlotConfig>,
+) fails { DeckError } {
+    slots.for_each { k, slot =>
+        if (slot.context.trim().is_empty()) {
+            fail deck_err("$label slot '$k' context is required")
+        }
+        if (slot.action_uuid.trim().is_empty()) {
+            fail deck_err("$label slot '$k' actionUuid is required")
+        }
+    }
+    dials.for_each { k, slot =>
+        let idx = parse_dial_key(k)?
+        if (slot.context.trim().is_empty()) {
+            fail deck_err("$label dial $idx context is required")
+        }
+        if (slot.action_uuid.trim().is_empty()) {
+            fail deck_err("$label dial $idx actionUuid is required")
+        }
+    }
+}
+
+/// Validate structural invariants across profiles, pages, folders, and slots.
+pub fn validate_config(c: Config) fails { DeckError } {
+    if (c.schema_version <= 0) {
+        fail deck_err("invalid schemaVersion ${c.schema_version}")
+    }
+    if (c.profiles.is_empty()) {
+        fail deck_err("config must contain at least one profile")
+    }
+    let seen_profiles: Set<str> = Set.new()
+    let active_found = false
+    for i in 0..c.profiles.len() {
+        let prof = c.profiles[i]
+        if (prof.id.trim().is_empty()) {
+            fail deck_err("profile[$i] ID is required")
+        }
+        if (seen_profiles.contains(prof.id)) {
+            fail deck_err("duplicate profile ID '${prof.id}'")
+        }
+        let _ = seen_profiles.insert(prof.id.clone())
+        if (prof.name.trim().is_empty()) {
+            fail deck_err("profile '${prof.id}' Name is required")
+        }
+        validate_grid(prof.grid) catch {
+            DeckError { message } => fail deck_err("profile '${prof.id}' grid: $message")
+        }
+        if (prof.dials < 0 || prof.dials > MAX_DIALS) {
+            fail deck_err("profile '${prof.id}' dials ${prof.dials} out of range [0, 16]")
+        }
+        if (prof.pages.is_empty()) {
+            fail deck_err("profile '${prof.id}' must contain at least one page")
+        }
+        let seen_pages: Set<str> = Set.new()
+        for j in 0..prof.pages.len() {
+            let pg = prof.pages[j]
+            if (pg.id.trim().is_empty()) {
+                fail deck_err("profile '${prof.id}' page[$j] ID is required")
+            }
+            if (seen_pages.contains(pg.id)) {
+                fail deck_err("profile '${prof.id}' duplicate page ID '${pg.id}'")
+            }
+            let _ = seen_pages.insert(pg.id.clone())
+            if (pg.name.trim().is_empty()) {
+                fail deck_err("profile '${prof.id}' page '${pg.id}' Name is required")
+            }
+            validate_slot_container("profile '${prof.id}' page ${pg.id}", pg.slots, pg.dials)?
+        }
+        prof.folders.for_each { fid, f =>
+            if (f.id.trim().is_empty()) {
+                fail deck_err("profile '${prof.id}' folder '$fid' ID is required")
+            }
+            if (f.name.trim().is_empty()) {
+                fail deck_err("profile '${prof.id}' folder '$fid' Name is required")
+            }
+            validate_slot_container("profile '${prof.id}' folder ${f.id}", f.slots, f.dials)?
+        }
+        if (prof.id == c.active_profile_id) {
+            active_found = true
+        }
+    }
+    if (!active_found) {
+        fail deck_err("activeProfileId '${c.active_profile_id}' not found in profiles")
+    }
+}
+
+/// One entry in a viewport's nested folder navigation stack.
+@derive(std.Eq, std.Show, std.Json)
+pub struct FolderFrame {
+    @std.Json(rename: "folderId")
+    pub folder_id: str,
+    @std.Json(rename: "folderName")
+    pub folder_name: str,
+}
+
+/// Per-viewport navigation cursor (supports independent desktop/web/watch viewports).
+@derive(std.Eq, std.Show, std.Json)
+pub struct ViewportState {
+    @std.Json(rename: "profileId")
+    pub profile_id: str,
+    @std.Json(rename: "pageIndex")
+    pub page_index: i64,
+    @std.Json(rename: "folderStack", omit_empty)
+    pub folder_stack: Vec<FolderFrame>,
+}
+
+/// Return the default viewport state pointing at the config's active profile, page 0.
+pub fn default_viewport(cfg: Config) -> ViewportState {
+    ViewportState {
+        profile_id: cfg.active_profile_id.clone(),
+        page_index: 0,
+        folder_stack: [],
+    }
+}
+
+/// Pure-Blood deck navigation and slot-editing model wrapping a Config and ViewportState.
+pub struct DeckModel {
+    pub config: Config,
+    pub viewport: ViewportState,
+}
+
+/// Create a DeckModel initialized from cfg (normalized if needed).
+pub fn new_deck_model(cfg: Config) -> DeckModel needs { std.sys.Random } {
+    let cp = clone_config(cfg)
+    normalize_config(mut cp)
+    let vp = default_viewport(cp)
+    DeckModel { config: cp, viewport: vp }
+}
+
+/// Find the index of a profile by ID or exact name.
+pub fn find_profile_index(cfg: Config, profile_ref: str) -> Option<u64> {
+    let target = profile_ref.trim()
+    if (target.is_empty()) {
+        return .None
+    }
+    for i in 0..cfg.profiles.len() {
+        if (cfg.profiles[i].id == target) {
+            return .Some(i)
+        }
+    }
+    for i in 0..cfg.profiles.len() {
+        if (cfg.profiles[i].name == target) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Return the active profile index in m.config.profiles (clamping to 0 if stale).
+pub fn active_profile_index(m: DeckModel) -> u64 {
+    if find_profile_index(m.config, m.viewport.profile_id) is .Some(idx) {
+        return idx
+    }
+    if find_profile_index(m.config, m.config.active_profile_id) is .Some(idx) {
+        return idx
+    }
+    0
+}
+
+/// Return a clone of the currently active profile.
+pub fn active_profile(m: DeckModel) -> Profile {
+    let idx = active_profile_index(m)
+    clone_profile(m.config.profiles[idx])
+}
+
+/// Return the clamped active page index inside the active profile.
+pub fn active_page_index(m: DeckModel) -> u64 {
+    let prof = m.config.profiles[active_profile_index(m)]
+    if (prof.pages.is_empty()) {
+        return 0
+    }
+    if (m.viewport.page_index < 0) {
+        return 0
+    }
+    let idx = m.viewport.page_index.to_u64()
+    if (idx >= prof.pages.len()) {
+        return prof.pages.len() - 1
+    }
+    idx
+}
+
+/// Return true if the viewport is currently inside a folder.
+pub fn is_in_folder(m: DeckModel) -> bool {
+    !m.viewport.folder_stack.is_empty()
+}
+
+/// Return the ID of the innermost open folder, if any.
+pub fn current_folder_id(m: DeckModel) -> Option<str> {
+    if (m.viewport.folder_stack.is_empty()) {
+        return .None
+    }
+    let top = m.viewport.folder_stack[m.viewport.folder_stack.len() - 1]
+    .Some(top.folder_id.clone())
+}
+
+/// Switch to a profile by ID or exact name, resetting page to 0 and clearing the folder stack.
+pub fn select_profile(mut m: DeckModel, profile_ref: str) fails { DeckError } {
+    let .Some(idx) = find_profile_index(m.config, profile_ref) else {
+        fail deck_err("profile '$profile_ref' not found")
+    }
+    let id = m.config.profiles[idx].id.clone()
+    m.viewport.profile_id = id.clone()
+    m.config.active_profile_id = id
+    m.viewport.page_index = 0
+    m.viewport.folder_stack.clear()
+}
+
+/// Advance to the next page in the active profile (clears folder stack when page changes).
+pub fn next_page(mut m: DeckModel, wrap: bool) -> bool {
+    let prof_idx = active_profile_index(m)
+    let count = m.config.profiles[prof_idx].pages.len()
+    if (count == 0) {
+        return false
+    }
+    let cur = active_page_index(m)
+    let next = if (cur + 1 < count) {
+        cur + 1
+    } else if (wrap) {
+        0
+    } else {
+        return false
+    }
+    m.viewport.page_index = next.to_i64()
+    m.viewport.folder_stack.clear()
+    true
+}
+
+/// Move to the previous page in the active profile (clears folder stack when page changes).
+pub fn prev_page(mut m: DeckModel, wrap: bool) -> bool {
+    let prof_idx = active_profile_index(m)
+    let count = m.config.profiles[prof_idx].pages.len()
+    if (count == 0) {
+        return false
+    }
+    let cur = active_page_index(m)
+    let prev = if (cur > 0) {
+        cur - 1
+    } else if (wrap) {
+        count - 1
+    } else {
+        return false
+    }
+    m.viewport.page_index = prev.to_i64()
+    m.viewport.folder_stack.clear()
+    true
+}
+
+/// Jump to a 1-based page number inside the active profile.
+pub fn go_to_page(mut m: DeckModel, one_based_page: i64) fails { DeckError } {
+    let prof_idx = active_profile_index(m)
+    let count = m.config.profiles[prof_idx].pages.len().to_i64()
+    if (one_based_page < 1 || one_based_page > count) {
+        fail deck_err("page $one_based_page out of range [1, $count]")
+    }
+    m.viewport.page_index = one_based_page - 1
+    m.viewport.folder_stack.clear()
+}
+
+/// Push a folder onto the viewport stack (creating the folder in the active profile if missing).
+pub fn open_folder(mut m: DeckModel, folder_id: str, folder_name: str) fails { DeckError } {
+    let fid = folder_id.trim()
+    if (fid.is_empty()) {
+        fail deck_err("folder ID is required")
+    }
+    let prof_idx = active_profile_index(m)
+    let prof = clone_profile(m.config.profiles[prof_idx])
+    let name = if (folder_name.trim().is_empty()) { "Folder" } else { folder_name.trim() }
+    if (!prof.folders.contains(fid)) {
+        prof.folders.insert(fid.clone(), new_folder(fid, name))
+        m.config.profiles[prof_idx] = prof
+    }
+    m.viewport.folder_stack.push(FolderFrame { folder_id: fid, folder_name: name })
+}
+
+/// Pop the top folder from the viewport stack. Returns false if already at page root.
+pub fn close_folder(mut m: DeckModel) -> bool {
+    if (m.viewport.folder_stack.is_empty()) {
+        return false
+    }
+    let _ = m.viewport.folder_stack.pop() catch { NotFound { .. } => return false }
+    true
+}
+
+/// Clear the entire folder navigation stack back to the active page.
+pub fn reset_folder_stack(mut m: DeckModel) {
+    m.viewport.folder_stack.clear()
+}
+
+/// Read the slot bound at coordinates in the active container (folder or page).
+pub fn get_active_slot(m: DeckModel, coords: Coordinates) -> Option<SlotConfig> {
+    let key = slot_key(coords)
+    let prof = m.config.profiles[active_profile_index(m)]
+    if current_folder_id(m) is .Some(fid) {
+        if prof.folders.lookup(fid) is .Some(f) {
+            return f.slots.lookup(key)
+        }
+        return .None
+    }
+    let pg = prof.pages[active_page_index(m)]
+    pg.slots.lookup(key)
+}
+
+/// Bind or replace a slot at coordinates in the active container (folder or page).
+pub fn set_active_slot(mut m: DeckModel, coords: Coordinates, slot: SlotConfig) fails { DeckError } {
+    let prof_idx = active_profile_index(m)
+    let prof = clone_profile(m.config.profiles[prof_idx])
+    if (!grid_contains(prof.grid, coords)) {
+        fail deck_err("coordinates (${coords.row},${coords.col}) outside grid ${prof.grid.cols}x${prof.grid.rows}")
+    }
+    let key = slot_key(coords)
+    if current_folder_id(m) is .Some(fid) {
+        let .Some(f) = prof.folders.lookup(fid) else {
+            fail deck_err("folder '$fid' not found")
+        }
+        let fc = clone_folder(f)
+        fc.slots.insert(key, clone_slot(slot))
+        prof.folders.insert(fid, fc)
+    } else {
+        let pg_idx = active_page_index(m)
+        let pg = clone_page(prof.pages[pg_idx])
+        pg.slots.insert(key, clone_slot(slot))
+        prof.pages[pg_idx] = pg
+    }
+    m.config.profiles[prof_idx] = prof
+}
+
+/// Clear the slot binding at coordinates in the active container. Returns true if a slot existed.
+pub fn clear_active_slot(mut m: DeckModel, coords: Coordinates) -> bool {
+    let prof_idx = active_profile_index(m)
+    let prof = clone_profile(m.config.profiles[prof_idx])
+    let key = slot_key(coords)
+    let removed = false
+    if current_folder_id(m) is .Some(fid) {
+        if prof.folders.lookup(fid) is .Some(f) {
+            let fc = clone_folder(f)
+            if fc.slots.remove(key) is .Some(_) {
+                prof.folders.insert(fid, fc)
+                removed = true
+            }
+        }
+    } else {
+        let pg_idx = active_page_index(m)
+        let pg = clone_page(prof.pages[pg_idx])
+        if pg.slots.remove(key) is .Some(_) {
+            prof.pages[pg_idx] = pg
+            removed = true
+        }
+    }
+    if (removed) {
+        m.config.profiles[prof_idx] = prof
+    }
+    removed
+}
+
+/// Move a slot from one coordinate to another (overwriting destination if present).
+pub fn move_active_slot(mut m: DeckModel, src: Coordinates, dst: Coordinates) fails { DeckError } {
+    let prof = m.config.profiles[active_profile_index(m)]
+    if (!grid_contains(prof.grid, dst)) {
+        fail deck_err("destination (${dst.row},${dst.col}) outside grid")
+    }
+    if (src == dst) {
+        return
+    }
+    let .Some(slot) = get_active_slot(m, src) else {
+        fail deck_err("source slot (${src.row},${src.col}) is empty")
+    }
+    let _ = clear_active_slot(mut m, src)
+    set_active_slot(mut m, dst, slot)?
+}
+
+/// Swap two slot positions in the active container (handles empty slots cleanly).
+pub fn swap_active_slots(mut m: DeckModel, a: Coordinates, b: Coordinates) fails { DeckError } {
+    let prof = m.config.profiles[active_profile_index(m)]
+    if (!grid_contains(prof.grid, a) || !grid_contains(prof.grid, b)) {
+        fail deck_err("swap coordinates outside grid")
+    }
+    if (a == b) {
+        return
+    }
+    let slot_a = get_active_slot(m, a)
+    let slot_b = get_active_slot(m, b)
+    match slot_a {
+        .Some(sa) => set_active_slot(mut m, b, sa)?,
+        .None => { let _ = clear_active_slot(mut m, b) },
+    }
+    match slot_b {
+        .Some(sb) => set_active_slot(mut m, a, sb)?,
+        .None => { let _ = clear_active_slot(mut m, a) },
+    }
+}
+
+/// Read the dial slot bound at index in the active container.
+pub fn get_active_dial(m: DeckModel, index: i64) -> Option<SlotConfig> {
+    if (index < 0) {
+        return .None
+    }
+    let key = dial_key(index)
+    let prof = m.config.profiles[active_profile_index(m)]
+    if current_folder_id(m) is .Some(fid) {
+        if prof.folders.lookup(fid) is .Some(f) {
+            return f.dials.lookup(key)
+        }
+        return .None
+    }
+    prof.pages[active_page_index(m)].dials.lookup(key)
+}
+
+/// Bind or replace a dial slot at index in the active container.
+pub fn set_active_dial(mut m: DeckModel, index: i64, slot: SlotConfig) fails { DeckError } {
+    if (index < 0 || index >= MAX_DIALS) {
+        fail deck_err("dial index $index out of range [0, 15]")
+    }
+    let prof_idx = active_profile_index(m)
+    let prof = clone_profile(m.config.profiles[prof_idx])
+    let key = dial_key(index)
+    if current_folder_id(m) is .Some(fid) {
+        let .Some(f) = prof.folders.lookup(fid) else {
+            fail deck_err("folder '$fid' not found")
+        }
+        let fc = clone_folder(f)
+        fc.dials.insert(key, clone_slot(slot))
+        prof.folders.insert(fid, fc)
+    } else {
+        let pg_idx = active_page_index(m)
+        let pg = clone_page(prof.pages[pg_idx])
+        pg.dials.insert(key, clone_slot(slot))
+        prof.pages[pg_idx] = pg
+    }
+    m.config.profiles[prof_idx] = prof
+}
+
+/// Clear a dial slot in the active container.
+pub fn clear_active_dial(mut m: DeckModel, index: i64) -> bool {
+    if (index < 0) {
+        return false
+    }
+    let prof_idx = active_profile_index(m)
+    let prof = clone_profile(m.config.profiles[prof_idx])
+    let key = dial_key(index)
+    let removed = false
+    if current_folder_id(m) is .Some(fid) {
+        if prof.folders.lookup(fid) is .Some(f) {
+            let fc = clone_folder(f)
+            if fc.dials.remove(key) is .Some(_) {
+                prof.folders.insert(fid, fc)
+                removed = true
+            }
+        }
+    } else {
+        let pg_idx = active_page_index(m)
+        let pg = clone_page(prof.pages[pg_idx])
+        if pg.dials.remove(key) is .Some(_) {
+            prof.pages[pg_idx] = pg
+            removed = true
+        }
+    }
+    if (removed) {
+        m.config.profiles[prof_idx] = prof
+    }
+    removed
+}
+
+/// Resize the active profile's grid dimensions (validates bounds; preserves existing slots).
+pub fn resize_active_grid(mut m: DeckModel, grid: GridSize) fails { DeckError } {
+    validate_grid(grid)?
+    let prof_idx = active_profile_index(m)
+    let prof = clone_profile(m.config.profiles[prof_idx])
+    prof.grid = grid
+    m.config.profiles[prof_idx] = prof
+}
+
+/// Add a new page to the active profile and return its 0-based index.
+pub fn add_page(mut m: DeckModel, name: str) -> u64 needs { std.sys.Random } {
+    let prof_idx = active_profile_index(m)
+    let prof = clone_profile(m.config.profiles[prof_idx])
+    let page_num = prof.pages.len() + 1
+    let label = if (name.trim().is_empty()) { "Page $page_num" } else { name.trim() }
+    prof.pages.push(new_page(new_uuid(), label))
+    let new_idx = prof.pages.len() - 1
+    m.config.profiles[prof_idx] = prof
+    new_idx
+}
+
+/// Remove a page by index from the active profile (must leave at least one page).
+pub fn remove_page(mut m: DeckModel, page_idx: u64) fails { DeckError } {
+    let prof_idx = active_profile_index(m)
+    let prof = clone_profile(m.config.profiles[prof_idx])
+    if (prof.pages.len() <= 1) {
+        fail deck_err("cannot remove the last page in a profile")
+    }
+    if (page_idx >= prof.pages.len()) {
+        fail deck_err("page index $page_idx out of range")
+    }
+    let next_pages: Vec<Page> = []
+    for i in 0..prof.pages.len() {
+        if (i != page_idx) {
+            next_pages.push(clone_page(prof.pages[i]))
+        }
+    }
+    let next_len = next_pages.len()
+    prof.pages = next_pages
+    m.config.profiles[prof_idx] = prof
+    if (m.viewport.page_index.to_u64() >= next_len) {
+        m.viewport.page_index = (next_len - 1).to_i64()
+    }
+    m.viewport.folder_stack.clear()
+}
+
+/// Result of looking up a slot anywhere in the config by its context UUID.
+@derive(std.Eq, std.Show)
+pub struct SlotLocation {
+    pub profile_id: str,
+    pub page_id: str,
+    pub folder_id: str,
+    pub is_dial: bool,
+    pub key: str,
+    pub slot: SlotConfig,
+}
+
+/// Search all profiles, pages, folders, and dials for a slot matching `context`.
+pub fn find_slot_by_context(cfg: Config, context: str) -> Option<SlotLocation> {
+    let target = context.trim()
+    if (target.is_empty()) {
+        return .None
+    }
+    for prof in cfg.profiles {
+        for pg in prof.pages {
+            let found: Option<SlotLocation> = .None
+            pg.slots.for_each { k, s =>
+                if (found.is_none() && s.context == target) {
+                    found = .Some(SlotLocation {
+                        profile_id: prof.id.clone(),
+                        page_id: pg.id.clone(),
+                        folder_id: "",
+                        is_dial: false,
+                        key: k.clone(),
+                        slot: clone_slot(s),
+                    })
+                }
+            }
+            if (found.is_some()) {
+                return found
+            }
+            pg.dials.for_each { k, s =>
+                if (found.is_none() && s.context == target) {
+                    found = .Some(SlotLocation {
+                        profile_id: prof.id.clone(),
+                        page_id: pg.id.clone(),
+                        folder_id: "",
+                        is_dial: true,
+                        key: k.clone(),
+                        slot: clone_slot(s),
+                    })
+                }
+            }
+            if (found.is_some()) {
+                return found
+            }
+        }
+        let ffound: Option<SlotLocation> = .None
+        prof.folders.for_each { fid, f =>
+            if (ffound.is_some()) {
+                return
+            }
+            f.slots.for_each { k, s =>
+                if (ffound.is_none() && s.context == target) {
+                    ffound = .Some(SlotLocation {
+                        profile_id: prof.id.clone(),
+                        page_id: "",
+                        folder_id: fid.clone(),
+                        is_dial: false,
+                        key: k.clone(),
+                        slot: clone_slot(s),
+                    })
+                }
+            }
+            if (ffound.is_some()) {
+                return
+            }
+            f.dials.for_each { k, s =>
+                if (ffound.is_none() && s.context == target) {
+                    ffound = .Some(SlotLocation {
+                        profile_id: prof.id.clone(),
+                        page_id: "",
+                        folder_id: fid.clone(),
+                        is_dial: true,
+                        key: k.clone(),
+                        slot: clone_slot(s),
+                    })
+                }
+            }
+        }
+        if (ffound.is_some()) {
+            return ffound
+        }
+    }
+    .None
+}

@@ -1,0 +1,403 @@
+namespace pc_sdplugin
+
+// Bundle discovery (Elgato, OpenDeck, default sdplugins/, extraPaths) and
+// OpenAction Marketplace catalogue JSON parser/filter.
+// Ported from pkg/sdplugin/catalogue.go and discovery helpers in manifest.go.
+
+pub const DEFAULT_OPENACTION_CATALOGUE_URL: str = "https://openactionapi.github.io/plugins/catalogue.json"
+pub const MAX_CATALOGUE_BYTES: u64 = 8 * 1024 * 1024
+
+/// Single installable plugin entry from the OpenAction Marketplace catalogue.
+@derive(std.Eq, std.Show, std.Json)
+pub struct CatalogueEntry {
+    pub id: str = "",
+    pub name: str = "",
+    @std.Json(omit_empty)
+    pub author: str = "",
+    @std.Json(omit_empty)
+    pub description: str = "",
+    @std.Json(omit_empty)
+    pub version: str = "",
+    @std.Json(omit_empty)
+    pub category: str = "",
+    @std.Json(omit_empty)
+    pub repository: str = "",
+    @std.Json(rename: "download_url", omit_empty)
+    pub download_url: str = "",
+    @std.Json(omit_empty)
+    pub sha256: str = "",
+    @std.Json(rename: "icon", omit_empty)
+    pub icon_url: str = "",
+    @std.Json(omit_empty)
+    pub os: Vec<str> = [],
+    @std.Json(omit_empty)
+    pub flags: Map<str, bool> = Map.new(),
+}
+
+/// Report whether the catalogue entry carries the `ai_assisted` flag.
+pub fn CatalogueEntry.is_ai_assisted(e: CatalogueEntry) -> bool {
+    match e.flags.lookup("ai_assisted") {
+        .Some(v) => v,
+        .None => false,
+    }
+}
+
+/// Deep-clone a `CatalogueEntry`.
+pub fn clone_catalogue_entry(e: CatalogueEntry) -> CatalogueEntry {
+    let flags_copy: Map<str, bool> = Map.new()
+    e.flags.for_each { k, v =>
+        flags_copy.insert(k.clone(), v)
+    }
+    CatalogueEntry {
+        id: e.id.clone(),
+        name: e.name.clone(),
+        author: e.author.clone(),
+        description: e.description.clone(),
+        version: e.version.clone(),
+        category: e.category.clone(),
+        repository: e.repository.clone(),
+        download_url: e.download_url.clone(),
+        sha256: e.sha256.clone(),
+        icon_url: e.icon_url.clone(),
+        os: clone_str_vec(e.os),
+        flags: flags_copy,
+    }
+}
+
+/// Return the OS-standard Elgato Stream Deck plugins directory if known.
+pub fn default_elgato_plugins_dir(os_name: str, app_data: str, home: str) -> str {
+    let os = ascii_lower(os_name)
+    if (os == "windows") {
+        let ad = app_data.trim()
+        if (!ad.is_empty()) {
+            return join_path(ad, "Elgato/StreamDeck/Plugins")
+        }
+    } else if (os == "darwin" || os == "macos") {
+        let h = home.trim()
+        if (!h.is_empty()) {
+            return join_path(h, "Library/Application Support/com.elgato.StreamDeck/Plugins")
+        }
+    }
+    ""
+}
+
+/// Return the OS-standard OpenDeck plugins directory if known.
+pub fn default_opendeck_plugins_dir(
+    os_name: str,
+    app_data: str,
+    xdg_config_home: str,
+    home: str,
+) -> str {
+    let os = ascii_lower(os_name)
+    if (os == "windows") {
+        let ad = app_data.trim()
+        if (!ad.is_empty()) {
+            return join_path(ad, "opendeck/plugins")
+        }
+    } else if (os == "darwin" || os == "macos") {
+        let h = home.trim()
+        if (!h.is_empty()) {
+            return join_path(h, "Library/Application Support/opendeck/plugins")
+        }
+    } else if (os == "linux") {
+        let xdg = xdg_config_home.trim()
+        if (!xdg.is_empty()) {
+            return join_path(xdg, "opendeck/plugins")
+        }
+        let h = home.trim()
+        if (!h.is_empty()) {
+            return join_path(h, ".config/opendeck/plugins")
+        }
+    }
+    ""
+}
+
+/// Options controlling which default plugin locations are scanned.
+@derive(std.Eq, Copy, std.Show)
+pub struct DiscoveryOptions {
+    pub scan_elgato: bool = false,
+    pub scan_opendeck: bool = false,
+}
+
+/// Build the ordered list of directories to scan for `.sdPlugin` bundles.
+pub fn discovery_search_paths(
+    default_dir: str,
+    opts: DiscoveryOptions,
+    elgato_dir: str,
+    opendeck_dir: str,
+    extra_paths: [str],
+) -> Vec<str> {
+    let out: Vec<str> = []
+    if (!default_dir.trim().is_empty()) {
+        out.push(default_dir.trim())
+    }
+    if (opts.scan_elgato && !elgato_dir.trim().is_empty()) {
+        out.push(elgato_dir.trim())
+    }
+    if (opts.scan_opendeck && !opendeck_dir.trim().is_empty()) {
+        out.push(opendeck_dir.trim())
+    }
+    for i in 0..extra_paths.len() {
+        let p = extra_paths[i].trim()
+        if (!p.is_empty()) {
+            out.push(p)
+        }
+    }
+    out
+}
+
+/// Discover all valid `*.sdPlugin` bundle directories under `search_paths` via `std.sys.Fs`.
+/// Accepts either direct `*.sdPlugin` folders or parent folders containing `*.sdPlugin` subdirectories.
+pub fn discover_bundles(search_paths: [str], os_name: str) -> Vec<str> needs { std.sys.Fs } {
+    let seen: Set<str> = Set.new()
+    let out: Vec<str> = []
+    let is_win = ascii_lower(os_name) == "windows"
+
+    for i in 0..search_paths.len() {
+        let raw = search_paths[i].trim()
+        if (raw.is_empty()) {
+            continue
+        }
+        let norm = normalize_slashes(raw)
+        if (ascii_lower(norm).ends_with(".sdplugin")) {
+            if (fs_exists(join_path(norm, "manifest.json"))) {
+                let key = if (is_win) { ascii_lower(norm) } else { norm.clone() }
+                if (!seen.contains(key)) {
+                    let _ = seen.insert(key)
+                    out.push(norm)
+                }
+            }
+            continue
+        }
+        let entries = std.sys.Fs.list(norm) catch {
+            std.sys.IoError { .. } => continue,
+        }
+        for ei in 0..entries.len() {
+            let entry = entries[ei]
+            if (entry.kind != .Dir) {
+                continue
+            }
+            if (!ascii_lower(entry.name).ends_with(".sdplugin")) {
+                continue
+            }
+            let full = normalize_slashes(join_path(norm, entry.name))
+            if (fs_exists(join_path(full, "manifest.json"))) {
+                let key = if (is_win) { ascii_lower(full) } else { full.clone() }
+                if (!seen.contains(key)) {
+                    let _ = seen.insert(key)
+                    out.push(full)
+                }
+            }
+        }
+    }
+    out.sort()
+    out
+}
+
+/// Derive the `/icons` base URL from a catalogue JSON URL.
+pub fn derive_icon_base_url(catalogue_url: str) -> str {
+    let u = catalogue_url.trim()
+    let sep = u.find("://") catch { NotFound => return "" }
+    let after = u[(sep + 3)..u.len()].clone()
+    let path_start = try {
+        let pos = after.find("/")?
+        sep + 3 + pos
+    } catch {
+        NotFound => u.len()
+    }
+    let origin = u[0..path_start].clone()
+    let path_part = if (path_start < u.len()) { u[path_start..u.len()].clone() } else { "" }
+    // Strip query & fragment
+    path_part = try {
+        let qpos = path_part.find("?")?
+        path_part[0..qpos].clone()
+    } catch {
+        NotFound => path_part
+    }
+    path_part = try {
+        let hpos = path_part.find("#")?
+        path_part[0..hpos].clone()
+    } catch {
+        NotFound => path_part
+    }
+    let dir = parent_path(path_part)
+    if (dir.is_empty() || dir == "." || dir == "/") {
+        return "$origin/icons"
+    }
+    "$origin${dir}/icons"
+}
+
+/// Extract `(owner, repo)` from a `https://github.com/<owner>/<repo>` URL.
+pub fn parse_github_repo(raw_url: str) -> Option<(str, str)> {
+    let u = raw_url.trim()
+    let sep = u.find("://") catch { NotFound => return .None }
+    let rest = u[(sep + 3)..u.len()].clone()
+    let slash = rest.find("/") catch { NotFound => return .None }
+    let host = ascii_lower(rest[0..slash].clone())
+    if (host != "github.com") {
+        return .None
+    }
+    let tail = rest[(slash + 1)..rest.len()].clone()
+    tail = try {
+        let qp = tail.find("?")?
+        tail[0..qp].clone()
+    } catch {
+        NotFound => tail
+    }
+    tail = try {
+        let hp = tail.find("#")?
+        tail[0..hp].clone()
+    } catch {
+        NotFound => tail
+    }
+    let parts = tail.split("/")
+    let owner = ""
+    let repo = ""
+    for i in 0..parts.len() {
+        let p = parts[i].trim()
+        if (p.is_empty()) {
+            continue
+        }
+        if (owner.is_empty()) {
+            owner = p
+        } else if (repo.is_empty()) {
+            repo = trim_suffix(p, ".git")
+            break
+        }
+    }
+    if (owner.is_empty() || repo.is_empty()) {
+        return .None
+    }
+    .Some((owner, repo))
+}
+
+/// Parse an OpenAction Marketplace `catalogue.json` payload (supports array,
+/// `{"plugins": [...]}` wrapper, and OpenAction's `map[pluginID]entry` object).
+pub fn parse_catalogue_json(raw: [u8], catalogue_url: str) -> Vec<CatalogueEntry> fails { SDPluginError } {
+    if (raw.len() == 0) {
+        fail .InvalidJson { detail: "empty OpenAction catalogue response" }
+    }
+    if (raw.len() > MAX_CATALOGUE_BYTES) {
+        fail .PayloadTooLarge { size: raw.len(), limit: MAX_CATALOGUE_BYTES }
+    }
+    let text = std.text.from_utf8_slice(raw) catch {
+        _ => fail .InvalidJson { detail: "catalogue is not valid UTF-8" }
+    }
+    let trimmed = text.trim()
+    if (trimmed.is_empty()) {
+        fail .InvalidJson { detail: "empty OpenAction catalogue response" }
+    }
+
+    let raw_entries: Vec<CatalogueEntry> = []
+    if (trimmed.starts_with("[")) {
+        raw_entries = std.json.decode(trimmed) catch {
+            e => fail .InvalidJson { detail: "parse OpenAction catalogue array: ${e.format()}" }
+        }
+    } else if (trimmed.starts_with("{")) {
+        let val: std.json.Value = std.json.decode(trimmed) catch {
+            e => fail .InvalidJson { detail: "parse OpenAction catalogue object: ${e.format()}" }
+        }
+        let .Some(fields) = json_val_obj_map(val) else {
+            fail .InvalidJson { detail: "unexpected OpenAction catalogue JSON format" }
+        }
+        let used_wrapped = false
+        if (fields.lookup("plugins") is .Some(pv)) {
+            if (json_val_list(pv) is .Some(items)) {
+                let enc = std.json.encode(json_vec_to_list(items))
+                raw_entries = std.json.decode(enc) catch {
+                    e => fail .InvalidJson { detail: "parse wrapped plugins array: ${e.format()}" }
+                }
+                used_wrapped = true
+            }
+        }
+        if (!used_wrapped) {
+            fields.for_each { id, entry_val =>
+                let enc = std.json.encode(entry_val)
+                let decoded: Option<CatalogueEntry> = try { .Some(std.json.decode<CatalogueEntry>(enc)?) } catch {
+                    std.json.Bad { .. } => .None,
+                }
+                if (decoded is .Some(item)) {
+                    if (item.id.trim().is_empty()) {
+                        item.id = id.trim()
+                    }
+                    raw_entries.push(item)
+                }
+            }
+        }
+    } else {
+        fail .InvalidJson { detail: "unexpected OpenAction catalogue JSON format" }
+    }
+
+    let icon_base = derive_icon_base_url(catalogue_url)
+    let cleaned: Vec<CatalogueEntry> = Vec.with_capacity<CatalogueEntry>(raw_entries.len())
+    for i in 0..raw_entries.len() {
+        let e = raw_entries[i]
+        let id = e.id.trim()
+        if (id.is_empty()) {
+            continue
+        }
+        let name = e.name.trim()
+        let icon_url = e.icon_url.trim()
+        if (icon_url.is_empty() && !icon_base.is_empty()) {
+            icon_url = "$icon_base/${url_encode_segment(id)}.png"
+        }
+        let flags_copy: Map<str, bool> = Map.new()
+        e.flags.for_each { k, v =>
+            flags_copy.insert(k.clone(), v)
+        }
+        cleaned.push(CatalogueEntry {
+            id: id.clone(),
+            name: if (name.is_empty()) { id } else { name },
+            author: e.author.trim(),
+            description: e.description.trim(),
+            version: e.version.trim(),
+            category: e.category.trim(),
+            repository: e.repository.trim(),
+            download_url: e.download_url.trim(),
+            sha256: e.sha256.trim(),
+            icon_url,
+            os: clone_str_vec(e.os),
+            flags: flags_copy,
+        })
+    }
+
+    cleaned.sort_by { a, b =>
+        let an = ascii_lower(a.name)
+        let bn = ascii_lower(b.name)
+        if (an < bn) {
+            .Less
+        } else if (an > bn) {
+            .Greater
+        } else if (a.id < b.id) {
+            .Less
+        } else if (a.id > b.id) {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+    cleaned
+}
+
+/// Filter catalogue entries case-insensitively across ID, Name, Author, Description, and Category.
+pub fn filter_catalogue(entries: [CatalogueEntry], query: str) -> Vec<CatalogueEntry> {
+    let q = ascii_lower(query.trim())
+    let out: Vec<CatalogueEntry> = []
+    if (q.is_empty()) {
+        for i in 0..entries.len() {
+            out.push(clone_catalogue_entry(entries[i]))
+        }
+        return out
+    }
+    for i in 0..entries.len() {
+        let e = entries[i]
+        if (ascii_lower(e.name).contains(q)
+            || ascii_lower(e.id).contains(q)
+            || ascii_lower(e.author).contains(q)
+            || ascii_lower(e.description).contains(q)
+            || ascii_lower(e.category).contains(q)) {
+            out.push(clone_catalogue_entry(e))
+        }
+    }
+    out
+}

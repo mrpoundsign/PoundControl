@@ -1,0 +1,245 @@
+namespace pc_platform
+
+// Global desktop keyboard shortcut parser, formatter, and manager.
+// Direct port of internal/hotkey/hotkey.go.
+
+pub const MOD_ALT: u32 = 0x0001u32
+pub const MOD_CONTROL: u32 = 0x0002u32
+pub const MOD_SHIFT: u32 = 0x0004u32
+pub const MOD_WIN: u32 = 0x0008u32
+pub const MOD_NOREPEAT: u32 = 0x4000u32
+
+@derive(Eq, Show)
+pub struct HotkeyError {
+    pub message: str
+}
+
+@derive(Eq, Show)
+pub struct HotkeySpec {
+    pub ctrl: bool
+    pub shift: bool
+    pub alt: bool
+    pub win: bool
+    pub key: str
+    pub win_mod: u32
+    pub win_vk: u32
+}
+
+pub fn HotkeySpec.format(s: HotkeySpec) -> str {
+    let parts: Vec<str> = []
+    if (s.ctrl) { parts.push("Ctrl") }
+    if (s.shift) { parts.push("Shift") }
+    if (s.alt) { parts.push("Alt") }
+    if (s.win) { parts.push("Win") }
+    if (!s.key.is_empty()) { parts.push(s.key.clone()) }
+    std.text.join(parts, "+")
+}
+
+fn requires_global_modifier(key: str) -> bool {
+    if (key.len() == 1) {
+        return true
+    }
+    key == "Space" || key == "Tab" || key == "Backspace" || key == "Enter" ||
+        key == "Up" || key == "Down" || key == "Left" || key == "Right"
+}
+
+fn parse_fn_key_index(upper: str) -> Option<u32> {
+    if (upper.len() < 2 || upper.len() > 3 || upper.byte(0) != 'F') {
+        return .None
+    }
+    let rest = upper[1..upper.len()]
+    let idx = std.num.parse_u64(rest) catch {
+        std.Malformed { .. } => return .None
+        std.Overflow { .. } => return .None
+    }
+    if (idx >= 1 && idx <= 24) {
+        .Some(idx.to_u32())
+    } else {
+        .None
+    }
+}
+
+fn resolve_hotkey_key_vk(token: str) -> Option<(str, u32)> {
+    let upper = ascii_upper_str(token.trim())
+    if (upper.len() == 1) {
+        let b = upper.byte(0)
+        if ((b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')) {
+            return .Some((upper, b.to_u32()))
+        }
+    }
+    if (parse_fn_key_index(upper) is .Some(n)) {
+        return .Some(("F${n}", 0x70u32 + n - 1u32))
+    }
+    if (upper == "ENTER" || upper == "RETURN") { return .Some(("Enter", 0x0Du32)) }
+    if (upper == "SPACE") { return .Some(("Space", 0x20u32)) }
+    if (upper == "TAB") { return .Some(("Tab", 0x09u32)) }
+    if (upper == "BACKSPACE" || upper == "BACK") { return .Some(("Backspace", 0x08u32)) }
+    if (upper == "INSERT" || upper == "INS") { return .Some(("Insert", 0x2Du32)) }
+    if (upper == "DELETE" || upper == "DEL") { return .Some(("Delete", 0x2Eu32)) }
+    if (upper == "HOME") { return .Some(("Home", 0x24u32)) }
+    if (upper == "END") { return .Some(("End", 0x23u32)) }
+    if (upper == "PAGEUP" || upper == "PGUP" || upper == "PRIOR") { return .Some(("PageUp", 0x21u32)) }
+    if (upper == "PAGEDOWN" || upper == "PGDN" || upper == "NEXT") { return .Some(("PageDown", 0x22u32)) }
+    if (upper == "UP") { return .Some(("Up", 0x26u32)) }
+    if (upper == "DOWN") { return .Some(("Down", 0x28u32)) }
+    if (upper == "LEFT") { return .Some(("Left", 0x25u32)) }
+    if (upper == "RIGHT") { return .Some(("Right", 0x27u32)) }
+    if (upper == "PAUSE") { return .Some(("Pause", 0x13u32)) }
+    .None
+}
+
+// Parses and normalizes a global hotkey specification such as "Ctrl+Shift+M" or "F13".
+pub fn parse_hotkey(raw: str) -> HotkeySpec fails { HotkeyError } {
+    let trimmed = raw.trim()
+    if (trimmed.is_empty()) {
+        fail HotkeyError { message: "hotkey cannot be empty" }
+    }
+    let ctrl = false
+    let shift = false
+    let alt = false
+    let win = false
+    let key = ""
+    let vk: u32 = 0u32
+
+    for part in trimmed.split("+") {
+        let token = part.trim()
+        if (token.is_empty()) { continue }
+        let lower = ascii_lower_str(token)
+        if (lower == "ctrl" || lower == "control") {
+            ctrl = true
+        } else if (lower == "shift") {
+            shift = true
+        } else if (lower == "alt") {
+            alt = true
+        } else if (lower == "win" || lower == "super" || lower == "meta" || lower == "cmd") {
+            win = true
+        } else {
+            if (!key.is_empty()) {
+                fail HotkeyError { message: "multiple non-modifier keys in '${raw}'" }
+            }
+            let .Some((canon, code)) = resolve_hotkey_key_vk(token) else {
+                fail HotkeyError { message: "unsupported hotkey key '${token}'" }
+            }
+            key = canon
+            vk = code
+        }
+    }
+
+    if (key.is_empty()) {
+        fail HotkeyError { message: "hotkey '${raw}' must include a non-modifier key" }
+    }
+    if (requires_global_modifier(key) && !ctrl && !shift && !alt && !win) {
+        fail HotkeyError { message: "key '${key}' requires at least one modifier for global use" }
+    }
+
+    let mod_mask = MOD_NOREPEAT
+    if (ctrl) { mod_mask = mod_mask | MOD_CONTROL }
+    if (shift) { mod_mask = mod_mask | MOD_SHIFT }
+    if (alt) { mod_mask = mod_mask | MOD_ALT }
+    if (win) { mod_mask = mod_mask | MOD_WIN }
+
+    HotkeySpec {
+        ctrl: ctrl
+        shift: shift
+        alt: alt
+        win: win
+        key: key
+        win_mod: mod_mask
+        win_vk: vk
+    }
+}
+
+@derive(Eq, Show)
+pub struct HotkeyBinding {
+    pub row: u32
+    pub col: u32
+    pub hotkey: str
+}
+
+@derive(Eq, Show)
+pub struct RegisteredHotkey {
+    pub id: i32
+    pub spec: HotkeySpec
+    pub row: u32
+    pub col: u32
+}
+
+// Pure-Blood manager tracking validated/deduplicated bindings and suspension state.
+// Callers synchronize `m.registered` with HotkeySys (or a mock backend in tests).
+pub struct HotkeyManager {
+    pub registered: Vec<RegisteredHotkey>
+    pub suspended: bool
+    pub last_signature: str
+    pub active_count: u64
+}
+
+pub fn HotkeyManager.new() -> HotkeyManager {
+    HotkeyManager {
+        registered: []
+        suspended: false
+        last_signature: ""
+        active_count: 0
+    }
+}
+
+// Validates, deduplicates, and computes the canonical registration set.
+// Returns true if the effective binding signature changed.
+pub fn HotkeyManager.sync_bindings(mut m: HotkeyManager, bindings: [HotkeyBinding]) -> bool {
+    let parsed: Vec<RegisteredHotkey> = []
+    let seen: Set<str> = Set.new()
+    let sig = ""
+
+    for b in bindings {
+        if (b.hotkey.trim().is_empty()) { continue }
+        let spec = parse_hotkey(b.hotkey) catch { HotkeyError { .. } => continue }
+        let canon = spec.format()
+        if (seen.contains(canon)) { continue }
+        let _ = seen.insert(canon.clone())
+        let id = (parsed.len() + 1).to_i32()
+        sig.push("${canon}@${b.row},${b.col};")
+        parsed.push(RegisteredHotkey {
+            id: id
+            spec: move spec
+            row: b.row
+            col: b.col
+        })
+    }
+
+    if (sig == m.last_signature) {
+        return false
+    }
+    m.last_signature = sig
+    m.registered = parsed
+    m.active_count = if (m.suspended) { 0 } else { m.registered.len() }
+    true
+}
+
+pub fn HotkeyManager.set_suspended(mut m: HotkeyManager, paused: bool) {
+    m.suspended = paused
+    m.active_count = if (paused) { 0 } else { m.registered.len() }
+}
+
+pub fn HotkeyManager.lookup_by_id(m: HotkeyManager, id: i32) -> Option<(u32, u32)> {
+    for r in m.registered.view_of() {
+        if (r.id == id) {
+            return .Some((r.row, r.col))
+        }
+    }
+    .None
+}
+
+// Applies the current manager bindings to the native OS HotkeySys backend.
+pub fn HotkeyManager.apply_os(mut m: HotkeyManager) -> i32 needs { HotkeySys } {
+    let _ = HotkeySys.stop()
+    let _ = HotkeySys.clear()
+    if (m.suspended || m.registered.is_empty() || HotkeySys.available() == 0) {
+        m.active_count = 0
+        return 0
+    }
+    for r in m.registered.view_of() {
+        let _ = HotkeySys.add(r.id, r.spec.win_mod, r.spec.win_vk)
+    }
+    let reg = HotkeySys.start()
+    m.active_count = if (reg > 0) { reg.to_u64() } else { 0 }
+    reg
+}

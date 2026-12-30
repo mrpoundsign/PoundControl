@@ -1,0 +1,645 @@
+namespace pc_builtin
+
+// Built-in Soundboard plugin provider wired to pc-audio Mixer and ClipCache.
+// Ported from pkg/builtin/soundboard/provider.go with Overlap, Restart, Toggle,
+// and Hold play modes, fade-out, stop all, master volume dial/mute, and output device selection.
+
+pub const SOUNDBOARD_PLUGIN_UUID: str = "com.github.mrpoundsign.poundcontrol.soundboard"
+
+pub const SOUNDBOARD_ACTION_PLAY: str = "com.github.mrpoundsign.poundcontrol.soundboard.play"
+pub const SOUNDBOARD_ACTION_STOP_ALL: str = "com.github.mrpoundsign.poundcontrol.soundboard.stopAll"
+pub const SOUNDBOARD_ACTION_VOLUME: str = "com.github.mrpoundsign.poundcontrol.soundboard.volume"
+pub const SOUNDBOARD_ACTION_OUTPUT_DEVICE: str = "com.github.mrpoundsign.poundcontrol.soundboard.device.select"
+
+pub const SOUNDBOARD_OPTIONS_KEY_OUTPUT_DEVICES: str = "soundboard.outputDevices"
+
+pub const SOUNDBOARD_DEFAULT_CACHE_BYTES: u64 = 64 * 1024 * 1024
+pub const SOUNDBOARD_MISSING_BG_COLOR: str = "#5C1922"
+pub const SOUNDBOARD_MISSING_ACCENT_COLOR: str = "#EF4444"
+pub const SOUNDBOARD_MISSING_SUBTITLE: str = "MISSING"
+
+/// Runtime state for the built-in Soundboard provider.
+pub struct SoundboardProvider {
+    pub mixer: pc_audio.Mixer,
+    pub cache: pc_audio.ClipCache,
+    pub master_volume_pct: i64,
+    pub muted: bool,
+    pub max_voices: u64,
+    pub disabled: bool,
+}
+
+pub fn new_soundboard_provider() -> SoundboardProvider {
+    SoundboardProvider {
+        mixer: pc_audio.Mixer.new(),
+        cache: pc_audio.ClipCache.new(SOUNDBOARD_DEFAULT_CACHE_BYTES),
+        master_volume_pct: 100,
+        muted: false,
+        max_voices: pc_audio.DEFAULT_MAX_VOICES,
+        disabled: false,
+    }
+}
+
+/// Parse a play mode setting string into `pc_audio.PlayMode`.
+pub fn parse_play_mode(raw: str) -> pc_audio.PlayMode {
+    let k = ascii_lower(raw.trim())
+    if (k == "overlap") {
+        return .Overlap
+    }
+    if (k == "toggle") {
+        return .Toggle
+    }
+    if (k == "hold") {
+        return .Hold
+    }
+    .Restart
+}
+
+pub fn play_mode_str(m: pc_audio.PlayMode) -> str {
+    match m {
+        .Overlap => "overlap",
+        .Restart => "restart",
+        .Toggle => "toggle",
+        .Hold => "hold",
+    }
+}
+
+// --- Manifest & 4 Action Descriptors ---
+
+pub fn soundboard_manifest() -> pc_plugin.Manifest {
+    pc_plugin.Manifest {
+        uuid: SOUNDBOARD_PLUGIN_UUID,
+        name: "Soundboard",
+        version: "0.2.1",
+        author: "PoundControl",
+        description: "Play WAV, MP3, OGG, and FLAC soundboard clips with polyphonic mixing, fade-out, and output device routing.",
+        icon: "",
+        category_icon: "",
+        provider: .Builtin,
+        required: false,
+        global_settings_schema: [
+            pc_plugin.SettingField {
+                key: "outputDevice",
+                label: "Output Audio Device",
+                field_type: .DynamicSelect,
+                section: "",
+                default_value: .Some(json_str(pc_audio.SYSTEM_DEFAULT_DEVICE)),
+                placeholder: pc_audio.SYSTEM_DEFAULT_DEVICE,
+                help: "Audio playback device used for all Soundboard buttons.",
+                options: [],
+                options_key: SOUNDBOARD_OPTIONS_KEY_OUTPUT_DEVICES,
+                file_extensions: [],
+                required: false,
+                visible_when: .None,
+            },
+            pc_plugin.SettingField {
+                key: "masterVolume",
+                label: "Master Volume (%)",
+                field_type: .Number,
+                section: "",
+                default_value: .Some(json_i64(100)),
+                placeholder: "100",
+                help: "Global loudness scaling across all Soundboard buttons (0 to 100%).",
+                options: [],
+                options_key: "",
+                file_extensions: [],
+                required: false,
+                visible_when: .None,
+            },
+            pc_plugin.SettingField {
+                key: "maxVoices",
+                label: "Max Simultaneous Sounds",
+                field_type: .Number,
+                section: pc_plugin.SECTION_ADVANCED,
+                default_value: .Some(json_i64(pc_audio.DEFAULT_MAX_VOICES.to_i64())),
+                placeholder: "16",
+                help: "Maximum overlapping clips mixed simultaneously (1 to 64).",
+                options: [],
+                options_key: "",
+                file_extensions: [],
+                required: false,
+                visible_when: .None,
+            },
+        ],
+        actions: soundboard_actions(),
+    }
+}
+
+pub fn soundboard_actions() -> Vec<pc_plugin.ActionDescriptor> {
+    [
+        pc_plugin.ActionDescriptor {
+            uuid: SOUNDBOARD_ACTION_PLAY,
+            plugin_uuid: SOUNDBOARD_PLUGIN_UUID,
+            name: "Play Sound",
+            category: "Soundboard",
+            tooltip: "Play an audio file (WAV, MP3, OGG, FLAC) through the Soundboard output device",
+            icon: "",
+            default_title: "Sound",
+            default_color: "#A855F7",
+            default_image: pc_tile.icon_soundwave(),
+            hide_title: false,
+            hidden: false,
+            controllers: [.Keypad],
+            settings_schema: [
+                pc_plugin.SettingField {
+                    key: "filePath",
+                    label: "Audio File",
+                    field_type: .File,
+                    section: "",
+                    default_value: .None,
+                    placeholder: "C:\\Sounds\\airhorn.wav",
+                    help: "Supports WAV, FLAC, OGG Opus, and platform-decoded MP3/MP4.",
+                    options: [],
+                    options_key: "",
+                    file_extensions: [".wav", ".flac", ".ogg", ".mp3", ".m4a"],
+                    required: true,
+                    visible_when: .None,
+                },
+                pc_plugin.SettingField {
+                    key: "volume",
+                    label: "Clip Volume (%)",
+                    field_type: .Number,
+                    section: "",
+                    default_value: .Some(json_i64(100)),
+                    placeholder: "100",
+                    help: "Per-button loudness from 0 to 150%.",
+                    options: [],
+                    options_key: "",
+                    file_extensions: [],
+                    required: false,
+                    visible_when: .None,
+                },
+                pc_plugin.SettingField {
+                    key: "mode",
+                    label: "Playback Mode",
+                    field_type: .Select,
+                    section: "",
+                    default_value: .Some(json_str("restart")),
+                    placeholder: "",
+                    help: "",
+                    options: [
+                        make_select_option("Restart (stop & replay)", "restart"),
+                        make_select_option("Overlap (layer multiple)", "overlap"),
+                        make_select_option("Toggle (play / stop)", "toggle"),
+                        make_select_option("Hold (play while pressed)", "hold"),
+                    ],
+                    options_key: "",
+                    file_extensions: [],
+                    required: false,
+                    visible_when: .None,
+                },
+                pc_plugin.SettingField {
+                    key: "stopOthers",
+                    label: "Stop Other Sounds on Play",
+                    field_type: .Bool,
+                    section: "",
+                    default_value: .Some(json_bool(false)),
+                    placeholder: "",
+                    help: "Stop all other playing soundboard buttons when this clip starts.",
+                    options: [],
+                    options_key: "",
+                    file_extensions: [],
+                    required: false,
+                    visible_when: .None,
+                },
+                pc_plugin.SettingField {
+                    key: "fadeOutMs",
+                    label: "Stop Fade Out (ms)",
+                    field_type: .Number,
+                    section: pc_plugin.SECTION_ADVANCED,
+                    default_value: .Some(json_i64(0)),
+                    placeholder: "0",
+                    help: "Smooth linear fade-out when stopped early via Toggle, Restart, Hold release, or Stop All.",
+                    options: [],
+                    options_key: "",
+                    file_extensions: [],
+                    required: false,
+                    visible_when: .None,
+                },
+            ],
+            provider: .Builtin,
+        },
+        pc_plugin.ActionDescriptor {
+            uuid: SOUNDBOARD_ACTION_STOP_ALL,
+            plugin_uuid: SOUNDBOARD_PLUGIN_UUID,
+            name: "Stop All Sounds",
+            category: "Soundboard",
+            tooltip: "Immediately stop or fade out all currently playing Soundboard clips",
+            icon: "",
+            default_title: "Stop All",
+            default_color: "#EF4444",
+            default_image: pc_tile.icon_stop_circle(),
+            hide_title: false,
+            hidden: false,
+            controllers: [.Keypad],
+            settings_schema: [
+                pc_plugin.SettingField {
+                    key: "fadeOutMs",
+                    label: "Fade Out (ms)",
+                    field_type: .Number,
+                    section: "",
+                    default_value: .Some(json_i64(0)),
+                    placeholder: "0",
+                    help: "0 stops immediately; > 0 smoothly fades out all playing clips.",
+                    options: [],
+                    options_key: "",
+                    file_extensions: [],
+                    required: false,
+                    visible_when: .None,
+                },
+            ],
+            provider: .Builtin,
+        },
+        pc_plugin.ActionDescriptor {
+            uuid: SOUNDBOARD_ACTION_VOLUME,
+            plugin_uuid: SOUNDBOARD_PLUGIN_UUID,
+            name: "Soundboard Volume",
+            category: "Soundboard",
+            tooltip: "Adjust Soundboard master volume or mute via keypad button or rotary dial",
+            icon: "",
+            default_title: "SB Volume",
+            default_color: "#38BDF8",
+            default_image: pc_tile.icon_volume(),
+            hide_title: false,
+            hidden: false,
+            controllers: [.Keypad, .Encoder],
+            settings_schema: [
+                pc_plugin.SettingField {
+                    key: "mode",
+                    label: "Keypad Mode",
+                    field_type: .Select,
+                    section: "",
+                    default_value: .Some(json_str("step")),
+                    placeholder: "",
+                    help: "",
+                    options: [
+                        make_select_option("Step Delta (%)", "step"),
+                        make_select_option("Set Exact (%)", "set"),
+                        make_select_option("Toggle Mute", "mute"),
+                    ],
+                    options_key: "",
+                    file_extensions: [],
+                    required: false,
+                    visible_when: .None,
+                },
+                pc_plugin.SettingField {
+                    key: "stepPct",
+                    label: "Step Delta (%)",
+                    field_type: .Number,
+                    section: "",
+                    default_value: .Some(json_i64(5)),
+                    placeholder: "5",
+                    help: "Volume step per keypad press (can be negative) or per dial tick.",
+                    options: [],
+                    options_key: "",
+                    file_extensions: [],
+                    required: false,
+                    visible_when: .Some(make_field_eq("mode", "step")),
+                },
+                pc_plugin.SettingField {
+                    key: "targetPct",
+                    label: "Target Volume (%)",
+                    field_type: .Number,
+                    section: "",
+                    default_value: .Some(json_i64(100)),
+                    placeholder: "100",
+                    help: "Exact volume applied when Keypad Mode is Set Exact (%).",
+                    options: [],
+                    options_key: "",
+                    file_extensions: [],
+                    required: false,
+                    visible_when: .Some(make_field_eq("mode", "set")),
+                },
+                pc_plugin.SettingField {
+                    key: "pushAction",
+                    label: "Dial Push Action",
+                    field_type: .Select,
+                    section: "",
+                    default_value: .Some(json_str("toggle_mute")),
+                    placeholder: "",
+                    help: "",
+                    options: [
+                        make_select_option("Toggle Mute", "toggle_mute"),
+                        make_select_option("Reset to 100%", "reset_100"),
+                        make_select_option("Stop All Sounds", "stop_all"),
+                    ],
+                    options_key: "",
+                    file_extensions: [],
+                    required: false,
+                    visible_when: .None,
+                },
+            ],
+            provider: .Builtin,
+        },
+        pc_plugin.ActionDescriptor {
+            uuid: SOUNDBOARD_ACTION_OUTPUT_DEVICE,
+            plugin_uuid: SOUNDBOARD_PLUGIN_UUID,
+            name: "Select Output Device",
+            category: "Soundboard",
+            tooltip: "Switch the Soundboard playback output device",
+            icon: "",
+            default_title: "Output",
+            default_color: "#38BDF8",
+            default_image: pc_tile.icon_volume(),
+            hide_title: false,
+            hidden: false,
+            controllers: [.Keypad],
+            settings_schema: [
+                pc_plugin.SettingField {
+                    key: "outputDevice",
+                    label: "Output Audio Device",
+                    field_type: .DynamicSelect,
+                    section: "",
+                    default_value: .Some(json_str(pc_audio.SYSTEM_DEFAULT_DEVICE)),
+                    placeholder: pc_audio.SYSTEM_DEFAULT_DEVICE,
+                    help: "",
+                    options: [],
+                    options_key: SOUNDBOARD_OPTIONS_KEY_OUTPUT_DEVICES,
+                    file_extensions: [],
+                    required: true,
+                    visible_when: .None,
+                },
+            ],
+            provider: .Builtin,
+        },
+    ]
+}
+
+// --- Settings & Dynamic Device Helpers ---
+
+pub fn soundboard_apply_global_settings(
+    mut p: SoundboardProvider,
+    settings: Map<str, std.json.Value>,
+) {
+    let dev = setting_str(settings, "outputDevice", pc_audio.SYSTEM_DEFAULT_DEVICE)
+    p.mixer.set_output_device(dev)
+
+    let vol_pct = clamp_i64(setting_i64(settings, "masterVolume", 100), 0, 100)
+    p.master_volume_pct = vol_pct
+    p.mixer.set_master_volume(vol_pct.to_f32() / 100.0f32)
+
+    let mv = clamp_i64(setting_i64(settings, "maxVoices", pc_audio.DEFAULT_MAX_VOICES.to_i64()), 1, pc_audio.MAX_ALLOWED_VOICES.to_i64()).to_u64()
+    p.max_voices = mv
+    p.mixer.set_max_voices(mv)
+}
+
+pub fn soundboard_build_global_settings(p: SoundboardProvider) -> Map<str, std.json.Value> {
+    let m: Map<str, std.json.Value> = Map.new()
+    m.insert("outputDevice", json_str(p.mixer.output_device()))
+    m.insert("masterVolume", json_i64(p.master_volume_pct))
+    m.insert("maxVoices", json_i64(p.max_voices.to_i64()))
+    m
+}
+
+pub fn soundboard_dynamic_options_live() -> Vec<pc_plugin.SelectOption> needs { pc_audio.WinAudioSys } {
+    let out: Vec<pc_plugin.SelectOption> = []
+    for dev in pc_audio.list_output_devices() {
+        out.push(make_select_option(dev.name, dev.name))
+    }
+    out
+}
+
+pub fn soundboard_format_remaining(active_count: u64, rem_ms: u64) -> str {
+    let base = if (rem_ms == 0) {
+        "PLAYING"
+    } else {
+        let total_sec = (rem_ms + 999) / 1000
+        let mins = total_sec / 60
+        let secs = total_sec % 60
+        let sec_txt = if (secs < 10) { "0${secs}" } else { "${secs}" }
+        "${mins}:${sec_txt}"
+    }
+    if (active_count > 1) {
+        "${base} (${active_count}x)"
+    } else {
+        base
+    }
+}
+
+pub fn soundboard_volume_patch(p: SoundboardProvider, flash: str) -> pc_plugin.VisualPatch {
+    if (p.muted) {
+        let patch = make_visual_patch(.Some("MUTED"), .Some(SOUNDBOARD_MISSING_ACCENT_COLOR), .None, .Some(1), flash)
+        patch.feedback.insert("value", json_str("MUTED"))
+        patch.feedback.insert("indicator", json_i64(0))
+        return patch
+    }
+    let txt = "${p.master_volume_pct}%"
+    let patch = make_visual_patch(.Some(txt.clone()), .Some("#38BDF8"), .None, .Some(0), flash)
+    patch.feedback.insert("value", json_str(txt))
+    patch.feedback.insert("indicator", json_i64(p.master_volume_pct))
+    patch
+}
+
+// --- Pure In-Memory Clip Triggering (offline-testable via pc_audio.NullBackend) ---
+
+/// Trigger a pre-decoded `Clip` directly on `p.mixer` using the slot's settings
+/// (`volume`, `mode`, `stopOthers`, `fadeOutMs`). Returns the `TriggerResult`.
+pub fn soundboard_trigger_clip(
+    mut p: SoundboardProvider,
+    slot_ctx: str,
+    clip: pc_audio.Clip,
+    settings: Map<str, std.json.Value>,
+) -> pc_audio.TriggerResult {
+    let mode = parse_play_mode(setting_str(settings, "mode", "restart"))
+    let stop_others = setting_bool(settings, "stopOthers", false)
+    let vol_pct = clamp_i64(setting_i64(settings, "volume", 100), 0, 150)
+    let gain = vol_pct.to_f32() / 100.0f32
+    let fade_out_ms = clamp_i64(setting_i64(settings, "fadeOutMs", 0), 0, 30000).to_u64()
+
+    if (stop_others) {
+        if (mode == .Overlap) {
+            p.mixer.stop_others(slot_ctx, fade_out_ms)
+        } else {
+            p.mixer.stop_all(fade_out_ms)
+        }
+    }
+    p.mixer.trigger(slot_ctx, clip, gain, mode, fade_out_ms)
+}
+
+/// Handle `KeyUp` for `Hold` mode pads: smoothly stops voices for `slot_ctx`.
+pub fn soundboard_handle_key_up(
+    mut p: SoundboardProvider,
+    slot_ctx: str,
+    settings: Map<str, std.json.Value>,
+) -> bool {
+    let mode = parse_play_mode(setting_str(settings, "mode", "restart"))
+    if (mode != .Hold) {
+        return false
+    }
+    let fade_out_ms = clamp_i64(setting_i64(settings, "fadeOutMs", 0), 0, 30000).to_u64()
+    p.mixer.stop_slot(slot_ctx, fade_out_ms)
+    true
+}
+
+/// Handle non-file Soundboard actions (`stopAll`, `volume`, `device.select`) offline or live.
+pub fn soundboard_dispatch_control(
+    mut p: SoundboardProvider,
+    ev: pc_plugin.ActionEvent,
+    mut out: BuiltinOutputs,
+) -> bool {
+    if (ev.action_uuid == SOUNDBOARD_ACTION_STOP_ALL) {
+        if (ev.event_type == .KeyDown || ev.event_type == .DialPress) {
+            let fade_out_ms = clamp_i64(setting_i64(ev.settings, "fadeOutMs", 0), 0, 30000).to_u64()
+            p.mixer.stop_all(fade_out_ms)
+            push_visual(mut out, ev.context, flash_patch("ok"))
+        }
+        return true
+    }
+    if (ev.action_uuid == SOUNDBOARD_ACTION_VOLUME) {
+        if (ev.event_type == .WillAppear || ev.event_type == .SettingsChanged) {
+            push_visual(mut out, ev.context, soundboard_volume_patch(p, ""))
+            return true
+        }
+        if (ev.event_type == .DialRotate) {
+            if (ev.ticks == 0) {
+                return true
+            }
+            let step = abs_i64(setting_i64(ev.settings, "stepPct", 5))
+            let eff_step = if (step == 0) { 5 } else { step }
+            let next = clamp_i64(p.master_volume_pct + ev.ticks * eff_step, 0, 100)
+            p.master_volume_pct = next
+            p.mixer.set_master_volume(next.to_f32() / 100.0f32)
+            if (ev.ticks > 0 && next > 0) {
+                p.muted = false
+                p.mixer.set_muted(false)
+            }
+            push_global_settings(mut out, SOUNDBOARD_PLUGIN_UUID, soundboard_build_global_settings(p))
+            push_visual(mut out, ev.context, soundboard_volume_patch(p, ""))
+            return true
+        }
+        if (ev.event_type == .DialPress) {
+            let push_action = ascii_lower(setting_str(ev.settings, "pushAction", "toggle_mute"))
+            if (push_action == "reset_100") {
+                p.master_volume_pct = 100
+                p.muted = false
+                p.mixer.set_master_volume(1.0f32)
+                p.mixer.set_muted(false)
+                push_global_settings(mut out, SOUNDBOARD_PLUGIN_UUID, soundboard_build_global_settings(p))
+            } else if (push_action == "stop_all") {
+                p.mixer.stop_all(0)
+            } else {
+                p.muted = !p.muted
+                p.mixer.set_muted(p.muted)
+            }
+            push_visual(mut out, ev.context, soundboard_volume_patch(p, "ok"))
+            return true
+        }
+        if (ev.event_type == .KeyDown) {
+            let mode = ascii_lower(setting_str(ev.settings, "mode", "step"))
+            if (mode == "mute") {
+                p.muted = !p.muted
+                p.mixer.set_muted(p.muted)
+            } else if (mode == "set") {
+                let target = clamp_i64(setting_i64(ev.settings, "targetPct", 100), 0, 100)
+                p.master_volume_pct = target
+                p.mixer.set_master_volume(target.to_f32() / 100.0f32)
+                if (target > 0) {
+                    p.muted = false
+                    p.mixer.set_muted(false)
+                }
+                push_global_settings(mut out, SOUNDBOARD_PLUGIN_UUID, soundboard_build_global_settings(p))
+            } else {
+                let step = setting_i64(ev.settings, "stepPct", 5)
+                let eff_step = if (step == 0) { 5 } else { step }
+                let next = clamp_i64(p.master_volume_pct + eff_step, 0, 100)
+                p.master_volume_pct = next
+                p.mixer.set_master_volume(next.to_f32() / 100.0f32)
+                if (eff_step > 0 && next > 0) {
+                    p.muted = false
+                    p.mixer.set_muted(false)
+                }
+                push_global_settings(mut out, SOUNDBOARD_PLUGIN_UUID, soundboard_build_global_settings(p))
+            }
+            push_visual(mut out, ev.context, soundboard_volume_patch(p, "ok"))
+            return true
+        }
+        return true
+    }
+    if (ev.action_uuid == SOUNDBOARD_ACTION_OUTPUT_DEVICE) {
+        if (ev.event_type == .WillAppear || ev.event_type == .SettingsChanged) {
+            let cur_dev = p.mixer.output_device()
+            push_visual(mut out, ev.context, make_visual_patch(.Some(cur_dev), .None, .None, .None, ""))
+            return true
+        }
+        if (ev.event_type == .KeyDown || ev.event_type == .DialPress) {
+            let dev = setting_str(ev.settings, "outputDevice", pc_audio.SYSTEM_DEFAULT_DEVICE)
+            p.mixer.set_output_device(dev)
+            push_global_settings(mut out, SOUNDBOARD_PLUGIN_UUID, soundboard_build_global_settings(p))
+            push_visual(mut out, ev.context, make_visual_patch(.Some(p.mixer.output_device()), .Some("#22C55E"), .None, .None, "ok"))
+        }
+        return true
+    }
+    false
+}
+
+/// Live dispatch for all Soundboard actions including file decode + `ClipCache`.
+pub fn soundboard_dispatch_live(
+    mut p: SoundboardProvider,
+    ev: pc_plugin.ActionEvent,
+    mut out: BuiltinOutputs,
+) needs { std.sys.Fs, pc_audio.AudioCodecSys } fails { BuiltinError } {
+    if (soundboard_dispatch_control(mut p, ev, mut out)) {
+        return
+    }
+    if (ev.action_uuid != SOUNDBOARD_ACTION_PLAY) {
+        fail builtin_err("soundboard provider: unsupported action '${ev.action_uuid}'")
+    }
+    if (ev.event_type == .KeyUp) {
+        if (soundboard_handle_key_up(mut p, ev.context, ev.settings)) {
+            let (cnt, rem) = p.mixer.active_for_slot(ev.context)
+            let sub = if (cnt > 0) { soundboard_format_remaining(cnt, rem) } else { "" }
+            push_visual(mut out, ev.context, make_visual_patch(.Some(sub), .None, .None, .Some(if (cnt > 0) { 1 } else { 0 }), ""))
+        }
+        return
+    }
+    if (ev.event_type == .WillAppear || ev.event_type == .SettingsChanged) {
+        let path = setting_str(ev.settings, "filePath", "")
+        if (path.is_empty()) {
+            push_visual(mut out, ev.context, make_visual_patch(.Some("NO FILE"), .None, .None, .Some(0), ""))
+            return
+        }
+        let exists = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+        if (!exists) {
+            push_visual(mut out, ev.context, make_visual_patch(.Some(SOUNDBOARD_MISSING_SUBTITLE), .Some(SOUNDBOARD_MISSING_ACCENT_COLOR), .Some(SOUNDBOARD_MISSING_BG_COLOR), .Some(0), ""))
+            return
+        }
+        let (cnt, rem) = p.mixer.active_for_slot(ev.context)
+        let sub = if (cnt > 0) { soundboard_format_remaining(cnt, rem) } else { "" }
+        push_visual(mut out, ev.context, make_visual_patch(.Some(sub), .None, .None, .Some(if (cnt > 0) { 1 } else { 0 }), ""))
+        return
+    }
+    if (ev.event_type != .KeyDown) {
+        return
+    }
+    if (p.disabled) {
+        return
+    }
+    let path = setting_str(ev.settings, "filePath", "")
+    if (path.is_empty()) {
+        push_visual(mut out, ev.context, make_visual_patch(.Some("NO FILE"), .None, .None, .Some(0), "alert"))
+        return
+    }
+    let file_exists = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+    if (!file_exists) {
+        p.cache.invalidate(path)
+        push_visual(mut out, ev.context, make_visual_patch(.Some(SOUNDBOARD_MISSING_SUBTITLE), .Some(SOUNDBOARD_MISSING_ACCENT_COLOR), .Some(SOUNDBOARD_MISSING_BG_COLOR), .Some(0), "alert"))
+        fail builtin_err("audio file not found: ${path}")
+    }
+    let clip = match p.cache.lookup(path) {
+        .Some(c) => c,
+        .None => {
+            let decoded = pc_audio.decode_file(path) catch {
+                e => {
+                    push_visual(mut out, ev.context, make_visual_patch(.Some("BAD FILE"), .Some(SOUNDBOARD_MISSING_ACCENT_COLOR), .None, .Some(0), "alert"))
+                    fail builtin_err("decode failed for '${path}': ${e.message}")
+                }
+            }
+            p.cache.store(path, decoded.clone_clip())
+            decoded
+        },
+    }
+    let res = soundboard_trigger_clip(mut p, ev.context, clip, ev.settings)
+    let (cnt, rem) = p.mixer.active_for_slot(ev.context)
+    let sub = if (cnt > 0) { soundboard_format_remaining(cnt, rem) } else { "" }
+    let flash = if (res.stopped) { "" } else { "ok" }
+    push_visual(mut out, ev.context, make_visual_patch(.Some(sub), .None, .None, .Some(if (cnt > 0) { 1 } else { 0 }), flash))
+}

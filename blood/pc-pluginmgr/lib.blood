@@ -1,0 +1,261 @@
+namespace pc_pluginmgr
+
+// Curated plugin catalog client (Ed25519 + SHA-256 verification), unified Wasm/StreamDeck
+// install & update planning, and GitHub Releases app self-update checker.
+// Ported from pkg/pluginmgr/{curated,updater}.go.
+
+pub const VERSION: str = "0.2.1"
+
+pub fn version() -> str {
+    VERSION
+}
+
+/// Errors returned by curated catalog verification, update checks, and install routing.
+@derive(std.Eq, std.Show)
+pub enum PluginMgrError {
+    InvalidJson { detail: str }
+    InvalidSignature { reason: str }
+    Sha256Mismatch { id: str, got: str, want: str }
+    InsecureUrl { url: str }
+    PayloadTooLarge { size: u64, limit: u64 }
+    UnsupportedKind { kind: str }
+    InvalidRepository { url: str }
+    NotManaged { uuid: str }
+    AppTooOld { id: str, min_version: str, app_version: str }
+}
+
+/// Format a `PluginMgrError` as a human-readable message.
+pub fn pluginmgr_error_message(e: PluginMgrError) -> str {
+    match e {
+        .InvalidJson { detail } => "invalid JSON: $detail",
+        .InvalidSignature { reason } => "invalid signature: $reason",
+        .Sha256Mismatch { id, got, want } => "SHA-256 mismatch for '$id': got $got, want $want",
+        .InsecureUrl { url } => "insecure URL not allowed: $url",
+        .PayloadTooLarge { size, limit } => "payload size $size exceeds limit $limit",
+        .UnsupportedKind { kind } => "unsupported plugin kind '$kind'",
+        .InvalidRepository { url } => "invalid GitHub repository URL: $url",
+        .NotManaged { uuid } => "plugin '$uuid' is not user-managed",
+        .AppTooOld { id, min_version, app_version } => "plugin '$id' requires PoundControl >= v$min_version (running v$app_version)",
+    }
+}
+
+/// Lowercase ASCII bytes in `s`.
+pub fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if (b >= 'A' && b <= 'Z') {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => s.clone() }
+}
+
+/// Strip `prefix` if present.
+pub fn trim_prefix(s: str, prefix: str) -> str {
+    if (prefix.is_empty() || !s.starts_with(prefix)) {
+        return s.clone()
+    }
+    s[prefix.len()..s.len()].clone()
+}
+
+/// Strip `suffix` if present.
+pub fn trim_suffix(s: str, suffix: str) -> str {
+    if (suffix.is_empty() || !s.ends_with(suffix)) {
+        return s.clone()
+    }
+    s[0..(s.len() - suffix.len())].clone()
+}
+
+/// Extract `(owner, repo)` from a `https://github.com/<owner>/<repo>` URL.
+pub fn parse_github_repo(raw_url: str) -> Option<(str, str)> {
+    let u = raw_url.trim()
+    let sep = u.find("://") catch { NotFound => return .None }
+    let rest = u[(sep + 3)..u.len()].clone()
+    let slash = rest.find("/") catch { NotFound => return .None }
+    let host = ascii_lower(rest[0..slash].clone())
+    if (host != "github.com") {
+        return .None
+    }
+    let tail = rest[(slash + 1)..rest.len()].clone()
+    tail = try {
+        let qp = tail.find("?")?
+        tail[0..qp].clone()
+    } catch {
+        NotFound => tail
+    }
+    tail = try {
+        let hp = tail.find("#")?
+        tail[0..hp].clone()
+    } catch {
+        NotFound => tail
+    }
+    let parts = tail.split("/")
+    let owner = ""
+    let repo = ""
+    for i in 0..parts.len() {
+        let p = parts[i].trim()
+        if (p.is_empty()) {
+            continue
+        }
+        if (owner.is_empty()) {
+            owner = p
+        } else if (repo.is_empty()) {
+            repo = trim_suffix(p, ".git")
+            break
+        }
+    }
+    if (owner.is_empty() || repo.is_empty()) {
+        return .None
+    }
+    .Some((owner, repo))
+}
+
+/// Normalize a SemVer string by trimming whitespace and a leading `v`/`V`.
+pub fn normalize_version(raw: str) -> str {
+    let t = raw.trim()
+    if (t.starts_with("v") || t.starts_with("V")) {
+        return t[1..t.len()].trim()
+    }
+    t
+}
+
+priv struct ParsedSemVer {
+    pub major: u64,
+    pub minor: u64,
+    pub patch: u64,
+    pub pre: str,
+}
+
+priv fn parse_semver(raw: str) -> Option<ParsedSemVer> {
+    let clean = normalize_version(raw)
+    if (clean.is_empty()) {
+        return .None
+    }
+    // Strip build metadata (+...)
+    let no_build = try {
+        let pos = clean.find("+")?
+        clean[0..pos].clone()
+    } catch {
+        NotFound => clean
+    }
+    let core = no_build.clone()
+    let pre = ""
+    let dash_opt: Option<u64> = try { .Some(no_build.find("-")?) } catch { NotFound => .None }
+    if (dash_opt is .Some(dash)) {
+        core = no_build[0..dash].clone()
+        pre = no_build[(dash + 1)..no_build.len()].clone()
+    }
+    let parts = core.split(".")
+    if (parts.len() == 0 || parts.len() > 3) {
+        return .None
+    }
+    let major = std.num.parse_u64(parts[0]) catch {
+        std.Overflow => return .None,
+        std.Malformed => return .None,
+    }
+    let minor: u64 = if (parts.len() >= 2) {
+        std.num.parse_u64(parts[1]) catch {
+            std.Overflow => return .None,
+            std.Malformed => return .None,
+        }
+    } else {
+        0
+    }
+    let patch: u64 = if (parts.len() >= 3) {
+        std.num.parse_u64(parts[2]) catch {
+            std.Overflow => return .None,
+            std.Malformed => return .None,
+        }
+    } else {
+        0
+    }
+    .Some(ParsedSemVer { major, minor, patch, pre })
+}
+
+priv fn compare_prerelease(a: str, b: str) -> i64 {
+    if (a == b) {
+        return 0
+    }
+    // Empty prerelease means release > any prerelease.
+    if (a.is_empty()) {
+        return 1
+    }
+    if (b.is_empty()) {
+        return -1
+    }
+    let ap = a.split(".")
+    let bp = b.split(".")
+    let min_len = if (ap.len() < bp.len()) { ap.len() } else { bp.len() }
+    for i in 0..min_len {
+        let ai = ap[i]
+        let bi = bp[i]
+        if (ai == bi) {
+            continue
+        }
+        let an: Option<u64> = try { .Some(std.num.parse_u64(ai)?) } catch {
+            std.Overflow => .None,
+            std.Malformed => .None,
+        }
+        let bn: Option<u64> = try { .Some(std.num.parse_u64(bi)?) } catch {
+            std.Overflow => .None,
+            std.Malformed => .None,
+        }
+        match (an, bn) {
+            (.Some(av), .Some(bv)) => {
+                return if (av < bv) { -1 } else { 1 }
+            },
+            (.Some(_), .None) => return -1,
+            (.None, .Some(_)) => return 1,
+            (.None, .None) => {
+                return if (ai < bi) { -1 } else { 1 }
+            },
+        }
+    }
+    if (ap.len() < bp.len()) {
+        return -1
+    }
+    if (ap.len() > bp.len()) {
+        return 1
+    }
+    0
+}
+
+/// Compare two SemVer strings: returns `-1` if `a < b`, `0` if equal, `1` if `a > b`.
+pub fn compare_versions(a: str, b: str) -> i64 {
+    match (parse_semver(a), parse_semver(b)) {
+        (.Some(pa), .Some(pb)) => {
+            if (pa.major != pb.major) {
+                return if (pa.major < pb.major) { -1 } else { 1 }
+            }
+            if (pa.minor != pb.minor) {
+                return if (pa.minor < pb.minor) { -1 } else { 1 }
+            }
+            if (pa.patch != pb.patch) {
+                return if (pa.patch < pb.patch) { -1 } else { 1 }
+            }
+            compare_prerelease(pa.pre, pb.pre)
+        },
+        _ => {
+            let na = ascii_lower(normalize_version(a))
+            let nb = ascii_lower(normalize_version(b))
+            if (na < nb) {
+                -1
+            } else if (na > nb) {
+                1
+            } else {
+                0
+            }
+        },
+    }
+}
+
+/// Return true if `latest` represents a strictly newer version than `current`.
+pub fn is_newer_version(latest: str, current: str) -> bool {
+    if (normalize_version(latest).is_empty()) {
+        return false
+    }
+    compare_versions(latest, current) > 0
+}

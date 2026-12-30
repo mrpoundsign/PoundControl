@@ -1,0 +1,309 @@
+namespace pc_wasm
+
+// Local .wasm plugin validation, atomic installation, metadata store, and uninstall
+// matching pkg/wasmplugin/installer.go.
+
+pub const MAX_WASM_FILE_BYTES: u64 = 33554432u64 // 32 MiB
+pub const INSTALL_META_FILE_NAME: str = ".installed.json"
+
+@derive(std.Eq, std.Show, std.Json)
+struct InstallMetadataStore {
+    plugins: Map<str, InstallRecord>,
+}
+
+/// Sanitize a plugin UUID into a safe `.wasm` base filename.
+pub fn sanitize_wasm_file_name(uuid: str) -> str {
+    let trimmed = uuid.trim()
+    if (trimmed.ends_with(".wasm") || trimmed.ends_with(".WASM")) {
+        trimmed = trimmed[0..(trimmed.len() - 5u64)].clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(trimmed.len())
+    for i in 0..trimmed.len() {
+        let b = trimmed.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '.' || b == '-' || b == '_'
+        if (ok) {
+            out.push_byte(b)
+        } else {
+            out.push_byte('_')
+        }
+    }
+    let s = out.to_str() ?? ""
+    // Strip leading/trailing dots so we never produce `.` / `..` / hidden names.
+    let lo: u64 = 0u64
+    let hi = s.len()
+    while (lo < hi && s.byte(lo) == '.') {
+        lo += 1u64
+    }
+    while (hi > lo && s.byte(hi - 1u64) == '.') {
+        hi -= 1u64
+    }
+    let cleaned = s[lo..hi].clone()
+    if (cleaned.is_empty()) {
+        return "plugin"
+    }
+    cleaned
+}
+
+/// Return true if `target_path` resides strictly inside `root_dir` (lexical containment).
+pub fn is_subpath_of(root_dir: str, target_path: str) -> bool {
+    let r = root_dir.trim()
+    let t = target_path.trim()
+    if (r.is_empty() || t.is_empty()) {
+        return false
+    }
+    let nr = normalize_slashes(std.path.normalize(r))
+    let nt = normalize_slashes(std.path.normalize(t))
+    let root_clean = if (nr.ends_with("/") && nr.len() > 1u64) { nr[0..(nr.len() - 1u64)].clone() } else { nr }
+    if (nt == root_clean) {
+        return false
+    }
+    let prefix = if (root_clean == "/") { "/" } else { "${root_clean}/" }
+    if (!nt.starts_with(prefix)) {
+        return false
+    }
+    let rest = nt[prefix.len()..nt.len()].clone()
+    if (rest.is_empty() || rest == ".." || rest.starts_with("../")) {
+        return false
+    }
+    true
+}
+
+/// Report whether `plugin_path` is strictly inside `default_plugins_dir`.
+pub fn is_user_managed_plugin(default_plugins_dir: str, plugin_path: str) -> bool {
+    is_subpath_of(default_plugins_dir, plugin_path)
+}
+
+/// Read a bounded `.wasm` binary from disk (rejects empty or > 32 MiB files).
+pub fn read_bounded_wasm_file(src_path: str) -> Result<Vec<u8>, str> needs { std.sys.Fs } {
+    let cleaned = src_path.trim()
+    if (cleaned.is_empty()) {
+        return .Err("wasm file path is required")
+    }
+    let data = try {
+        std.sys.Fs.read(cleaned)?
+    } catch {
+        std.sys.IoError { kind, path } => return .Err("read wasm file (${path}): ${kind}")
+    }
+    if (data.is_empty()) {
+        return .Err("wasm file is empty")
+    }
+    if (data.len() > MAX_WASM_FILE_BYTES) {
+        return .Err("wasm file exceeds 32 MiB limit")
+    }
+    .Ok(data)
+}
+
+/// Load persisted installation provenance records from `<base_dir>/.installed.json`.
+pub fn load_install_metadata(base_dir: str) -> Result<Map<str, InstallRecord>, str> needs { std.sys.Fs } {
+    let meta_path = std.path.join(base_dir, INSTALL_META_FILE_NAME)
+    if (!fs_exists(meta_path)) {
+        return .Ok(Map.new())
+    }
+    let raw = try {
+        std.sys.Fs.read_text(meta_path)?
+    } catch {
+        std.sys.IoError { kind, path } => return .Err("read install metadata (${path}): ${kind}"),
+        std.Malformed => return .Err("invalid UTF-8 in install metadata"),
+    }
+    let store = try {
+        std.json.decode<InstallMetadataStore>(raw)?
+    } catch {
+        std.json.Bad { expected, at, .. } => return .Err("decode install metadata: expected ${expected} at byte ${at}")
+    }
+    .Ok(store.plugins)
+}
+
+/// Atomically persist installation provenance records to `<base_dir>/.installed.json`.
+pub fn save_install_metadata(base_dir: str, records: Map<str, InstallRecord>) -> Result<(), str> needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.make_dir_all(base_dir)?
+    } catch {
+        std.sys.IoError { kind, path } => return .Err("create wasm dir (${path}): ${kind}")
+    }
+    let meta_path = std.path.join(base_dir, INSTALL_META_FILE_NAME)
+    let encoded = std.json.encode_pretty(InstallMetadataStore { plugins: records.clone() })
+    encoded.push("\n")
+    try {
+        std.sys.Fs.write_atomic(meta_path, std.bytes.of_str(encoded))?
+    } catch {
+        std.sys.IoError { kind, path } => return .Err("write install metadata (${path}): ${kind}")
+    }
+    .Ok(())
+}
+
+/// Validate a `.wasm` binary by loading it into a disposable sandboxed VM, running
+/// `_initialize`, reading `pc_manifest`, and validating the resulting `pc_plugin.Manifest`.
+pub fn validate_wasm_bytes(
+    wasm_bytes: [u8],
+    base_dir: str,
+    timeout_ms: u32,
+) -> Result<pc_plugin.Manifest, str> needs { WasmSys } {
+    if (wasm_bytes.is_empty()) {
+        return .Err("wasm binary is empty")
+    }
+    if (wasm_bytes.len() > MAX_WASM_FILE_BYTES) {
+        return .Err("wasm binary exceeds 32 MiB limit")
+    }
+    let eff_timeout = if (timeout_ms > 0u32) { timeout_ms } else { DEFAULT_CALL_TIMEOUT_MS }
+    let vm = WasmVm.load(wasm_bytes, MAX_MEMORY_MB, DEFAULT_FUEL_LIMIT)?
+    defer vm.close()
+    if (!vm.has_required_exports()) {
+        return .Err("missing required PoundControl exports (_initialize, pc_alloc, pc_manifest, pc_handle_event)")
+    }
+    let _ = vm.run_export(EXP_INITIALIZE, 0u32, 0u32, eff_timeout) { hc =>
+        if (hc.import_id == IMP_PC_GET_GLOBAL_SETTINGS) {
+            return vm.write_guest_response(hc.arg0, hc.arg1, std.bytes.of_str("{}").view_of())
+        }
+        0
+    }?
+    let raw_json = vm.read_manifest_json(eff_timeout) { hc =>
+        if (hc.import_id == IMP_PC_GET_GLOBAL_SETTINGS) {
+            return vm.write_guest_response(hc.arg0, hc.arg1, std.bytes.of_str("{}").view_of())
+        }
+        0
+    }?
+    let gm = try {
+        std.json.decode<GuestManifest>(raw_json)?
+    } catch {
+        std.json.Bad { expected, at, .. } => return .Err("decode pc_manifest JSON: expected ${expected} at byte ${at}")
+    }
+    let pm = guest_manifest_to_plugin_manifest(gm, base_dir)
+    try {
+        pc_plugin.validate_manifest(pm)?
+    } catch {
+        pc_plugin.PluginError { message } => return .Err("invalid manifest: ${message}")
+    }
+    .Ok(pm)
+}
+
+/// Atomically install raw validated `.wasm` bytes into `default_plugins_dir` and update `.installed.json`.
+/// Returns `(installed_path, manifest)`.
+pub fn install_wasm_bytes(
+    default_plugins_dir: str,
+    wasm_bytes: [u8],
+    source: str,
+    repository: str,
+    asset_name: str,
+    installed_at: str,
+    timeout_ms: u32,
+) -> Result<(str, pc_plugin.Manifest), str> needs { WasmSys, std.sys.Fs } {
+    let base_dir = default_plugins_dir.trim()
+    if (base_dir.is_empty()) {
+        return .Err("default wasm plugins directory is not configured")
+    }
+    let manifest = validate_wasm_bytes(wasm_bytes, base_dir, timeout_ms)?
+    try {
+        std.sys.Fs.make_dir_all(base_dir)?
+    } catch {
+        std.sys.IoError { kind, path } => return .Err("create wasm plugins directory (${path}): ${kind}")
+    }
+    let target_name = "${sanitize_wasm_file_name(manifest.uuid)}.wasm"
+    let target_path = std.path.join(base_dir, target_name)
+    if (!is_subpath_of(base_dir, target_path)) {
+        return .Err("invalid target path for wasm plugin '${manifest.uuid}'")
+    }
+
+    let records = match load_install_metadata(base_dir) {
+        .Ok(m) => m,
+        .Err(_) => Map.new(),
+    }
+    if (records.lookup(manifest.uuid) is .Some(prev)) {
+        let old_name = prev.filename.trim()
+        if (!old_name.is_empty() && old_name != target_name && !old_name.contains("/") && !old_name.contains("\\")) {
+            let old_path = std.path.join(base_dir, old_name)
+            if (is_subpath_of(base_dir, old_path) && fs_exists(old_path)) {
+                let _rm = try {
+                    std.sys.Fs.remove(old_path)?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false
+                }
+            }
+        }
+    }
+
+    let copy_vec: Vec<u8> = Vec.with_capacity(wasm_bytes.len())
+    for b in wasm_bytes {
+        copy_vec.push(b)
+    }
+    try {
+        std.sys.Fs.write_atomic(target_path, copy_vec)?
+    } catch {
+        std.sys.IoError { kind, path } => return .Err("install wasm file (${path}): ${kind}")
+    }
+
+    let src = source.trim()
+    if (src.is_empty()) {
+        src = "local"
+    }
+    let rec = InstallRecord {
+        uuid: manifest.uuid.clone(),
+        filename: target_name,
+        source: src,
+        repository: repository.trim(),
+        asset_name: asset_name.trim(),
+        installed_version: manifest.version.clone(),
+        installed_at: installed_at.trim(),
+    }
+    records.insert(manifest.uuid.clone(), rec)
+    save_install_metadata(base_dir, records)?
+    .Ok((target_path, manifest))
+}
+
+/// Validate and atomically install a local `.wasm` file into `default_plugins_dir`.
+pub fn install_wasm_file(
+    default_plugins_dir: str,
+    src_path: str,
+    source: str,
+    installed_at: str,
+    timeout_ms: u32,
+) -> Result<(str, pc_plugin.Manifest), str> needs { WasmSys, std.sys.Fs } {
+    let data = read_bounded_wasm_file(src_path)?
+    install_wasm_bytes(default_plugins_dir, data.view_of(), source, "", "", installed_at, timeout_ms)
+}
+
+/// Remove a user-managed `.wasm` plugin strictly inside `default_plugins_dir`.
+pub fn uninstall_wasm_plugin(default_plugins_dir: str, plugin_uuid: str) -> Result<(), str> needs { std.sys.Fs } {
+    let base_dir = default_plugins_dir.trim()
+    if (base_dir.is_empty()) {
+        return .Err("default wasm plugins directory is not configured")
+    }
+    let pid = plugin_uuid.trim()
+    if (pid.is_empty()) {
+        return .Err("plugin UUID is required")
+    }
+    let records = match load_install_metadata(base_dir) {
+        .Ok(m) => m,
+        .Err(_) => Map.new(),
+    }
+    let target_path = ""
+    if (records.lookup(pid) is .Some(rec)) {
+        let fn_name = rec.filename.trim()
+        if (!fn_name.is_empty() && !fn_name.contains("/") && !fn_name.contains("\\")) {
+            let cand = std.path.join(base_dir, fn_name)
+            if (is_subpath_of(base_dir, cand) && fs_exists(cand)) {
+                target_path = cand
+            }
+        }
+    }
+    if (target_path.is_empty()) {
+        let cand = std.path.join(base_dir, "${sanitize_wasm_file_name(pid)}.wasm")
+        if (is_subpath_of(base_dir, cand) && fs_exists(cand)) {
+            target_path = cand
+        }
+    }
+    if (target_path.is_empty()) {
+        return .Err("wasm plugin '${pid}' is not installed")
+    }
+    if (!is_user_managed_plugin(base_dir, target_path)) {
+        return .Err("refusing to uninstall external wasm plugin '${pid}'")
+    }
+    try {
+        std.sys.Fs.remove(target_path)?
+    } catch {
+        std.sys.IoError { kind, path } => return .Err("remove wasm plugin (${path}): ${kind}")
+    }
+    let _ = records.remove(pid)
+    let _ = save_install_metadata(base_dir, records)
+    .Ok(())
+}

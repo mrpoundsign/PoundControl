@@ -1,0 +1,266 @@
+namespace pc_audio
+
+// Core soundboard audio constants, clip/device metadata, format detection,
+// channel conversion, linear resampling, and soft-limiting helpers.
+
+pub const SAMPLE_RATE: i32 = 48000
+pub const CHANNELS: i32 = 2
+pub const SYSTEM_DEFAULT_DEVICE: str = "System Default"
+pub const DEFAULT_MAX_VOICES: u64 = 16
+pub const MAX_ALLOWED_VOICES: u64 = 64
+pub const MAX_INPUT_FILE_BYTES: u64 = 256 * 1024 * 1024
+pub const MAX_CLIP_DURATION_MS: u64 = 15 * 60 * 1000
+pub const MAX_DECODED_FRAMES: u64 = 48000 * 15 * 60
+
+@derive(Eq, Show)
+pub struct OutputDevice {
+    pub id: str
+    pub name: str
+    pub is_default: bool
+}
+
+// Decoded interleaved 48 kHz stereo float32 PCM audio clip.
+pub struct Clip {
+    pub samples: Vec<f32>
+    pub sample_rate: i32
+    pub duration_ms: u64
+}
+
+pub fn Clip.frames(c: Clip) -> u64 {
+    c.samples.len() / 2
+}
+
+pub fn Clip.from_stereo_48k(move samples: Vec<f32>) -> Clip {
+    let frames = samples.len() / 2
+    let dur_ms = (frames * 1000) / SAMPLE_RATE.to_u64()
+    Clip {
+        samples: samples
+        sample_rate: SAMPLE_RATE
+        duration_ms: dur_ms
+    }
+}
+
+pub fn Clip.clone_clip(c: Clip) -> Clip {
+    let copy: Vec<f32> = Vec.with_capacity(c.samples.len())
+    for s in c.samples.view_of() {
+        copy.push(s)
+    }
+    Clip {
+        samples: copy
+        sample_rate: c.sample_rate
+        duration_ms: c.duration_ms
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum PlayMode {
+    // Allow multiple copies of the same pad sound to play simultaneously.
+    Overlap,
+    // Stop any active voices on the same pad and start fresh from the beginning.
+    Restart,
+    // Stop active voices on the pad if playing; otherwise start playback.
+    Toggle,
+    // Start playback on press; caller calls stop_slot on release.
+    Hold,
+}
+
+@derive(Copy, Eq, Show)
+pub enum AudioFormat {
+    Wav,
+    Flac,
+    Ogg,
+    Mp3,
+    Mp4,
+    Unknown,
+}
+
+@derive(Eq, Show)
+pub struct AudioError {
+    pub message: str
+}
+
+pub fn clamp_f32(v: f32, lo: f32, hi: f32) -> f32 {
+    if (v < lo) { lo } else if (v > hi) { hi } else { v }
+}
+
+// Soft-limits samples above knee=0.95 with tanh headroom=0.05 to prevent hard clipping.
+pub fn soft_limit_sample(x: f32) -> f32 {
+    let knee: f32 = 0.95f32
+    let headroom: f32 = 0.05f32
+    let ax = if (x < 0.0f32) { -x } else { x }
+    if (ax <= knee) {
+        return x
+    }
+    let z = ((ax - knee) / headroom).to_f64()
+    let t = std.f64.tanh(z).to_f32()
+    let compressed = knee + headroom * t
+    if (x < 0.0f32) { -compressed } else { compressed }
+}
+
+fn ascii_lower_byte(b: u8) -> u8 {
+    if (b >= 'A' && b <= 'Z') { b + 32u8 } else { b }
+}
+
+pub fn ascii_lower_str(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        out.push_byte(ascii_lower_byte(s.byte(i)))
+    }
+    out.to_str() catch { std.Malformed { .. } => s.clone() }
+}
+
+pub fn normalize_device_name(name: str) -> str {
+    let trimmed = name.trim()
+    if (trimmed.is_empty()) {
+        return ""
+    }
+    let lower = ascii_lower_str(trimmed)
+    if (lower == "system default" || lower == "default audio device") {
+        return ""
+    }
+    trimmed
+}
+
+// Detects audio format from file extension hint first, then container magic bytes.
+pub fn detect_audio_format(ext_hint: str, data: [u8]) -> AudioFormat {
+    let ext = ascii_lower_str(ext_hint.trim())
+    if (ext == ".wav" || ext == "wav" || ext == ".wave" || ext == "wave") { return .Wav }
+    if (ext == ".flac" || ext == "flac") { return .Flac }
+    if (ext == ".ogg" || ext == "ogg" || ext == ".oga" || ext == "oga" || ext == ".opus" || ext == "opus") { return .Ogg }
+    if (ext == ".mp3" || ext == "mp3") { return .Mp3 }
+    if (ext == ".mp4" || ext == "mp4" || ext == ".m4a" || ext == "m4a" || ext == ".aac" || ext == "aac") { return .Mp4 }
+
+    if (data.len() >= 12 &&
+        data[0] == 'R' && data[1] == 'I' && data[2] == 'F' && data[3] == 'F' &&
+        data[8] == 'W' && data[9] == 'A' && data[10] == 'V' && data[11] == 'E') {
+        return .Wav
+    }
+    if (data.len() >= 4 && data[0] == 'f' && data[1] == 'L' && data[2] == 'a' && data[3] == 'C') {
+        return .Flac
+    }
+    if (data.len() >= 4 && data[0] == 'O' && data[1] == 'g' && data[2] == 'g' && data[3] == 'S') {
+        return .Ogg
+    }
+    if (data.len() >= 8 && data[4] == 'f' && data[5] == 't' && data[6] == 'y' && data[7] == 'p') {
+        return .Mp4
+    }
+    if ((data.len() >= 3 && data[0] == 'I' && data[1] == 'D' && data[2] == '3') ||
+        (data.len() >= 2 && data[0] == 0xFFu8 && (data[1] & 0xE0u8) == 0xE0u8)) {
+        return .Mp3
+    }
+    .Unknown
+}
+
+// Converts interleaved float32 PCM from any channel count >= 1 to stereo.
+pub fn to_stereo(interleaved: [f32], channels: u64) -> Vec<f32> {
+    if (channels == 0) {
+        return []
+    }
+    let frames = interleaved.len() / channels
+    if (frames == 0) {
+        return []
+    }
+    let out: Vec<f32> = Vec.with_capacity(frames * 2)
+    if (channels == 2) {
+        for i in 0..(frames * 2) {
+            out.push(interleaved[i])
+        }
+        return out
+    }
+    if (channels == 1) {
+        for i in 0..frames {
+            let s = interleaved[i]
+            out.push(s)
+            out.push(s)
+        }
+        return out
+    }
+    let inv = 1.0f32 / channels.to_f32()
+    for f in 0..frames {
+        let base = f * channels
+        let sum: f32 = 0.0f32
+        for ch in 0..channels {
+            sum += interleaved[base + ch]
+        }
+        let mono = sum * inv
+        out.push(mono)
+        out.push(mono)
+    }
+    out
+}
+
+// Linearly resamples interleaved stereo float32 PCM from src_rate to dst_rate.
+pub fn resample_stereo_linear(stereo: [f32], src_rate: i32, dst_rate: i32) -> Vec<f32> {
+    let src_frames = stereo.len() / 2
+    if (src_frames == 0 || src_rate <= 0 || dst_rate <= 0) {
+        return []
+    }
+    if (src_rate == dst_rate || src_frames == 1) {
+        let copy: Vec<f32> = Vec.with_capacity(src_frames * 2)
+        for i in 0..(src_frames * 2) {
+            copy.push(stereo[i])
+        }
+        return copy
+    }
+    let raw_dst = ((src_frames.to_i64() * dst_rate.to_i64()) + (src_rate.to_i64() / 2)) / src_rate.to_i64()
+    let dst_frames = if (raw_dst < 1) {
+        1u64
+    } else if (raw_dst.to_u64() > MAX_DECODED_FRAMES) {
+        MAX_DECODED_FRAMES
+    } else {
+        raw_dst.to_u64()
+    }
+    let out: Vec<f32> = Vec.with_capacity(dst_frames * 2)
+    let ratio = src_rate.to_f64() / dst_rate.to_f64()
+    let last_src = src_frames - 1
+    for i in 0..dst_frames {
+        let pos = i.to_f64() * ratio
+        let idx_raw = pos.to_u64()
+        let idx = if (idx_raw > last_src) { last_src } else { idx_raw }
+        let next = if (idx + 1 > last_src) { last_src } else { idx + 1 }
+        let frac = (pos - idx.to_f64()).to_f32()
+        let l0 = stereo[idx * 2]
+        let r0 = stereo[idx * 2 + 1]
+        let l1 = stereo[next * 2]
+        let r1 = stereo[next * 2 + 1]
+        out.push(l0 + (l1 - l0) * frac)
+        out.push(r0 + (r1 - r0) * frac)
+    }
+    out
+}
+
+pub fn build_normalized_clip(interleaved: [f32], channels: u64, src_rate: i32) -> Clip fails { AudioError } {
+    if (channels == 0) {
+        fail AudioError { message: "audio stream has 0 channels" }
+    }
+    if (src_rate <= 0) {
+        fail AudioError { message: "invalid audio sample rate ${src_rate}" }
+    }
+    if (interleaved.len() < channels) {
+        fail AudioError { message: "audio stream contains no samples" }
+    }
+    let stereo = to_stereo(interleaved, channels)
+    let resampled = resample_stereo_linear(stereo.view_of(), src_rate, SAMPLE_RATE)
+    if (resampled.len() < 2) {
+        fail AudioError { message: "decoded audio clip is empty" }
+    }
+    let frames = resampled.len() / 2
+    if (frames > MAX_DECODED_FRAMES) {
+        fail AudioError { message: "decoded clip exceeds 15 minute limit" }
+    }
+    Clip.from_stereo_48k(move resampled)
+}
+
+// Synthesizes a 48 kHz stereo sine tone clip for chimes and tests.
+pub fn synthesize_tone(freq_hz: f64, frames: u64, amplitude: f32) -> Clip {
+    let two_pi = 6.283185307179586476925286766559
+    let out: Vec<f32> = Vec.with_capacity(frames * 2)
+    let amp = clamp_f32(amplitude, 0.0f32, 1.0f32).to_f64()
+    for i in 0..frames {
+        let t = i.to_f64() / SAMPLE_RATE.to_f64()
+        let s = (amp * std.f64.sin(two_pi * freq_hz * t)).to_f32()
+        out.push(s)
+        out.push(s)
+    }
+    Clip.from_stereo_48k(move out)
+}

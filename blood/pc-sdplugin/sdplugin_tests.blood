@@ -1,0 +1,452 @@
+namespace pc_sdplugin
+
+// Unit tests for Elgato .sdPlugin manifest parsing, HTML PI schema extraction,
+// ZIP installer + zip-slip rejection, Node.js version gating, discovery/catalogue,
+// and WebSocket SDK v2/v3 protocol codec & state machine (strictly MemFs/offline).
+
+test "manifest parse and codepath resolution" {
+    let raw = """
+{
+        "SDKVersion": 3,
+        "UUID": "com.example.demo",
+        "Name": "Demo Plugin",
+        "Author": "Tester",
+        "Version": "1.2.3",
+        "CodePath": "bin/plugin",
+        "CodePathWin": "bin/plugin.exe",
+        "CodePathMac": "bin/plugin-mac",
+        "CodePathLin": "bin/plugin-linux",
+        "CodePaths": {
+            "x86_64-unknown-linux-gnu": "bin/oa-linux-x64"
+        },
+        "Nodejs": { "Version": "22" },
+        "OS": [
+            { "Platform": "windows", "MinimumVersion": "10" },
+            { "Platform": "linux" }
+        ],
+        "Software": { "MinimumVersion": "6.5" },
+        "Actions": [
+            {
+                "UUID": "com.example.demo.dial",
+                "Name": "Volume Dial",
+                "Controllers": ["Keypad", "Encoder"],
+                "PropertyInspectorPath": "pi/index.html",
+                "Encoder": { "layout": "$$B1", "StackColor": "#38BDF8" },
+                "States": [{ "Image": "icons/vol", "Title": "Vol", "ShowTitle": false }]
+            }
+        ]
+    }
+"""
+    let bytes = std.bytes.of_str(raw)
+    let m = parse_manifest_json(bytes.view_of(), "manifest.json")?
+    assert m.sdk_version == 3
+    assert m.uuid == "com.example.demo"
+    assert m.name == "Demo Plugin"
+    assert m.resolve_code_path("linux", "amd64") == "bin/oa-linux-x64"
+    assert m.resolve_code_path("linux", "arm64") == "bin/plugin-linux"
+    assert m.resolve_code_path("windows", "amd64") == "bin/plugin.exe"
+    assert m.resolve_code_path("darwin", "arm64") == "bin/plugin-mac"
+    assert m.is_nodejs("bin/plugin.exe")
+    assert m.min_node_major() == 22
+    assert m.supports_os("windows")
+    assert m.supports_os("linux")
+    assert !m.supports_os("darwin")
+    assert m.software.is_some()
+    assert m.actions.len() == 1
+    assert m.actions[0].encoder.is_some()
+    let ctrls = parse_controllers(m.actions[0].controllers.view_of())
+    assert ctrls.len() == 2
+    assert ctrls.contains(.Keypad)
+    assert ctrls.contains(.Encoder)
+    validate_manifest(m, "linux", "amd64")?
+}
+
+test "manifest rejects elgato drm and missing fields" {
+    let drm = std.bytes.of_str("ELGATO\x00\x01binary")
+    let rejected = match (try parse_manifest_json(drm.view_of(), "manifest.json")) {
+        .Err(.EncryptedManifest { .. }) => true,
+        _ => false,
+    }
+    assert rejected
+
+    let missing_actions = std.bytes.of_str("{\"UUID\":\"a.b\",\"Name\":\"NoAct\",\"CodePath\":\"a.js\",\"Actions\":[]}")
+    let m = parse_manifest_json(missing_actions.view_of(), "manifest.json")?
+    let bad = match (try validate_manifest(m, "linux", "amd64")) {
+        .Err(.InvalidManifest { .. }) => true,
+        _ => false,
+    }
+    assert bad
+}
+
+test "manifest overlay and localization" {
+    let base = std.bytes.of_str("""
+{
+        "UUID": "com.example.loc",
+        "Name": "Base Name",
+        "CodePath": "index.js",
+        "Actions": [{ "UUID": "com.example.loc.act", "Name": "Old Act", "States": [{ "Title": "Old" }] }]
+    }
+""")
+    let ov = std.bytes.of_str("{\"CodePathWin\": \"win.exe\", \"Name\": \"Overlay Name\"}")
+    let m = parse_manifest_with_overlay(base.view_of(), .Some(ov.view_of()), "manifest.json")?
+    assert m.name == "Overlay Name"
+    assert m.code_path_win == "win.exe"
+
+    let en = std.bytes.of_str("""
+{
+        "Name": "Localized Plugin",
+        "Category": "Tools",
+        "com.example.loc.act": { "Name": "New Act", "Tooltip": "Tip!", "States": [{ "Title": "Ready" }] }
+    }
+""")
+    apply_localization_json(mut m, en.view_of())
+    assert m.name == "Localized Plugin"
+    assert m.category == "Tools"
+    assert m.actions[0].name == "New Act"
+    assert m.actions[0].tooltip == "Tip!"
+    assert m.actions[0].states[0].title == "Ready"
+}
+
+test "html schema extraction" {
+    let html_doc = """
+<!DOCTYPE html>
+    <html><body>
+      <div class="sdpi-heading">Connection</div>
+      <sdpi-item label="Host">
+        <input class="sdpi-item-value" id="host" type="text" value="127.0.0.1" placeholder="localhost">
+      </sdpi-item>
+      <div class="sdpi-item">
+        <div class="sdpi-item-label">API Token</div>
+        <input class="sdpi-item-value" name="token" type="password">
+      </div>
+      <sdpi-item label="Global Ignored" global>
+        <input name="secretGlobal" type="text">
+      </sdpi-item>
+      <details><summary>Options</summary>
+        <sdpi-checkbox setting="enabled" label="Enabled" checked></sdpi-checkbox>
+        <sdpi-range setting="volume" default="75"></sdpi-range>
+        <sdpi-color setting="accent" default="#38BDF8"></sdpi-color>
+        <select name="mode">
+          <option value="fast">Fast Mode</option>
+          <option value="safe" selected>Safe Mode</option>
+        </select>
+        <textarea name="notes">hello world</textarea>
+      </details>
+      <div data-action="com.example.other">
+        <input name="otherOnly" type="text">
+      </div>
+      <input name="hiddenField" type="hidden" value="nope">
+    </body></html>
+"""
+
+    let fields = extract_html_schema(html_doc, "com.example.target")
+    assert fields.len() == 7
+
+    assert fields[0].key == "host"
+    assert fields[0].label == "Host"
+    assert fields[0].section == "Connection"
+    assert fields[0].field_type == .Text
+    assert fields[0].placeholder == "localhost"
+
+    assert fields[1].key == "token"
+    assert fields[1].label == "API Token"
+    assert fields[1].field_type == .Password
+
+    assert fields[2].key == "enabled"
+    assert fields[2].section == "Options"
+    assert fields[2].field_type == .Bool
+    assert fields[2].default_value == .Some(.Bool { value: true })
+
+    assert fields[3].key == "volume"
+    assert fields[3].field_type == .Number
+    assert fields[3].default_value == .Some(.Number { value: std.json.Number { text: "75" } })
+
+    assert fields[4].key == "accent"
+    assert fields[4].field_type == .Color
+    assert fields[4].default_value == .Some(.Str { value: "#38BDF8" })
+
+    assert fields[5].key == "mode"
+    assert fields[5].field_type == .Select
+    assert fields[5].options.len() == 2
+    assert fields[5].default_value == .Some(.Str { value: "safe" })
+
+    assert fields[6].key == "notes"
+    assert fields[6].field_type == .Multiline
+    assert fields[6].default_value == .Some(.Str { value: "hello world" })
+}
+
+priv fn build_valid_plugin_zip(uuid: str, name: str, version: str, os_block: str) -> Vec<u8> fails { zip.Error } {
+    let arch = zip.Archive.new()
+    let prefix = "$uuid.sdPlugin"
+    let manifest = """
+{
+        "SDKVersion": 2,
+        "UUID": "$uuid",
+        "Name": "$name",
+        "Version": "$version",
+        "CodePath": "plugin.js",
+        $os_block
+        "Actions": [{ "UUID": "$uuid.act", "Name": "Do Thing", "PropertyInspectorPath": "pi.html" }]
+    }
+"""
+    arch.put("$prefix/manifest.json", std.bytes.of_str(manifest).view_of(), .Stored)?
+    arch.put("$prefix/plugin.js", std.bytes.of_str("console.log('hi')").view_of(), .Stored)?
+    arch.put("$prefix/pi.html", std.bytes.of_str("<body><input name=\"url\" type=\"text\"></body>").view_of(), .Stored)?
+    arch.put("__MACOSX/._manifest.json", std.bytes.of_str("junk").view_of(), .Stored)?
+    arch.to_bytes()
+}
+
+test "installer install upgrade and uninstall" {
+    provide { std.sys.MemFs(), std.sys.Random.Fixed } {
+        let base = "/plugins"
+        let z1 = build_valid_plugin_zip("com.example.zipper", "Zipper", "1.0.0", "")?
+        let b1 = install_archive_bytes(base, z1.view_of(), "linux", "amd64")?
+        assert b1.uuid == "com.example.zipper"
+        assert b1.manifest.version == "1.0.0"
+        assert b1.is_node
+        assert b1.actions.len() == 1
+        assert b1.actions[0].settings_schema.len() == 1
+        assert is_user_managed_plugin(base, b1.dir)
+
+        // Atomic upgrade replaces version 1.0.0 -> 2.0.0
+        let z2 = build_valid_plugin_zip("com.example.zipper", "Zipper", "2.0.0", "")?
+        let b2 = install_archive_bytes(base, z2.view_of(), "linux", "amd64")?
+        assert b2.manifest.version == "2.0.0"
+
+        // Refuse uninstall outside base directory
+        let refuse = match (try uninstall_plugin(base, "com.example.ext", "/other/com.example.ext.sdPlugin")) {
+            .Err(.UnsafePath { .. }) => true,
+            _ => false,
+        }
+        assert refuse
+
+        // Uninstall managed plugin succeeds
+        uninstall_plugin(base, b2.uuid, b2.dir)?
+        assert !fs_exists(b2.dir)
+    }
+}
+
+test "installer rejects zip slip and wrong os" {
+    assert clean_archive_member_path("../evil.txt").is_none()
+    assert clean_archive_member_path("foo/../../evil.txt").is_none()
+    assert clean_archive_member_path("/etc/passwd").is_none()
+    assert clean_archive_member_path("C:\\Windows\\system32\\cmd.exe").is_none()
+    assert clean_archive_member_path("ok/dir/file.js") == .Some("ok/dir/file.js")
+
+    provide { std.sys.MemFs(), std.sys.Random.Fixed } {
+        let evil = zip.Archive.new()
+        let _ = evil.put("demo.sdPlugin/../../escape.txt", std.bytes.of_str("pwn").view_of(), .Stored)?
+        let evil_bytes = evil.to_bytes()
+        let blocked = match (try extract_zip_safely(evil_bytes.view_of(), "/stage")) {
+            .Err(.UnsafePath { .. }) => true,
+            _ => false,
+        }
+        assert blocked
+        assert !fs_exists("/escape.txt")
+
+        // OS filter rejection
+        let win_only = build_valid_plugin_zip("com.example.winonly", "WinOnly", "1.0.0", "\"OS\": [{\"Platform\": \"windows\"}],")?
+        let os_err = match (try install_archive_bytes("/plugins", win_only.view_of(), "linux", "amd64")) {
+            .Err(.UnsupportedPlatform { .. }) => true,
+            _ => false,
+        }
+        assert os_err
+    }
+}
+
+test "node runtime discovery and gating" {
+    assert parse_node_version("v22.14.0\n") == .Some(("v22.14.0", 22))
+    assert parse_node_version("18.19.1") == .Some(("v18.19.1", 18))
+    assert parse_node_version("not-a-version").is_none()
+
+    let win_spec = node_archive_spec("v22.14.0", "windows", "amd64")?
+    assert win_spec.is_zip
+    assert win_spec.archive_name == "node-v22.14.0-win-x64.zip"
+    assert win_spec.dest_rel == "node.exe"
+    assert win_spec.download_url == "https://nodejs.org/dist/v22.14.0/node-v22.14.0-win-x64.zip"
+
+    let lin_spec = node_archive_spec("v22.14.0", "linux", "arm64")?
+    assert !lin_spec.is_zip
+    assert lin_spec.archive_name == "node-v22.14.0-linux-arm64.tar.gz"
+    assert lin_spec.inner_path == "node-v22.14.0-linux-arm64/bin/node"
+
+    let sha_txt = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef  node-v22.14.0-linux-arm64.tar.gz\n"
+    assert parse_node_shasums(sha_txt, "node-v22.14.0-linux-arm64.tar.gz") == .Some("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+
+    provide { std.sys.MemFs() } {
+        std.sys.Fs.make_dir_all("/managed/bin")?
+        std.sys.write_text("/managed/bin/node", "fake")?
+        std.sys.Fs.make_dir_all("/old/bin")?
+        std.sys.write_text("/old/bin/node", "fake")?
+
+        let too_old = resolve_node_runtime(
+            "/old/bin/node",
+            "",
+            [],
+            [],
+            20,
+            "linux",
+            { _ => .Some("v18.17.0") },
+        )
+        assert too_old.found
+        assert !too_old.usable
+        assert too_old.major == 18
+
+        let ok = resolve_node_runtime(
+            "/old/bin/node",
+            "/managed",
+            [],
+            [],
+            20,
+            "linux",
+            { p => if (p == "/old/bin/node") { .Some("v18.17.0") } else { .Some("v22.14.0") } },
+        )
+        assert ok.found
+        assert ok.usable
+        assert ok.source == "managed"
+        assert ok.major == 22
+    }
+}
+
+test "discovery and openaction catalogue" {
+    provide { std.sys.MemFs() } {
+        std.sys.Fs.make_dir_all("/elgato/com.a.sdPlugin")?
+        std.sys.write_text("/elgato/com.a.sdPlugin/manifest.json", "{}")?
+        std.sys.Fs.make_dir_all("/opendeck/com.b.sdPlugin")?
+        std.sys.write_text("/opendeck/com.b.sdPlugin/manifest.json", "{}")?
+        std.sys.Fs.make_dir_all("/extra/com.c.sdPlugin")? // no manifest.json -> ignored
+
+        let paths = discovery_search_paths("", DiscoveryOptions { scan_elgato: true, scan_opendeck: true }, "/elgato", "/opendeck", ["/extra"])
+        let found = discover_bundles(paths.view_of(), "linux")
+        assert found.len() == 2
+        assert found[0] == "/elgato/com.a.sdPlugin"
+        assert found[1] == "/opendeck/com.b.sdPlugin"
+    }
+
+    let oa_map = std.bytes.of_str("""
+{
+        "com.example.obs": { "name": "OBS Tools", "author": "Alice", "category": "Streaming", "flags": { "ai_assisted": true } },
+        "com.example.audio": { "name": "Audio Deck", "author": "Bob", "repository": "https://github.com/bob/audio-deck" }
+    }
+""")
+    let entries = parse_catalogue_json(oa_map.view_of(), DEFAULT_OPENACTION_CATALOGUE_URL)?
+    assert entries.len() == 2
+    assert entries[0].id == "com.example.audio"
+    assert entries[0].icon_url == "https://openactionapi.github.io/plugins/icons/com.example.audio.png"
+    assert entries[1].is_ai_assisted()
+    let filtered = filter_catalogue(entries.view_of(), "alice")
+    assert filtered.len() == 1
+    assert filtered[0].id == "com.example.obs"
+}
+
+test "ws protocol roundtrip and state machine" {
+    // Roundtrip core inbound messages
+    let set_map: Map<str, std.json.Value> = Map.new()
+    set_map.insert("host", .Str { value: "localhost" })
+    let cases: Vec<SDKInboundEvent> = [
+        .RegisterPlugin { uuid: "tok-1" },
+        .RegisterPropertyInspector { uuid: "pi-1" },
+        .GetSettings { context: "ctx-1" },
+        .SetSettings { context: "ctx-1", settings: set_map },
+        .GetGlobalSettings,
+        .SetTitle { context: "ctx-1", title: "Live", state: .Some(1) },
+        .SetImage { context: "ctx-1", image: "data:image/png;base64,AA==", state: .None },
+        .SetState { context: "ctx-1", state: 1 },
+        .ShowAlert { context: "ctx-1" },
+        .ShowOk { context: "ctx-1" },
+        .OpenUrl { url: "https://mrpoundsign.com" },
+        .LogMessage { message: "hello" },
+    ]
+    for i in 0..cases.len() {
+        let enc = encode_sdk_inbound(cases[i])
+        let dec = decode_sdk_inbound(enc)?
+        assert dec == cases[i]
+    }
+
+    // Drive full state machine + PI session + bootstrap injection
+    provide { std.sys.MemFs(), std.sys.Random.Fixed } {
+        let z = build_valid_plugin_zip("com.example.ws", "WS Demo", "1.0.0", "")?
+        let bundle = install_archive_bytes("/plugins", z.view_of(), "linux", "amd64")?
+        let prov = new_provider("/plugins", "/node", "linux")
+        prov.port = 28196
+        prov.register_bundle(bundle, "launch-tok", .Starting)
+
+        // Dispatch willAppear before plugin connects -> buffered for replay
+        let slot_ev = pc_plugin.new_key_event(.WillAppear, "ctx-99", "com.example.ws.act", pc_deck.Coordinates { row: 0, col: 1 }, Map.new())
+        let pre = prov.dispatch_event(slot_ev)?
+        assert pre.is_empty()
+
+        // Plugin registers -> receives deviceDidConnect + didReceiveGlobalSettings + replayed willAppear + StatusChanged
+        let reg_out = prov.handle_inbound("peer-plug", encode_sdk_inbound(.RegisterPlugin { uuid: "launch-tok" }))?
+        assert reg_out.len() == 4
+        assert prov.plugin_statuses()[0].state == .Running
+        assert prov.plugin_statuses()[0].connected
+
+        // setTitle emits live visual patch
+        let title_out = prov.handle_inbound("peer-plug", encode_sdk_inbound(.SetTitle { context: "ctx-99", title: "Muted", state: .None }))?
+        assert title_out.len() == 1
+        let ok_patch = match title_out[0] {
+            .UpdateVisual { context, patch } => context == "ctx-99" && patch.title == .Some("Muted"),
+            _ => false,
+        }
+        assert ok_patch
+
+        // setFeedback populates subtitle from "value"
+        let fb: Map<str, std.json.Value> = Map.new()
+        fb.insert("value", .Str { value: "82%" })
+        let fb_out = prov.handle_inbound("peer-plug", encode_sdk_inbound(.SetFeedback { context: "ctx-99", feedback: fb }))?
+        assert fb_out.len() == 1
+        let ok_fb = match fb_out[0] {
+            .UpdateVisual { patch, .. } => patch.subtitle == .Some("82%"),
+            _ => false,
+        }
+        assert ok_fb
+
+        // SDK v3 dialPress emits dialDown + dialUp
+        let dial_ev = pc_plugin.new_dial_event(.DialPress, "ctx-d0", "com.example.ws.act", 0, 0, Map.new())
+        let v3_frames = encode_action_event(dial_ev, VIRTUAL_DEVICE_ID, 3)
+        assert v3_frames.len() == 2
+        assert v3_frames[0].contains("dialDown")
+        assert v3_frames[1].contains("dialUp")
+
+        // Create PI session, serve HTML with bootstrap injected, block traversal
+        let pi_res = prov.create_pi_session("ctx-99", "com.example.ws.act", .Keypad, pc_deck.Coordinates { row: 0, col: 1 }, 0, Map.new())
+        let .Some((pi_sess, pi_tok)) = pi_res else {
+            assert false
+            return
+        }
+        assert pi_sess.url.contains("http://127.0.0.1:28196/pi/")
+        let (code, ctype, html_body) = prov.serve_pi_asset("com.example.ws", "pi.html", pi_tok)
+        assert code == 200
+        assert ctype.contains("text/html")
+        assert html_body.contains("connectElgatoStreamDeckSocket")
+        assert html_body.contains("registerPropertyInspector")
+
+        let (forbid_code, _, _) = prov.serve_pi_asset("com.example.ws", "../manifest.json", pi_tok)
+        assert forbid_code == 403
+
+        // PI registers -> plugin notified with propertyInspectorDidAppear
+        let pi_reg_out = prov.handle_inbound("peer-pi", encode_sdk_inbound(.RegisterPropertyInspector { uuid: pi_tok }))?
+        assert pi_reg_out.len() == 1
+        let pi_appear = match pi_reg_out[0] {
+            .SendToPeer { peer_id, json } => peer_id == "peer-plug" && json.contains("propertyInspectorDidAppear"),
+            _ => false,
+        }
+        assert pi_appear
+
+        // PI disconnects -> plugin notified with propertyInspectorDidDisappear
+        let pi_disc = prov.handle_peer_disconnect("peer-pi")
+        assert pi_disc.len() == 1
+        let pi_disappear = match pi_disc[0] {
+            .SendToPeer { peer_id, json } => peer_id == "peer-plug" && json.contains("propertyInspectorDidDisappear"),
+            _ => false,
+        }
+        assert pi_disappear
+
+        // Verify PI viewer fallback state transition wired through pc_platform types
+        let vs = pc_platform.PIViewerState.new("/wv2-data")
+        let mode = vs.open_with_result(pi_sess.title, pi_sess.url, 440, 640, .Unavailable, "no webview2 on linux")?
+        assert mode == .BrowserFallback
+        assert vs.fallback_count == 1
+    }
+}

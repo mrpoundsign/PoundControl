@@ -1,0 +1,786 @@
+namespace pc_sdplugin
+
+// Elgato Stream Deck SDK v2/v3 & OpenAction manifest.json parser, overlay merger,
+// localization applier, OS filter, and bundle loader.
+// Ported from pkg/sdplugin/manifest.go.
+
+/// Node.js runtime requirement declared in manifest.json.
+@derive(std.Eq, std.Show, std.Json)
+pub struct NodejsConfig {
+    @std.Json(rename: "Version")
+    pub version: str = "",
+    @std.Json(rename: "Debug", omit_empty)
+    pub debug: str = "",
+}
+
+/// OS compatibility entry in manifest.json.
+@derive(std.Eq, std.Show, std.Json)
+pub struct OSRequirement {
+    @std.Json(rename: "Platform")
+    pub platform: str = "",
+    @std.Json(rename: "MinimumVersion", omit_empty)
+    pub minimum_version: str = "",
+}
+
+/// Minimum host application version declared in manifest.json (`Software.MinimumVersion`).
+@derive(std.Eq, std.Show, std.Json)
+pub struct SoftwareRequirement {
+    @std.Json(rename: "MinimumVersion", omit_empty)
+    pub minimum_version: str = "",
+}
+
+/// Visual state entry on an Elgato action.
+@derive(std.Eq, std.Show, std.Json)
+pub struct SDActionState {
+    @std.Json(rename: "Image", omit_empty)
+    pub image: str = "",
+    @std.Json(rename: "Title", omit_empty)
+    pub title: str = "",
+    @std.Json(rename: "ShowTitle", omit_empty)
+    pub show_title: Option<bool> = .None,
+    @std.Json(rename: "TitleColor", omit_empty)
+    pub title_color: str = "",
+    @std.Json(rename: "TitleAlignment", omit_empty)
+    pub title_alignment: str = "",
+    @std.Json(rename: "FontSize", omit_empty)
+    pub font_size: Option<std.json.Value> = .None,
+}
+
+/// Rotary encoder metadata for Stream Deck+ actions.
+@derive(std.Eq, std.Show, std.Json)
+pub struct SDEncoder {
+    @std.Json(omit_empty)
+    pub layout: str = "",
+    @std.Json(rename: "StackColor", omit_empty)
+    pub stack_color: str = "",
+    @std.Json(rename: "Icon", omit_empty)
+    pub icon: str = "",
+    @std.Json(rename: "TriggerDescription", omit_empty)
+    pub trigger_description: Map<str, str> = Map.new(),
+}
+
+/// One action entry in an Elgato .sdPlugin manifest.json.
+@derive(std.Eq, std.Show, std.Json)
+pub struct SDAction {
+    @std.Json(rename: "UUID")
+    pub uuid: str = "",
+    @std.Json(rename: "Name")
+    pub name: str = "",
+    @std.Json(rename: "Tooltip", omit_empty)
+    pub tooltip: str = "",
+    @std.Json(rename: "Icon", omit_empty)
+    pub icon: str = "",
+    @std.Json(rename: "PropertyInspectorPath", omit_empty)
+    pub property_inspector_path: str = "",
+    @std.Json(rename: "Controllers", omit_empty)
+    pub controllers: Vec<str> = [],
+    @std.Json(rename: "States", omit_empty)
+    pub states: Vec<SDActionState> = [],
+    @std.Json(rename: "Encoder", omit_empty)
+    pub encoder: Option<SDEncoder> = .None,
+    @std.Json(rename: "VisibleInActionsList", omit_empty)
+    pub visible_in_actions_list: Option<bool> = .None,
+}
+
+/// Elgato Stream Deck SDK v2/v3 or OpenAction plugin manifest.json.
+@derive(std.Eq, std.Show, std.Json)
+pub struct SDManifest {
+    @std.Json(rename: "SDKVersion")
+    pub sdk_version: i64 = 2,
+    @std.Json(rename: "UUID")
+    pub uuid: str = "",
+    @std.Json(rename: "Name")
+    pub name: str = "",
+    @std.Json(rename: "Author", omit_empty)
+    pub author: str = "",
+    @std.Json(rename: "Version", omit_empty)
+    pub version: str = "",
+    @std.Json(rename: "Description", omit_empty)
+    pub description: str = "",
+    @std.Json(rename: "Category", omit_empty)
+    pub category: str = "",
+    @std.Json(rename: "CategoryIcon", omit_empty)
+    pub category_icon: str = "",
+    @std.Json(rename: "Icon", omit_empty)
+    pub icon: str = "",
+    @std.Json(rename: "CodePath")
+    pub code_path: str = "",
+    @std.Json(rename: "CodePathWin", omit_empty)
+    pub code_path_win: str = "",
+    @std.Json(rename: "CodePathMac", omit_empty)
+    pub code_path_mac: str = "",
+    @std.Json(rename: "CodePathLin", omit_empty)
+    pub code_path_lin: str = "",
+    @std.Json(rename: "CodePathLinux", omit_empty)
+    pub code_path_linux: str = "",
+    @std.Json(rename: "CodePaths", omit_empty)
+    pub code_paths: Map<str, str> = Map.new(),
+    @std.Json(rename: "PropertyInspectorPath", omit_empty)
+    pub property_inspector_path: str = "",
+    @std.Json(rename: "Nodejs", omit_empty)
+    pub nodejs: Option<NodejsConfig> = .None,
+    @std.Json(rename: "OS", omit_empty)
+    pub os_list: Vec<OSRequirement> = [],
+    @std.Json(rename: "Software", omit_empty)
+    pub software: Option<SoftwareRequirement> = .None,
+    @std.Json(rename: "Actions")
+    pub actions: Vec<SDAction> = [],
+}
+
+/// Map OS + CPU arch pair to OpenAction/Rust target triple.
+pub fn open_action_target_triple(os_name: str, arch_name: str) -> str {
+    let os = ascii_lower(os_name)
+    let arch = ascii_lower(arch_name)
+    if (os == "windows") {
+        if (arch == "amd64" || arch == "x86_64") {
+            return "x86_64-pc-windows-msvc"
+        }
+        if (arch == "arm64" || arch == "aarch64") {
+            return "aarch64-pc-windows-msvc"
+        }
+    } else if (os == "darwin" || os == "macos") {
+        if (arch == "amd64" || arch == "x86_64") {
+            return "x86_64-apple-darwin"
+        }
+        if (arch == "arm64" || arch == "aarch64") {
+            return "aarch64-apple-darwin"
+        }
+    } else if (os == "linux") {
+        if (arch == "amd64" || arch == "x86_64") {
+            return "x86_64-unknown-linux-gnu"
+        }
+        if (arch == "arm64" || arch == "aarch64") {
+            return "aarch64-unknown-linux-gnu"
+        }
+    }
+    ""
+}
+
+/// Pick the best executable or script entrypoint for `os_name` and `arch_name`.
+/// Precedence: OpenAction `CodePaths[triple]` -> OS-specific `CodePathWin/Mac/Lin/Linux` -> `CodePath`.
+pub fn SDManifest.resolve_code_path(m: SDManifest, os_name: str, arch_name: str) -> str {
+    let triple = open_action_target_triple(os_name, arch_name)
+    if (!triple.is_empty() && !m.code_paths.is_empty()) {
+        if (m.code_paths.lookup(triple) is .Some(direct)) {
+            let t = direct.trim()
+            if (!t.is_empty()) {
+                return t
+            }
+        }
+        let lower_triple = ascii_lower(triple)
+        let matched = ""
+        m.code_paths.for_each { k, v =>
+            if (matched.is_empty() && ascii_lower(k.trim()) == lower_triple) {
+                let tv = v.trim()
+                if (!tv.is_empty()) {
+                    matched = tv
+                }
+            }
+        }
+        if (!matched.is_empty()) {
+            return matched
+        }
+    }
+
+    let os = ascii_lower(os_name)
+    if (os == "windows") {
+        let w = m.code_path_win.trim()
+        if (!w.is_empty()) {
+            return w
+        }
+    } else if (os == "darwin" || os == "macos") {
+        let mc = m.code_path_mac.trim()
+        if (!mc.is_empty()) {
+            return mc
+        }
+    } else if (os == "linux") {
+        let l1 = m.code_path_lin.trim()
+        if (!l1.is_empty()) {
+            return l1
+        }
+        let l2 = m.code_path_linux.trim()
+        if (!l2.is_empty()) {
+            return l2
+        }
+    }
+    m.code_path.trim()
+}
+
+/// Report whether `code_path` should be executed via Node.js.
+pub fn SDManifest.is_nodejs(m: SDManifest, code_path: str) -> bool {
+    if (m.nodejs.is_some()) {
+        return true
+    }
+    let ext = path_ext_lower(code_path.trim())
+    ext == ".js" || ext == ".mjs" || ext == ".cjs"
+}
+
+/// Return the minimum required Node.js major version (defaulting to 20).
+pub fn SDManifest.min_node_major(m: SDManifest) -> i64 {
+    let .Some(cfg) = m.nodejs else {
+        return DEFAULT_MIN_NODE_MAJOR
+    }
+    let raw = trim_prefix(cfg.version.trim(), "v")
+    if (raw.is_empty()) {
+        return DEFAULT_MIN_NODE_MAJOR
+    }
+    let major_str = try {
+        let pos = raw.find(".")?
+        raw[0..pos].clone()
+    } catch {
+        NotFound => raw
+    }
+    let parsed = std.num.parse_i64(major_str) catch {
+        std.Overflow => return DEFAULT_MIN_NODE_MAJOR,
+        std.Malformed => return DEFAULT_MIN_NODE_MAJOR,
+    }
+    if (parsed <= 0) {
+        return DEFAULT_MIN_NODE_MAJOR
+    }
+    parsed
+}
+
+/// Report whether this manifest permits running on `os_name`.
+/// An empty `OS` list allows all platforms.
+pub fn SDManifest.supports_os(m: SDManifest, os_name: str) -> bool {
+    if (m.os_list.is_empty()) {
+        return true
+    }
+    let target = ascii_lower(os_name)
+    let want = if (target == "darwin" || target == "macos") {
+        "mac"
+    } else {
+        target
+    }
+    for i in 0..m.os_list.len() {
+        let p = ascii_lower(m.os_list[i].platform.trim())
+        if (p == want || p == target || (want == "mac" && (p == "macos" || p == "darwin"))) {
+            return true
+        }
+    }
+    false
+}
+
+/// Return platform overlay filename (`manifest.windows.json`, etc.) or `""`.
+pub fn manifest_overlay_filename(os_name: str) -> str {
+    let os = ascii_lower(os_name)
+    if (os == "windows") {
+        return "manifest.windows.json"
+    }
+    if (os == "darwin" || os == "macos") {
+        return "manifest.macos.json"
+    }
+    if (os == "linux") {
+        return "manifest.linux.json"
+    }
+    ""
+}
+
+/// Recursively merge JSON object `src` into `dst` (matching Go `mergeJSONObjects`).
+priv fn merge_json_maps(dst: Map<str, std.json.Value>, src: Map<str, std.json.Value>) -> Map<str, std.json.Value> {
+    let out = clone_json_object(dst)
+    src.for_each { k, v =>
+        match (out.lookup(k), v) {
+            (.Some(.Object { keys: dk, values: dv }), .Object { keys: sk, values: sv }) => {
+                let merged = merge_json_maps(json_obj_to_map(dk.view_of(), dv.view_of()), json_obj_to_map(sk.view_of(), sv.view_of()))
+                out.insert(k.clone(), json_map_to_obj(merged))
+            },
+            _ => {
+                out.insert(k.clone(), v.clone())
+            },
+        }
+    }
+    out
+}
+
+/// Parse manifest JSON bytes (optionally rejecting Elgato DRM-encrypted manifests).
+pub fn parse_manifest_json(raw: [u8], path_label: str) -> SDManifest fails { SDPluginError } {
+    if (is_elgato_encrypted_manifest(raw)) {
+        fail .EncryptedManifest { path: path_label.clone() }
+    }
+    std.json.decode_bytes(raw) catch {
+        e => fail .InvalidJson { detail: "$path_label: ${e.format()}" }
+    }
+}
+
+/// Parse base manifest.json merged with an optional OS-specific overlay JSON.
+pub fn parse_manifest_with_overlay(base_raw: [u8], overlay_raw: Option<[u8]>, path_label: str) -> SDManifest fails { SDPluginError } {
+    if (is_elgato_encrypted_manifest(base_raw)) {
+        fail .EncryptedManifest { path: path_label.clone() }
+    }
+    let base_val: std.json.Value = std.json.decode_bytes(base_raw) catch {
+        e => fail .InvalidJson { detail: "$path_label: ${e.format()}" }
+    }
+    let merged_val = match overlay_raw {
+        .None => base_val,
+        .Some(ov) => {
+            if (is_elgato_encrypted_manifest(ov)) {
+                fail .EncryptedManifest { path: "$path_label (overlay)" }
+            }
+            let ov_val: std.json.Value = std.json.decode_bytes(ov) catch {
+                e => fail .InvalidJson { detail: "$path_label overlay: ${e.format()}" }
+            }
+            match (json_val_obj_map(base_val), json_val_obj_map(ov_val)) {
+                (.Some(bf), .Some(of)) => json_map_to_obj(merge_json_maps(bf, of)),
+                _ => ov_val,
+            }
+        },
+    }
+    let merged_str = std.json.encode(merged_val)
+    std.json.decode(merged_str) catch {
+        e => fail .InvalidJson { detail: "$path_label: ${e.format()}" }
+    }
+}
+
+/// Apply optional `en.json` localization strings onto a parsed manifest.
+pub fn apply_localization_json(mut m: SDManifest, raw: [u8]) {
+    let val: std.json.Value = std.json.decode_bytes(raw) catch {
+        std.json.Bad { .. } => return,
+    }
+    let .Some(root) = json_val_obj_map(val) else {
+        return
+    }
+    let n = json_str_field(root, "Name").trim()
+    if (!n.is_empty()) {
+        m.name = n
+    }
+    let desc = json_str_field(root, "Description").trim()
+    if (!desc.is_empty()) {
+        m.description = desc
+    }
+    let cat = json_str_field(root, "Category").trim()
+    if (!cat.is_empty()) {
+        m.category = cat
+    }
+
+    for i in 0..m.actions.len() {
+        let act_uuid = m.actions[i].uuid.trim()
+        if (act_uuid.is_empty()) {
+            continue
+        }
+        let la = json_obj_field(root, act_uuid)
+        if (la.is_empty()) {
+            continue
+        }
+        let an = json_str_field(la, "Name").trim()
+        if (!an.is_empty()) {
+            m.actions[i].name = an
+        }
+        let tip = json_str_field(la, "Tooltip").trim()
+        if (!tip.is_empty()) {
+            m.actions[i].tooltip = tip
+        }
+        if (la.lookup("States") is .Some(states_val)) {
+            if (json_val_list(states_val) is .Some(items)) {
+                let count = if (items.len() < m.actions[i].states.len()) {
+                    items.len()
+                } else {
+                    m.actions[i].states.len()
+                }
+                for si in 0..count {
+                    if (json_val_obj_map(items[si]) is .Some(sf)) {
+                        let st_title = json_str_field(sf, "Title").trim()
+                        if (!st_title.is_empty()) {
+                            m.actions[i].states[si].title = st_title
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Validate required fields in an `SDManifest`.
+pub fn validate_manifest(m: SDManifest, os_name: str, arch_name: str) -> () fails { SDPluginError } {
+    if (m.uuid.trim().is_empty()) {
+        fail .InvalidManifest { detail: "missing UUID" }
+    }
+    if (m.name.trim().is_empty()) {
+        fail .InvalidManifest { detail: "manifest '${m.uuid}' is missing Name" }
+    }
+    if (m.actions.is_empty()) {
+        fail .InvalidManifest { detail: "manifest '${m.uuid}' declares no Actions" }
+    }
+    for i in 0..m.actions.len() {
+        if (m.actions[i].uuid.trim().is_empty()) {
+            fail .InvalidManifest { detail: "plugin '${m.uuid}' contains an action with empty UUID" }
+        }
+    }
+    if (m.resolve_code_path(os_name, arch_name).is_empty()) {
+        fail .InvalidManifest { detail: "manifest '${m.uuid}' is missing CodePath" }
+    }
+}
+
+/// Parse Elgato controller name array into PoundControl `ControllerType` values.
+pub fn parse_controllers(raw: [str]) -> Vec<pc_deck.ControllerType> {
+    if (raw.len() == 0) {
+        return [.Keypad]
+    }
+    let out: Vec<pc_deck.ControllerType> = []
+    for i in 0..raw.len() {
+        let lower = ascii_lower(raw[i].trim())
+        if (lower == "encoder") {
+            if (!out.contains(.Encoder)) {
+                out.push(.Encoder)
+            }
+        } else if (lower == "keypad") {
+            if (!out.contains(.Keypad)) {
+                out.push(.Keypad)
+            }
+        }
+    }
+    if (out.is_empty()) {
+        return [.Keypad]
+    }
+    out
+}
+
+/// Parsed and validated `.sdPlugin` bundle loaded from `std.sys.Fs`.
+pub struct LoadedBundle {
+    pub uuid: str,
+    pub dir: str,
+    pub code_path: str,
+    pub code_abs_path: str,
+    pub is_node: bool,
+    pub min_node_major: i64,
+    pub manifest: SDManifest,
+    pub actions: Vec<pc_plugin.ActionDescriptor>,
+    pub action_pi: Map<str, str>,
+}
+
+/// Deep-clone a `LoadedBundle`.
+pub fn clone_bundle(b: LoadedBundle) -> LoadedBundle {
+    let acts: Vec<pc_plugin.ActionDescriptor> = Vec.with_capacity<pc_plugin.ActionDescriptor>(b.actions.len())
+    for i in 0..b.actions.len() {
+        acts.push(pc_plugin.clone_action(b.actions[i]))
+    }
+    LoadedBundle {
+        uuid: b.uuid.clone(),
+        dir: b.dir.clone(),
+        code_path: b.code_path.clone(),
+        code_abs_path: b.code_abs_path.clone(),
+        is_node: b.is_node,
+        min_node_major: b.min_node_major,
+        manifest: clone_sd_manifest(b.manifest),
+        actions: acts,
+        action_pi: clone_str_map(b.action_pi),
+    }
+}
+
+priv fn clone_sd_manifest(m: SDManifest) -> SDManifest {
+    let os_copy: Vec<OSRequirement> = []
+    for i in 0..m.os_list.len() {
+        os_copy.push(OSRequirement {
+            platform: m.os_list[i].platform.clone(),
+            minimum_version: m.os_list[i].minimum_version.clone(),
+        })
+    }
+    let acts: Vec<SDAction> = []
+    for i in 0..m.actions.len() {
+        let a = m.actions[i]
+        let states: Vec<SDActionState> = []
+        for si in 0..a.states.len() {
+            let st = a.states[si]
+            states.push(SDActionState {
+                image: st.image.clone(),
+                title: st.title.clone(),
+                show_title: st.show_title,
+                title_color: st.title_color.clone(),
+                title_alignment: st.title_alignment.clone(),
+                font_size: match st.font_size {
+                    .Some(v) => .Some(v.clone()),
+                    .None => .None,
+                },
+            })
+        }
+        let enc: Option<SDEncoder> = match a.encoder {
+            .Some(e) => .Some(SDEncoder {
+                layout: e.layout.clone(),
+                stack_color: e.stack_color.clone(),
+                icon: e.icon.clone(),
+                trigger_description: clone_str_map(e.trigger_description),
+            }),
+            .None => .None,
+        }
+        acts.push(SDAction {
+            uuid: a.uuid.clone(),
+            name: a.name.clone(),
+            tooltip: a.tooltip.clone(),
+            icon: a.icon.clone(),
+            property_inspector_path: a.property_inspector_path.clone(),
+            controllers: clone_str_vec(a.controllers),
+            states,
+            encoder: enc,
+            visible_in_actions_list: a.visible_in_actions_list,
+        })
+    }
+    let nodejs: Option<NodejsConfig> = match m.nodejs {
+        .Some(n) => .Some(NodejsConfig { version: n.version.clone(), debug: n.debug.clone() }),
+        .None => .None,
+    }
+    let sw: Option<SoftwareRequirement> = match m.software {
+        .Some(s) => .Some(SoftwareRequirement { minimum_version: s.minimum_version.clone() }),
+        .None => .None,
+    }
+    SDManifest {
+        sdk_version: m.sdk_version,
+        uuid: m.uuid.clone(),
+        name: m.name.clone(),
+        author: m.author.clone(),
+        version: m.version.clone(),
+        description: m.description.clone(),
+        category: m.category.clone(),
+        category_icon: m.category_icon.clone(),
+        icon: m.icon.clone(),
+        code_path: m.code_path.clone(),
+        code_path_win: m.code_path_win.clone(),
+        code_path_mac: m.code_path_mac.clone(),
+        code_path_lin: m.code_path_lin.clone(),
+        code_path_linux: m.code_path_linux.clone(),
+        code_paths: clone_str_map(m.code_paths),
+        property_inspector_path: m.property_inspector_path.clone(),
+        nodejs,
+        os_list: os_copy,
+        software: sw,
+        actions: acts,
+    }
+}
+
+/// Convert a `LoadedBundle` into PoundControl's unified `pc_plugin.Manifest`.
+pub fn LoadedBundle.to_plugin_manifest(b: LoadedBundle) -> pc_plugin.Manifest {
+    let icon = ""
+    if (!b.manifest.icon.trim().is_empty()) {
+        if (resolve_asset_path(b.dir, b.manifest.icon) is .Some(abs)) {
+            icon = abs
+        }
+    }
+    let cat_icon = ""
+    if (!b.manifest.category_icon.trim().is_empty()) {
+        if (resolve_asset_path(b.dir, b.manifest.category_icon) is .Some(abs)) {
+            cat_icon = abs
+        }
+    }
+    let acts: Vec<pc_plugin.ActionDescriptor> = Vec.with_capacity<pc_plugin.ActionDescriptor>(b.actions.len())
+    for i in 0..b.actions.len() {
+        acts.push(pc_plugin.clone_action(b.actions[i]))
+    }
+    pc_plugin.Manifest {
+        uuid: b.uuid.clone(),
+        name: b.manifest.name.clone(),
+        version: b.manifest.version.clone(),
+        author: b.manifest.author.clone(),
+        description: b.manifest.description.clone(),
+        icon,
+        category_icon: cat_icon,
+        provider: .StreamDeck,
+        required: false,
+        global_settings_schema: [],
+        actions: acts,
+    }
+}
+
+/// Load and validate a `.sdPlugin` bundle directory via `std.sys.Fs`.
+pub fn load_bundle(
+    bundle_dir: str,
+    os_name: str,
+    arch_name: str,
+) -> LoadedBundle needs { std.sys.Fs } fails { SDPluginError } {
+    let abs_dir = normalize_slashes(bundle_dir.trim())
+    if (abs_dir.is_empty() || !fs_exists(abs_dir)) {
+        fail .NotFound { what: "plugin bundle directory '$abs_dir'" }
+    }
+    let manifest_path = join_path(abs_dir, "manifest.json")
+    let raw = std.sys.Fs.read(manifest_path) catch {
+        e => fail .IoFailed { detail: "read $manifest_path: ${fmt_io_err(e)}" }
+    }
+
+    let overlay_raw: Option<Vec<u8>> = .None
+    let ov_name = manifest_overlay_filename(os_name)
+    if (!ov_name.is_empty()) {
+        let ov_path = join_path(abs_dir, ov_name)
+        if (fs_exists(ov_path)) {
+            let ov_bytes = std.sys.Fs.read(ov_path) catch {
+                e => fail .IoFailed { detail: "read $ov_path: ${fmt_io_err(e)}" }
+            }
+            overlay_raw = .Some(ov_bytes)
+        }
+    }
+
+    let m = match overlay_raw {
+        .Some(ov) => parse_manifest_with_overlay(raw.view_of(), .Some(ov.view_of()), manifest_path)?,
+        .None => parse_manifest_json(raw.view_of(), manifest_path)?,
+    }
+
+    let en_path = join_path(abs_dir, "en.json")
+    if (fs_exists(en_path)) {
+        let en_opt: Option<Vec<u8>> = try { .Some(std.sys.Fs.read(en_path)?) } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        if (en_opt is .Some(en_raw)) {
+            apply_localization_json(mut m, en_raw.view_of())
+        }
+    }
+
+    m.uuid = m.uuid.trim()
+    if (m.uuid.is_empty()) {
+        let b = base_name(abs_dir)
+        m.uuid = trim_suffix(trim_suffix(b, ".sdPlugin"), ".sdplugin")
+    }
+    validate_manifest(m, os_name, arch_name)?
+
+    let code_rel = m.resolve_code_path(os_name, arch_name)
+    let code_abs = match resolve_asset_path(abs_dir, code_rel) {
+        .Some(p) => p,
+        .None => fail .UnsafePath { path: code_rel, reason: "CodePath escapes bundle root" },
+    }
+    if (!fs_exists(code_abs)) {
+        let found_alt = false
+        if (ascii_lower(os_name) == "windows") {
+            let lower = ascii_lower(code_abs)
+            let exts: [str; 3] = [".exe", ".cmd", ".bat"]
+            for i in 0..3 {
+                let ext = exts[i]
+                if (!lower.ends_with(ext) && fs_exists("$code_abs$ext")) {
+                    code_abs = "$code_abs$ext"
+                    code_rel = "$code_rel$ext"
+                    found_alt = true
+                    break
+                }
+            }
+        }
+        if (!found_alt) {
+            fail .NotFound { what: "plugin '${m.uuid}' entrypoint '$code_rel'" }
+        }
+    }
+
+    let custom_schema: Map<str, Vec<pc_plugin.SettingField>> = Map.new()
+    let sidecar_path = join_path(abs_dir, "poundcontrol.schema.json")
+    if (fs_exists(sidecar_path)) {
+        let sr = std.sys.Fs.read(sidecar_path) catch {
+            e => fail .IoFailed { detail: "read $sidecar_path: ${fmt_io_err(e)}" }
+        }
+        custom_schema = std.json.decode_bytes(sr.view_of()) catch {
+            e => fail .InvalidJson { detail: "$sidecar_path: ${e.format()}" }
+        }
+    }
+
+    let html_cache: Map<str, str> = Map.new()
+    let action_pi: Map<str, str> = Map.new()
+    let descs: Vec<pc_plugin.ActionDescriptor> = []
+    let cat = if (m.category.trim().is_empty()) { m.name.trim() } else { m.category.trim() }
+
+    for i in 0..m.actions.len() {
+        let act = m.actions[i]
+        let act_uuid = act.uuid.trim()
+        if (act_uuid.is_empty()) {
+            fail .InvalidManifest { detail: "plugin '${m.uuid}' contains an action with empty UUID" }
+        }
+        if (act.visible_in_actions_list is .Some(vis) && !vis) {
+            continue
+        }
+        let controllers = parse_controllers(act.controllers.view_of())
+        let pi_rel = clean_bundle_rel_path(act.property_inspector_path)
+        if (pi_rel.is_empty()) {
+            pi_rel = clean_bundle_rel_path(m.property_inspector_path)
+        }
+        if (!pi_rel.is_empty()) {
+            if (resolve_asset_path(abs_dir, pi_rel).is_some()) {
+                action_pi.insert(act_uuid.clone(), pi_rel.clone())
+            } else {
+                pi_rel = ""
+            }
+        }
+
+        let schema: Vec<pc_plugin.SettingField> = match custom_schema.lookup(act_uuid) {
+            .Some(fields) => {
+                let copy: Vec<pc_plugin.SettingField> = []
+                for fi in 0..fields.len() {
+                    copy.push(pc_plugin.clone_setting_field(fields[fi]))
+                }
+                copy
+            },
+            .None => [],
+        }
+
+        if (schema.is_empty() && !pi_rel.is_empty()) {
+            if (resolve_asset_path(abs_dir, pi_rel) is .Some(pi_abs)) {
+                let html_text = match html_cache.lookup(pi_abs) {
+                    .Some(cached) => cached,
+                    .None => {
+                        let read_txt = std.sys.Fs.read_text(pi_abs) catch {
+                            std.sys.IoError { kind, path, .. } => fail .IoFailed { detail: "read PI $path: ${std.text.show(kind)}" },
+                            std.Malformed => fail .InvalidJson { detail: "PI HTML $pi_abs is not valid UTF-8" },
+                        }
+                        if (!read_txt.is_empty()) {
+                            html_cache.insert(pi_abs.clone(), read_txt.clone())
+                        }
+                        read_txt
+                    },
+                }
+                if (!html_text.is_empty()) {
+                    schema = extract_html_schema(html_text, act_uuid)
+                }
+            }
+        }
+
+        let def_img = ""
+        if (!act.states.is_empty() && !act.states[0].image.trim().is_empty()) {
+            if (resolve_asset_path(abs_dir, act.states[0].image) is .Some(img_abs)) {
+                def_img = img_abs
+            }
+        }
+        let act_icon = ""
+        if (!act.icon.trim().is_empty()) {
+            if (resolve_asset_path(abs_dir, act.icon) is .Some(icon_abs)) {
+                act_icon = icon_abs
+            }
+        }
+        if (def_img.is_empty()) {
+            def_img = act_icon.clone()
+        }
+        if (act_icon.is_empty()) {
+            act_icon = def_img.clone()
+        }
+
+        let hide_title = !act.states.is_empty() && (act.states[0].show_title is .Some(st) && !st)
+        let def_title = act.name.trim()
+        if (!act.states.is_empty() && !act.states[0].title.trim().is_empty()) {
+            def_title = act.states[0].title.trim()
+        }
+
+        descs.push(pc_plugin.ActionDescriptor {
+            uuid: act_uuid,
+            plugin_uuid: m.uuid.clone(),
+            name: act.name.trim(),
+            category: cat.clone(),
+            tooltip: act.tooltip.trim(),
+            icon: act_icon,
+            default_title: def_title,
+            default_color: "#38BDF8",
+            default_image: def_img,
+            hide_title,
+            hidden: false,
+            controllers,
+            settings_schema: schema,
+            provider: .StreamDeck,
+        })
+    }
+
+    if (descs.is_empty()) {
+        fail .InvalidManifest { detail: "plugin '${m.uuid}' has no visible actions" }
+    }
+
+    let is_node = m.is_nodejs(code_rel)
+    let min_major = m.min_node_major()
+    LoadedBundle {
+        uuid: m.uuid.clone(),
+        dir: abs_dir,
+        code_path: code_rel,
+        code_abs_path: code_abs,
+        is_node,
+        min_node_major: min_major,
+        manifest: m,
+        actions: descs,
+        action_pi,
+    }
+}

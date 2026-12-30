@@ -1,0 +1,72 @@
+namespace pc_platform
+
+// System tray bridge wrappers over TraySys.
+// Mirrors internal/ui/tray.go.
+
+@derive(Copy, Eq, Show)
+pub enum TrayEvent {
+    None,
+    ShowWindow,
+    OpenPopoutPad,
+    Quit,
+}
+
+pub fn tray_available() -> bool needs { TraySys } {
+    TraySys.available() != 0
+}
+
+pub fn tray_start(tooltip: str) -> bool needs { TraySys } {
+    let tb = std.bytes.of_str(tooltip)
+    TraySys.start(tb.view_of(), tb.len().to_i32()) != 0
+}
+
+pub fn tray_set_tooltip(tooltip: str) -> bool needs { TraySys } {
+    let tb = std.bytes.of_str(tooltip)
+    TraySys.set_tooltip(tb.view_of(), tb.len().to_i32()) != 0
+}
+
+pub fn tray_stop() needs { TraySys } {
+    let _ = TraySys.stop()
+}
+
+pub fn tray_poll_event() -> TrayEvent needs { TraySys } {
+    let ev = TraySys.poll_event()
+    if (ev == 1) {
+        .ShowWindow
+    } else if (ev == 2) {
+        .OpenPopoutPad
+    } else if (ev == 3) {
+        .Quit
+    } else {
+        .None
+    }
+}
+
+pub fn attach_window_tray(
+    title: str,
+    keep_in_tray: bool,
+    start_minimized: bool,
+) -> bool needs { TraySys } {
+    let tb = std.bytes.of_str(title)
+    let keep: i32 = if (keep_in_tray) { 1 } else { 0 }
+    let min_flag: i32 = if (start_minimized) { 1 } else { 0 }
+    TraySys.attach_window_tray(tb.view_of(), tb.len().to_i32(), keep, min_flag) != 0
+}
+
+pub fn set_window_icon(title: str) -> bool needs { TraySys } {
+    let tb = std.bytes.of_str(title)
+    TraySys.set_window_icon(tb.view_of(), tb.len().to_i32()) != 0
+}
+
+pub fn set_keep_in_tray(keep_in_tray: bool) needs { TraySys } {
+    let keep: i32 = if (keep_in_tray) { 1 } else { 0 }
+    let _ = TraySys.set_keep_in_tray(keep)
+}
+
+pub fn show_main_window() -> bool needs { TraySys } {
+    TraySys.show_window() != 0
+}
+
+pub fn hide_main_window() -> bool needs { TraySys } {
+    TraySys.hide_window() != 0
+}

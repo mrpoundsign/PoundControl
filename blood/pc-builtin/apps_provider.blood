@@ -1,0 +1,844 @@
+namespace pc_builtin
+
+// Built-in App & System Control plugin provider.
+// Ported from pkg/builtin/apps/provider.go plus clipboard set action.
+// Uses pc-platform (split_args, spawn_app, open_url, parse_chord, send_hotkey, type_text,
+// parse_media_command, send_media, clipboard_set) and pc-tls (HTTP/WS webhooks).
+
+pub const APPS_PLUGIN_UUID: str = "com.github.mrpoundsign.poundcontrol.apps"
+
+pub const APPS_ACTION_EXEC: str = "com.github.mrpoundsign.poundcontrol.apps.exec"
+pub const APPS_ACTION_OPEN_URL: str = "com.github.mrpoundsign.poundcontrol.apps.open_url"
+pub const APPS_ACTION_HTTP: str = "com.github.mrpoundsign.poundcontrol.apps.http"
+pub const APPS_ACTION_WEBSOCKET: str = "com.github.mrpoundsign.poundcontrol.apps.websocket"
+pub const APPS_ACTION_HOTKEY: str = "com.github.mrpoundsign.poundcontrol.apps.hotkey"
+pub const APPS_ACTION_TYPE_TEXT: str = "com.github.mrpoundsign.poundcontrol.apps.type_text"
+pub const APPS_ACTION_MEDIA: str = "com.github.mrpoundsign.poundcontrol.apps.media"
+pub const APPS_ACTION_CLIPBOARD_SET: str = "com.github.mrpoundsign.poundcontrol.apps.clipboard.set"
+
+/// Runtime state for the built-in Apps provider.
+pub struct AppsProvider {
+    pub default_working_dir: str = "",
+    pub default_http_timeout_sec: i64 = 10,
+}
+
+pub fn new_apps_provider() -> AppsProvider {
+    AppsProvider {
+        default_working_dir: "",
+        default_http_timeout_sec: 10,
+    }
+}
+
+pub fn apps_apply_global_settings(mut p: AppsProvider, settings: Map<str, std.json.Value>) {
+    p.default_working_dir = setting_str(settings, "defaultWorkingDir", "")
+    let t = setting_i64(settings, "defaultHttpTimeoutSec", 10)
+    p.default_http_timeout_sec = if (t > 0) { t } else { 10 }
+}
+
+/// Prepared HTTP webhook request validated offline before calling `pc_tls`.
+@derive(std.Eq, std.Show)
+pub struct PreparedHttpRequest {
+    pub method: str,
+    pub url: str,
+    pub headers: Vec<(str, str)>,
+    pub body: str,
+    pub timeout_ms: i32,
+    pub insecure_skip_verify: bool,
+}
+
+/// Prepared WebSocket webhook request validated offline before calling `pc_tls`.
+@derive(std.Eq, std.Show)
+pub struct PreparedWsRequest {
+    pub url: str,
+    pub message: str,
+    pub timeout_ms: i32,
+    pub insecure_skip_verify: bool,
+}
+
+// --- Manifest & 8 Action Descriptors ---
+
+pub fn apps_manifest() -> pc_plugin.Manifest {
+    pc_plugin.Manifest {
+        uuid: APPS_PLUGIN_UUID,
+        name: "App & System Control",
+        version: "0.2.1",
+        author: "PoundControl",
+        description: "Launch apps/scripts, open URLs, call HTTP/WebSocket webhooks, send hotkeys/text, control media, and copy to clipboard.",
+        icon: "",
+        category_icon: "",
+        provider: .Builtin,
+        required: false,
+        global_settings_schema: [
+            pc_plugin.SettingField {
+                key: "defaultWorkingDir",
+                label: "Default Working Directory",
+                field_type: .Text,
+                section: "",
+                default_value: .None,
+                placeholder: "Optional fallback folder for Launch App / Script",
+                help: "Used when a Launch App / Script action leaves Working Directory blank.",
+                options: [],
+                options_key: "",
+                file_extensions: [],
+                required: false,
+                visible_when: .None,
+            },
+            pc_plugin.SettingField {
+                key: "defaultHttpTimeoutSec",
+                label: "Default HTTP Timeout (seconds)",
+                field_type: .Number,
+                section: "",
+                default_value: .Some(json_i64(10)),
+                placeholder: "10",
+                help: "Fallback timeout for HTTP Request actions when Timeout is blank or 0.",
+                options: [],
+                options_key: "",
+                file_extensions: [],
+                required: false,
+                visible_when: .None,
+            },
+        ],
+        actions: apps_actions(),
+    }
+}
+
+pub fn apps_actions() -> Vec<pc_plugin.ActionDescriptor> {
+    [
+        pc_plugin.ActionDescriptor {
+            uuid: APPS_ACTION_EXEC,
+            plugin_uuid: APPS_PLUGIN_UUID,
+            name: "Launch App / Script",
+            category: "App & System Control",
+            tooltip: "Run an executable, batch file, or shell script",
+            icon: "",
+            default_title: "Run App",
+            default_color: "#38BDF8",
+            default_image: pc_tile.icon_play_app(),
+            hide_title: false,
+            hidden: false,
+            controllers: [.Keypad],
+            settings_schema: [
+                pc_plugin.SettingField {
+                    key: "command",
+                    label: "Executable / Script",
+                    field_type: .File,
+                    section: "",
+                    default_value: .None,
+                    placeholder: "C:\\Program Files\\obs-studio\\bin\\64bit\\obs64.exe",
+                    help: "",
+                    options: [],
+                    options_key: "",
+                    file_extensions: [],
+                    required: true,
+                    visible_when: .None,
+                },
+                pc_plugin.SettingField {
+                    key: "args",
+                    label: "Arguments",
+                    field_type: .Text,
+                    section: "",
+                    default_value: .None,
+                    placeholder: "--startreplaybuffer",
+                    help: "",
+                    options: [],
+                    options_key: "",
+                    file_extensions: [],
+                    required: false,
+                    visible_when: .None,
+                },
+                pc_plugin.SettingField {
+                    key: "workingDir",
+                    label: "Working Directory",
+                    field_type: .Text,
+                    section: pc_plugin.SECTION_ADVANCED,
+                    default_value: .None,
+                    placeholder: "Optional working directory",
+                    help: "",
+                    options: [],
+                    options_key: "",
+                    file_extensions: [],
+                    required: false,
+                    visible_when: .None,
+                },
+                pc_plugin.SettingField {
+                    key: "detached",
+                    label: "Launch Detached (do not wait for exit)",
+                    field_type: .Bool,
+                    section: pc_plugin.SECTION_ADVANCED,
+                    default_value: .Some(json_bool(true)),
+                    placeholder: "",
+                    help: "",
+                    options: [],
+                    options_key: "",
+                    file_extensions: [],
+                    required: false,
+                    visible_when: .None,
+                },
+                pc_plugin.SettingField {
+                    key: "hideWindow",
+                    label: "Hide Console Window (Windows)",
+                    field_type: .Bool,
+                    section: pc_plugin.SECTION_ADVANCED,
+                    default_value: .Some(json_bool(true)),
+                    placeholder: "",
+                    help: "",
+                    options: [],
+                    options_key: "",
+                    file_extensions: [],
+                    required: false,
+                    visible_when: .None,
+                },
+            ],
+            provider: .Builtin,
+        },
+        pc_plugin.ActionDescriptor {
+            uuid: APPS_ACTION_OPEN_URL,
+            plugin_uuid: APPS_PLUGIN_UUID,
+            name: "Open URL / File",
+            category: "App & System Control",
+            tooltip: "Open a website URL or local document with the default OS handler",
+            icon: "",
+            default_title: "Open URL",
+            default_color: "#38BDF8",
+            default_image: pc_tile.icon_external_link(),
+            hide_title: false,
+            hidden: false,
+            controllers: [.Keypad],
+            settings_schema: [
+                pc_plugin.SettingField {
+                    key: "url",
+                    label: "URL or Path",
+                    field_type: .Text,
+                    section: "",
+                    default_value: .None,
+                    placeholder: "https://dashboard.twitch.tv",
+                    help: "",
+                    options: [],
+                    options_key: "",
+                    file_extensions: [],
+                    required: true,
+                    visible_when: .None,
+                },
+            ],
+            provider: .Builtin,
+        },
+        pc_plugin.ActionDescriptor {
+            uuid: APPS_ACTION_HTTP,
+            plugin_uuid: APPS_PLUGIN_UUID,
+            name: "HTTP Request",
+            category: "App & System Control",
+            tooltip: "Call a local or remote REST endpoint / webhook",
+            icon: "",
+            default_title: "HTTP",
+            default_color: "#22C55E",
+            default_image: pc_tile.icon_webhook(),
+            hide_title: false,
+            hidden: false,
+            controllers: [.Keypad],
+            settings_schema: [
+                pc_plugin.SettingField {
+                    key: "method",
+                    label: "HTTP Method",
+                    field_type: .Select,
+                    section: "",
+                    default_value: .Some(json_str("POST")),
+                    placeholder: "",
+                    help: "",
+                    options: [
+                        make_select_option("POST", "POST"),
+                        make_select_option("GET", "GET"),
+                        make_select_option("PUT", "PUT"),
+                        make_select_option("PATCH", "PATCH"),
+                        make_select_option("DELETE", "DELETE"),
+                    ],
+                    options_key: "",
+                    file_extensions: [],
+                    required: false,
+                    visible_when: .None,
+                },
+                pc_plugin.SettingField {
+                    key: "url",
+                    label: "Endpoint URL",
+                    field_type: .Text,
+                    section: "",
+                    default_value: .None,
+                    placeholder: "http://127.0.0.1:8765/api/panic",
+                    help: "",
+                    options: [],
+                    options_key: "",
+                    file_extensions: [],
+                    required: true,
+                    visible_when: .None,
+                },
+                pc_plugin.SettingField {
+                    key: "headers",
+                    label: "Headers (JSON object)",
+                    field_type: .Multiline,
+                    section: pc_plugin.SECTION_ADVANCED,
+                    default_value: .Some(json_str("{}")),
+                    placeholder: "{\"Authorization\":\"Bearer token\",\"Content-Type\":\"application/json\"}",
+                    help: "",
+                    options: [],
+                    options_key: "",
+                    file_extensions: [],
+                    required: false,
+                    visible_when: .None,
+                },
+                pc_plugin.SettingField {
+                    key: "body",
+                    label: "Request Body",
+                    field_type: .Multiline,
+                    section: "",
+                    default_value: .None,
+                    placeholder: "{\"action\":\"toggle\"}",
+                    help: "",
+                    options: [],
+                    options_key: "",
+                    file_extensions: [],
+                    required: false,
+                    visible_when: .None,
+                },
+                pc_plugin.SettingField {
+                    key: "timeoutSec",
+                    label: "Timeout (seconds)",
+                    field_type: .Number,
+                    section: pc_plugin.SECTION_ADVANCED,
+                    default_value: .None,
+                    placeholder: "Uses plugin default (10s)",
+                    help: "Leave blank or 0 to use the App & System Control default HTTP timeout.",
+                    options: [],
+                    options_key: "",
+                    file_extensions: [],
+                    required: false,
+                    visible_when: .None,
+                },
+                pc_plugin.SettingField {
+                    key: "insecure",
+                    label: "Allow Self-Signed TLS Certificate",
+                    field_type: .Bool,
+                    section: pc_plugin.SECTION_ADVANCED,
+                    default_value: .Some(json_bool(false)),
+                    placeholder: "",
+                    help: "Skip TLS verification for trusted local self-signed webhooks.",
+                    options: [],
+                    options_key: "",
+                    file_extensions: [],
+                    required: false,
+                    visible_when: .None,
+                },
+            ],
+            provider: .Builtin,
+        },
+        pc_plugin.ActionDescriptor {
+            uuid: APPS_ACTION_WEBSOCKET,
+            plugin_uuid: APPS_PLUGIN_UUID,
+            name: "WebSocket Message",
+            category: "App & System Control",
+            tooltip: "Connect to a WebSocket endpoint, send a message, and close",
+            icon: "",
+            default_title: "WS Send",
+            default_color: "#A855F7",
+            default_image: pc_tile.icon_websocket(),
+            hide_title: false,
+            hidden: false,
+            controllers: [.Keypad],
+            settings_schema: [
+                pc_plugin.SettingField {
+                    key: "url",
+                    label: "WebSocket URL",
+                    field_type: .Text,
+                    section: "",
+                    default_value: .None,
+                    placeholder: "ws://127.0.0.1:8765/ws",
+                    help: "",
+                    options: [],
+                    options_key: "",
+                    file_extensions: [],
+                    required: true,
+                    visible_when: .None,
+                },
+                pc_plugin.SettingField {
+                    key: "message",
+                    label: "Payload",
+                    field_type: .Multiline,
+                    section: "",
+                    default_value: .None,
+                    placeholder: "{\"action\":\"cycle_tts_mode\"}",
+                    help: "",
+                    options: [],
+                    options_key: "",
+                    file_extensions: [],
+                    required: true,
+                    visible_when: .None,
+                },
+                pc_plugin.SettingField {
+                    key: "timeoutSec",
+                    label: "Timeout (seconds)",
+                    field_type: .Number,
+                    section: pc_plugin.SECTION_ADVANCED,
+                    default_value: .Some(json_i64(5)),
+                    placeholder: "5",
+                    help: "",
+                    options: [],
+                    options_key: "",
+                    file_extensions: [],
+                    required: false,
+                    visible_when: .None,
+                },
+                pc_plugin.SettingField {
+                    key: "insecure",
+                    label: "Allow Self-Signed TLS Certificate",
+                    field_type: .Bool,
+                    section: pc_plugin.SECTION_ADVANCED,
+                    default_value: .Some(json_bool(false)),
+                    placeholder: "",
+                    help: "",
+                    options: [],
+                    options_key: "",
+                    file_extensions: [],
+                    required: false,
+                    visible_when: .None,
+                },
+            ],
+            provider: .Builtin,
+        },
+        pc_plugin.ActionDescriptor {
+            uuid: APPS_ACTION_HOTKEY,
+            plugin_uuid: APPS_PLUGIN_UUID,
+            name: "Send Hotkey",
+            category: "App & System Control",
+            tooltip: "Synthesize a keyboard shortcut chord to the active window",
+            icon: "",
+            default_title: "Hotkey",
+            default_color: "#FBBF24",
+            default_image: pc_tile.icon_keyboard(),
+            hide_title: false,
+            hidden: false,
+            controllers: [.Keypad],
+            settings_schema: [
+                pc_plugin.SettingField {
+                    key: "chord",
+                    label: "Shortcut Chord",
+                    field_type: .Hotkey,
+                    section: "",
+                    default_value: .None,
+                    placeholder: "Ctrl+Shift+M",
+                    help: "Examples: Ctrl+Shift+M, Alt+F9, F13, Ctrl+Alt+Space",
+                    options: [],
+                    options_key: "",
+                    file_extensions: [],
+                    required: true,
+                    visible_when: .None,
+                },
+            ],
+            provider: .Builtin,
+        },
+        pc_plugin.ActionDescriptor {
+            uuid: APPS_ACTION_TYPE_TEXT,
+            plugin_uuid: APPS_PLUGIN_UUID,
+            name: "Type Text Macro",
+            category: "App & System Control",
+            tooltip: "Type a canned text snippet into the focused application",
+            icon: "",
+            default_title: "Text",
+            default_color: "#FBBF24",
+            default_image: pc_tile.icon_type_text(),
+            hide_title: false,
+            hidden: false,
+            controllers: [.Keypad],
+            settings_schema: [
+                pc_plugin.SettingField {
+                    key: "text",
+                    label: "Text Snippet",
+                    field_type: .Multiline,
+                    section: "",
+                    default_value: .None,
+                    placeholder: "gg everyone!",
+                    help: "",
+                    options: [],
+                    options_key: "",
+                    file_extensions: [],
+                    required: true,
+                    visible_when: .None,
+                },
+            ],
+            provider: .Builtin,
+        },
+        pc_plugin.ActionDescriptor {
+            uuid: APPS_ACTION_MEDIA,
+            plugin_uuid: APPS_PLUGIN_UUID,
+            name: "Media & System Volume",
+            category: "App & System Control",
+            tooltip: "Send OS media keys or adjust system volume via keypad or dial",
+            icon: "",
+            default_title: "Media",
+            default_color: "#38BDF8",
+            default_image: pc_tile.icon_media_play(),
+            hide_title: false,
+            hidden: false,
+            controllers: [.Keypad, .Encoder],
+            settings_schema: [
+                pc_plugin.SettingField {
+                    key: "command",
+                    label: "Keypad Command",
+                    field_type: .Select,
+                    section: "",
+                    default_value: .Some(json_str("play_pause")),
+                    placeholder: "",
+                    help: "",
+                    options: [
+                        make_select_option("Play / Pause", "play_pause"),
+                        make_select_option("Next Track", "next"),
+                        make_select_option("Previous Track", "previous"),
+                        make_select_option("Stop", "stop"),
+                        make_select_option("Volume Up", "volume_up"),
+                        make_select_option("Volume Down", "volume_down"),
+                        make_select_option("Volume Mute", "volume_mute"),
+                    ],
+                    options_key: "",
+                    file_extensions: [],
+                    required: false,
+                    visible_when: .None,
+                },
+                pc_plugin.SettingField {
+                    key: "pushAction",
+                    label: "Dial Push Command",
+                    field_type: .Select,
+                    section: "",
+                    default_value: .Some(json_str("volume_mute")),
+                    placeholder: "",
+                    help: "",
+                    options: [
+                        make_select_option("Volume Mute", "volume_mute"),
+                        make_select_option("Play / Pause", "play_pause"),
+                    ],
+                    options_key: "",
+                    file_extensions: [],
+                    required: false,
+                    visible_when: .None,
+                },
+            ],
+            provider: .Builtin,
+        },
+        pc_plugin.ActionDescriptor {
+            uuid: APPS_ACTION_CLIPBOARD_SET,
+            plugin_uuid: APPS_PLUGIN_UUID,
+            name: "Set Clipboard Text",
+            category: "App & System Control",
+            tooltip: "Copy a text snippet directly to the system clipboard",
+            icon: "",
+            default_title: "Clipboard",
+            default_color: "#38BDF8",
+            default_image: pc_tile.icon_clip(),
+            hide_title: false,
+            hidden: false,
+            controllers: [.Keypad],
+            settings_schema: [
+                pc_plugin.SettingField {
+                    key: "text",
+                    label: "Text to Copy",
+                    field_type: .Multiline,
+                    section: "",
+                    default_value: .None,
+                    placeholder: "Copied snippet",
+                    help: "",
+                    options: [],
+                    options_key: "",
+                    file_extensions: [],
+                    required: true,
+                    visible_when: .None,
+                },
+            ],
+            provider: .Builtin,
+        },
+    ]
+}
+
+// --- Pure Validation & Preparation Helpers (offline-testable) ---
+
+pub fn media_command_label(cmd: pc_platform.MediaCommand) -> str {
+    match cmd {
+        .PlayPause => "Play / Pause",
+        .Next => "Next Track",
+        .Prev => "Prev Track",
+        .Stop => "Stop",
+        .VolumeUp => "Vol +",
+        .VolumeDown => "Vol -",
+        .VolumeMute => "Mute",
+    }
+}
+
+pub fn prepare_exec_request(
+    p: AppsProvider,
+    settings: Map<str, std.json.Value>,
+) -> pc_platform.ExecRequest fails { BuiltinError } {
+    let command = setting_str(settings, "command", "")
+    if (command.is_empty()) {
+        fail builtin_err("launch app requires a command path")
+    }
+    let working_dir = setting_str(settings, "workingDir", p.default_working_dir)
+    pc_platform.ExecRequest {
+        command,
+        args: pc_platform.split_args(setting_str_raw(settings, "args")),
+        working_dir,
+        detached: setting_bool(settings, "detached", true),
+        hide_window: setting_bool(settings, "hideWindow", true),
+    }
+}
+
+pub fn validate_open_url(settings: Map<str, std.json.Value>) -> str fails { BuiltinError } {
+    let target = setting_str(settings, "url", "")
+    if (target.is_empty()) {
+        fail builtin_err("open URL requires a target URL or path")
+    }
+    target
+}
+
+pub fn parse_http_headers_json(raw_json: str) -> Vec<(str, str)> fails { BuiltinError } {
+    let trimmed = raw_json.trim()
+    if (trimmed.is_empty() || trimmed == "{}") {
+        return []
+    }
+    let hdr_map: Map<str, str> = std.json.decode(trimmed) catch {
+        e => fail builtin_err("invalid HTTP headers JSON: ${e}")
+    }
+    let out: Vec<(str, str)> = []
+    hdr_map.for_each { k, v =>
+        let kt = k.trim()
+        if (!kt.is_empty()) {
+            out.push((kt, v.clone()))
+        }
+    }
+    out
+}
+
+pub fn prepare_http_request(
+    p: AppsProvider,
+    settings: Map<str, std.json.Value>,
+) -> PreparedHttpRequest fails { BuiltinError } {
+    let raw_url = setting_str(settings, "url", "")
+    if (raw_url.is_empty()) {
+        fail builtin_err("HTTP request requires a URL")
+    }
+    if pc_tls.parse_url(raw_url) is .None {
+        fail builtin_err("invalid HTTP URL '${raw_url}'")
+    }
+    let method = pc_platform.ascii_upper_str(setting_str(settings, "method", "POST"))
+    if (method != "GET" && method != "POST" && method != "PUT" && method != "PATCH" && method != "DELETE" && method != "HEAD" && method != "OPTIONS") {
+        fail builtin_err("unsupported HTTP method '${method}'")
+    }
+    let headers = parse_http_headers_json(setting_str(settings, "headers", "{}"))?
+    let timeout_sec = setting_i64(settings, "timeoutSec", 0)
+    let eff_sec = if (timeout_sec > 0) { timeout_sec } else if (p.default_http_timeout_sec > 0) { p.default_http_timeout_sec } else { 10 }
+    let capped_sec = clamp_i64(eff_sec, 1, 120)
+    PreparedHttpRequest {
+        method,
+        url: raw_url,
+        headers,
+        body: setting_str_raw(settings, "body"),
+        timeout_ms: (capped_sec * 1000).to_i32(),
+        insecure_skip_verify: setting_bool(settings, "insecure", false),
+    }
+}
+
+pub fn prepare_ws_request(settings: Map<str, std.json.Value>) -> PreparedWsRequest fails { BuiltinError } {
+    let raw_url = setting_str(settings, "url", "")
+    if (raw_url.is_empty()) {
+        fail builtin_err("WebSocket message requires a URL")
+    }
+    if pc_tls.parse_ws_url(raw_url) is .Err(e) {
+        fail builtin_err("invalid WebSocket URL '${raw_url}': ${e}")
+    }
+    let msg = setting_str_raw(settings, "message")
+    if (msg.is_empty()) {
+        fail builtin_err("WebSocket message payload cannot be empty")
+    }
+    let timeout_sec = clamp_i64(setting_i64(settings, "timeoutSec", 5), 1, 60)
+    PreparedWsRequest {
+        url: raw_url,
+        message: msg,
+        timeout_ms: (timeout_sec * 1000).to_i32(),
+        insecure_skip_verify: setting_bool(settings, "insecure", false),
+    }
+}
+
+pub fn apps_initial_subtitle(ev: pc_plugin.ActionEvent) -> str {
+    if (ev.action_uuid == APPS_ACTION_HTTP) {
+        return pc_platform.ascii_upper_str(setting_str(ev.settings, "method", "POST"))
+    }
+    if (ev.action_uuid == APPS_ACTION_HOTKEY) {
+        return setting_str(ev.settings, "chord", "")
+    }
+    if (ev.action_uuid == APPS_ACTION_MEDIA) {
+        let raw_key = if (ev.controller == .Encoder) { "pushAction" } else { "command" }
+        let def_cmd = if (ev.controller == .Encoder) { "volume_mute" } else { "play_pause" }
+        let raw = setting_str(ev.settings, raw_key, def_cmd)
+        if pc_platform.parse_media_command(raw) is .Some(cmd) {
+            let lbl = media_command_label(cmd)
+            return if (ev.controller == .Encoder) { "Push: ${lbl}" } else { lbl }
+        }
+        return raw
+    }
+    ""
+}
+
+// --- Live Apps Dispatch ---
+
+pub fn apps_dispatch_live(
+    p: AppsProvider,
+    ev: pc_plugin.ActionEvent,
+    mut out: BuiltinOutputs,
+) needs { pc_tls.TlsSys, pc_platform.PlatformDriverSys, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Process } fails { BuiltinError } {
+    if (ev.event_type == .WillAppear || ev.event_type == .SettingsChanged) {
+        let sub = apps_initial_subtitle(ev)
+        if (!sub.is_empty()) {
+            push_visual(mut out, ev.context, make_visual_patch(.Some(sub), .None, .None, .None, ""))
+        }
+        return
+    }
+    if (ev.event_type == .WillDisappear || ev.event_type == .KeyUp) {
+        return
+    }
+
+    if (ev.action_uuid == APPS_ACTION_EXEC) {
+        let req = prepare_exec_request(p, ev.settings) catch {
+            e => { push_visual(mut out, ev.context, flash_patch("alert")); fail e }
+        }
+        pc_platform.spawn_app(req) catch {
+            e => { push_visual(mut out, ev.context, flash_patch("alert")); fail builtin_err(e.message) }
+        }
+        push_visual(mut out, ev.context, flash_patch("ok"))
+        return
+    }
+    if (ev.action_uuid == APPS_ACTION_OPEN_URL) {
+        let url = validate_open_url(ev.settings) catch {
+            e => { push_visual(mut out, ev.context, flash_patch("alert")); fail e }
+        }
+        pc_platform.open_url(url) catch {
+            e => { push_visual(mut out, ev.context, flash_patch("alert")); fail builtin_err(e.message) }
+        }
+        push_visual(mut out, ev.context, flash_patch("ok"))
+        return
+    }
+    if (ev.action_uuid == APPS_ACTION_HTTP) {
+        let req = prepare_http_request(p, ev.settings) catch {
+            e => { push_visual(mut out, ev.context, flash_patch("alert")); fail e }
+        }
+        let tls_opts = if (req.insecure_skip_verify) {
+            pc_tls.TlsOptions.insecure()
+        } else {
+            pc_tls.TlsOptions.strict()
+        }
+        let opts = pc_tls.HttpOptions {
+            timeout_ms: req.timeout_ms,
+            max_body_bytes: 65536,
+            max_redirects: pc_tls.MAX_REDIRECT_HOPS,
+            follow_redirects: true,
+            tls: tls_opts,
+        }
+        let resp = match pc_tls.http_request_with_options(req.method, req.url, req.headers.view_of(), req.body, opts) {
+            .Ok(r) => r,
+            .Err(e) => {
+                push_visual(mut out, ev.context, make_visual_patch(.Some("ERR"), .Some("#EF4444"), .None, .None, "alert"))
+                fail builtin_err("HTTP request failed: ${e}")
+            },
+        }
+        if (resp.status >= 200 && resp.status < 300) {
+            push_visual(mut out, ev.context, make_visual_patch(.Some("${resp.status} OK"), .Some("#22C55E"), .None, .None, "ok"))
+            return
+        }
+        push_visual(mut out, ev.context, make_visual_patch(.Some("${resp.status} ERR"), .Some("#EF4444"), .None, .None, "alert"))
+        fail builtin_err("HTTP ${req.method} ${req.url} returned status ${resp.status}")
+    }
+    if (ev.action_uuid == APPS_ACTION_WEBSOCKET) {
+        let req = prepare_ws_request(ev.settings) catch {
+            e => { push_visual(mut out, ev.context, flash_patch("alert")); fail e }
+        }
+        let tls_opts = if (req.insecure_skip_verify) {
+            pc_tls.TlsOptions.insecure()
+        } else {
+            pc_tls.TlsOptions.strict()
+        }
+        let ws = match pc_tls.WsClient.connect_with_tls(req.url, [], req.timeout_ms, tls_opts) {
+            .Ok(w) => w,
+            .Err(e) => {
+                push_visual(mut out, ev.context, flash_patch("alert"))
+                fail builtin_err("WebSocket connect failed: ${e}")
+            },
+        }
+        let ok = ws.send_text(req.message)
+        pc_tls.WsClient.close(move ws)
+        if (!ok) {
+            push_visual(mut out, ev.context, flash_patch("alert"))
+            fail builtin_err("WebSocket send failed for ${req.url}")
+        }
+        push_visual(mut out, ev.context, flash_patch("ok"))
+        return
+    }
+    if (ev.action_uuid == APPS_ACTION_HOTKEY) {
+        let raw = setting_str(ev.settings, "chord", "")
+        let chord = pc_platform.parse_chord(raw) catch {
+            e => { push_visual(mut out, ev.context, flash_patch("alert")); fail builtin_err(e.message) }
+        }
+        pc_platform.send_hotkey(chord) catch {
+            e => { push_visual(mut out, ev.context, flash_patch("alert")); fail builtin_err(e.message) }
+        }
+        push_visual(mut out, ev.context, flash_patch("ok"))
+        return
+    }
+    if (ev.action_uuid == APPS_ACTION_TYPE_TEXT) {
+        let text = setting_str_raw(ev.settings, "text")
+        if (text.is_empty()) {
+            push_visual(mut out, ev.context, flash_patch("alert"))
+            fail builtin_err("type text macro requires non-empty text")
+        }
+        pc_platform.type_text(text) catch {
+            e => { push_visual(mut out, ev.context, flash_patch("alert")); fail builtin_err(e.message) }
+        }
+        push_visual(mut out, ev.context, flash_patch("ok"))
+        return
+    }
+    if (ev.action_uuid == APPS_ACTION_MEDIA) {
+        if (ev.event_type == .DialRotate) {
+            if (ev.ticks == 0) {
+                return
+            }
+            let cmd = if (ev.ticks > 0) { pc_platform.MediaCommand.VolumeUp } else { pc_platform.MediaCommand.VolumeDown }
+            let steps = clamp_i64(abs_i64(ev.ticks), 1, 10)
+            for _ in 0..steps {
+                pc_platform.send_media(cmd) catch {
+                    e => { push_visual(mut out, ev.context, flash_patch("alert")); fail builtin_err(e.message) }
+                }
+            }
+            push_visual(mut out, ev.context, flash_patch("ok"))
+            return
+        }
+        let key = if (ev.event_type == .DialPress) { "pushAction" } else { "command" }
+        let def_val = if (ev.event_type == .DialPress) { "volume_mute" } else { "play_pause" }
+        let raw = setting_str(ev.settings, key, def_val)
+        let .Some(cmd) = pc_platform.parse_media_command(raw) else {
+            push_visual(mut out, ev.context, flash_patch("alert"))
+            fail builtin_err("unsupported media command '${raw}'")
+        }
+        pc_platform.send_media(cmd) catch {
+            e => { push_visual(mut out, ev.context, flash_patch("alert")); fail builtin_err(e.message) }
+        }
+        push_visual(mut out, ev.context, flash_patch("ok"))
+        return
+    }
+    if (ev.action_uuid == APPS_ACTION_CLIPBOARD_SET) {
+        let text = setting_str_raw(ev.settings, "text")
+        if (text.is_empty()) {
+            push_visual(mut out, ev.context, flash_patch("alert"))
+            fail builtin_err("clipboard set requires non-empty text")
+        }
+        let ok = pc_platform.clipboard_set(text)
+        if (!ok) {
+            push_visual(mut out, ev.context, flash_patch("alert"))
+            fail builtin_err("failed to update system clipboard")
+        }
+        push_visual(mut out, ev.context, flash_patch("ok"))
+        return
+    }
+    fail builtin_err("apps provider: unsupported action '${ev.action_uuid}'")
+}

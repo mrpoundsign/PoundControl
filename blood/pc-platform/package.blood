@@ -1,0 +1,61 @@
+Package {
+    name: "pc_platform"
+    version: "0.2.1"
+    ffi: Ffi {
+        symbols: [
+            "pc_hotkey_available"
+            "pc_hotkey_clear"
+            "pc_hotkey_add"
+            "pc_hotkey_start"
+            "pc_hotkey_stop"
+            "pc_hotkey_poll"
+            "pc_hotkey_registered_count"
+            "pc_screenlock_available"
+            "pc_screenlock_is_locked"
+            "pc_screenlock_start_monitor"
+            "pc_screenlock_stop_monitor"
+            "pc_screenlock_poll_event"
+            "pc_singleinstance_try_lock"
+            "pc_singleinstance_unlock"
+            "pc_singleinstance_allow_foreground"
+            "pc_platform_open_url"
+            "pc_platform_spawn"
+            "pc_platform_send_hotkey"
+            "pc_platform_type_text"
+            "pc_platform_send_media"
+            "pc_platform_clipboard_set"
+            "pc_platform_list_lan_ipv4"
+            "pc_platform_redirect_gui_stderr"
+            "pc_platform_draw_text_rgba"
+            "pc_tray_available"
+            "pc_tray_start"
+            "pc_tray_stop"
+            "pc_tray_set_tooltip"
+            "pc_tray_poll_event"
+            "pc_platform_attach_window_tray"
+            "pc_platform_set_window_icon"
+            "pc_platform_set_keep_in_tray"
+            "pc_platform_show_window"
+            "pc_platform_hide_window"
+            "pc_dialog_open_file"
+            "pc_dialog_save_file"
+            "pc_dialog_open_folder"
+            "pc_wv2_available"
+            "pc_wv2_open"
+            "pc_wv2_close_all"
+            "pc_wv2_is_open"
+            "pc_wv2_last_error"
+            "pc_wv2_bring_to_foreground"
+        ]
+        linux: Link {
+            c_sources: ["platform_bridge.c", "webview2_bridge.c"]
+            libs: ["dl"]
+            c_flags: ["-O2", "-Wall", "-Wextra"]
+        }
+        windows: Link {
+            c_sources: ["platform_bridge.c", "webview2_bridge.c"]
+            libs: ["user32", "kernel32", "gdi32", "shell32", "ole32", "advapi32", "wtsapi32", "comdlg32", "shlwapi", "ws2_32", "iphlpapi"]
+            c_flags: ["-O2", "-Wall", "-Wextra"]
+        }
+    }
+}

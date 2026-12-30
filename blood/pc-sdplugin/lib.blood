@@ -1,0 +1,481 @@
+namespace pc_sdplugin
+
+// Elgato Stream Deck SDK v2/v3 plugin host, HTML Property Inspector schema scraper,
+// safe .streamDeckPlugin archive installer, Node.js runtime discovery, and OpenAction catalogue.
+
+pub const VERSION: str = "0.2.1"
+pub const HOST_PLUGIN_UUID: str = "com.github.mrpoundsign.poundcontrol.sdplugin"
+pub const VIRTUAL_DEVICE_ID: str = "poundcontrol-virtual-0"
+pub const DEFAULT_MIN_NODE_MAJOR: i64 = 20
+
+pub fn version() -> str {
+    VERSION
+}
+
+/// Errors returned by .sdPlugin manifest loading, schema parsing, installation, and host operations.
+@derive(Eq, Show)
+pub enum SDPluginError {
+    EncryptedManifest { path: str }
+    InvalidManifest { detail: str }
+    InvalidJson { detail: str }
+    NotFound { what: str }
+    UnsafePath { path: str, reason: str }
+    InvalidArchive { detail: str }
+    PayloadTooLarge { size: u64, limit: u64 }
+    UnsupportedPlatform { detail: str }
+    NeedsNode { min_major: i64, detail: str }
+    IoFailed { detail: str }
+    ProtocolError { detail: str }
+    PIViewerFailed { detail: str }
+}
+
+/// Format an SDPluginError as a human-readable message.
+pub fn sdplugin_error_message(e: SDPluginError) -> str {
+    match e {
+        .EncryptedManifest { path } => "$path: encrypted Elgato Marketplace manifest (DRM-protected); cannot be loaded by third-party hosts",
+        .InvalidManifest { detail } => "invalid manifest: $detail",
+        .InvalidJson { detail } => "invalid JSON: $detail",
+        .NotFound { what } => "not found: $what",
+        .UnsafePath { path, reason } => "unsafe path '$path': $reason",
+        .InvalidArchive { detail } => "invalid plugin archive: $detail",
+        .PayloadTooLarge { size, limit } => "payload size $size exceeds limit $limit",
+        .UnsupportedPlatform { detail } => "unsupported platform: $detail",
+        .NeedsNode { min_major, detail } => "Node.js >= v$min_major required: $detail",
+        .IoFailed { detail } => "I/O failed: $detail",
+        .ProtocolError { detail } => "protocol error: $detail",
+        .PIViewerFailed { detail } => "property inspector error: $detail",
+    }
+}
+
+/// Lowercase ASCII bytes in `s`.
+pub fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if (b >= 'A' && b <= 'Z') {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => s.clone() }
+}
+
+/// Strip `prefix` if present.
+pub fn trim_prefix(s: str, prefix: str) -> str {
+    if (prefix.is_empty() || !s.starts_with(prefix)) {
+        return s.clone()
+    }
+    s[prefix.len()..s.len()].clone()
+}
+
+/// Strip `suffix` if present.
+pub fn trim_suffix(s: str, suffix: str) -> str {
+    if (suffix.is_empty() || !s.ends_with(suffix)) {
+        return s.clone()
+    }
+    s[0..(s.len() - suffix.len())].clone()
+}
+
+/// Strip leading slashes after converting backslashes to forward slashes.
+pub fn clean_bundle_rel_path(rel: str) -> str {
+    let norm = rel.trim().replace("\\", "/")
+    let i: u64 = 0
+    while (i < norm.len() && norm.byte(i) == '/') {
+        i += 1
+    }
+    if (i >= norm.len()) {
+        return ""
+    }
+    norm[i..norm.len()].clone()
+}
+
+/// Check whether `s` contains a NUL byte.
+pub fn has_nul_byte(s: str) -> bool {
+    for i in 0..s.len() {
+        if (s.byte(i) == 0) {
+            return true
+        }
+    }
+    false
+}
+
+/// Check whether a normalized path begins with a Windows drive prefix (e.g. "C:").
+pub fn has_windows_drive_prefix(norm: str) -> bool {
+    if (norm.len() < 2) {
+        return false
+    }
+    let c0 = norm.byte(0)
+    let is_alpha = (c0 >= 'a' && c0 <= 'z') || (c0 >= 'A' && c0 <= 'Z')
+    is_alpha && norm.byte(1) == ':'
+}
+
+/// Validate and normalize a relative path inside a bundle or archive, rejecting
+/// traversal (`..`), absolute paths, Windows drive letters, and NUL bytes.
+pub fn clean_relative_segments(raw: str) -> Option<str> {
+    if (has_nul_byte(raw)) {
+        return .None
+    }
+    let norm = raw.replace("\\", "/")
+    if (norm.starts_with("/") || has_windows_drive_prefix(norm)) {
+        return .None
+    }
+    let parts = norm.split("/")
+    let out: Vec<str> = []
+    for i in 0..parts.len() {
+        let seg = parts[i]
+        if (seg.is_empty() || seg == ".") {
+            continue
+        }
+        if (seg == "..") {
+            return .None
+        }
+        out.push(seg.clone())
+    }
+    if (out.is_empty()) {
+        return .Some("")
+    }
+    .Some(std.text.join(out, "/"))
+}
+
+/// Normalize a path string to forward slashes without trailing slashes (unless root "/").
+pub fn normalize_slashes(p: str) -> str {
+    let norm = p.replace("\\", "/")
+    let parts = norm.split("/")
+    let is_abs = norm.starts_with("/")
+    let keep: Vec<str> = []
+    for i in 0..parts.len() {
+        let seg = parts[i]
+        if (seg.is_empty() || seg == ".") {
+            continue
+        }
+        if (seg == "..") {
+            if (!keep.is_empty() && keep[keep.len() - 1] != "..") {
+                let _ = keep.pop() catch { NotFound => ".." }
+            } else if (!is_abs) {
+                keep.push("..")
+            }
+            continue
+        }
+        keep.push(seg.clone())
+    }
+    if (keep.is_empty()) {
+        return if (is_abs) { "/" } else { "." }
+    }
+    let joined = std.text.join(keep, "/")
+    if (is_abs) { "/$joined" } else { joined }
+}
+
+/// Join two path segments cleanly with `/`.
+pub fn join_path(a: str, b: str) -> str {
+    let ta = a.replace("\\", "/")
+    let tb = b.replace("\\", "/")
+    if (ta.is_empty()) {
+        return tb
+    }
+    if (tb.is_empty()) {
+        return ta
+    }
+    let trimmed_a = ta
+    while (trimmed_a.len() > 1 && trimmed_a.ends_with("/")) {
+        trimmed_a = trimmed_a[0..(trimmed_a.len() - 1)].clone()
+    }
+    let trimmed_b = tb
+    while (trimmed_b.starts_with("/")) {
+        trimmed_b = trimmed_b[1..trimmed_b.len()].clone()
+    }
+    if (trimmed_a == "/") {
+        return "/$trimmed_b"
+    }
+    "$trimmed_a/$trimmed_b"
+}
+
+/// Return the parent directory of a normalized path, or "" if none.
+pub fn parent_path(p: str) -> str {
+    let norm = normalize_slashes(p)
+    let idx: Option<u64> = .None
+    for i in 0..norm.len() {
+        if (norm.byte(i) == '/') {
+            idx = .Some(i)
+        }
+    }
+    match idx {
+        .None => "",
+        .Some(0) => "/",
+        .Some(pos) => norm[0..pos].clone(),
+    }
+}
+
+/// Return the final path component (basename).
+pub fn base_name(p: str) -> str {
+    let norm = normalize_slashes(p)
+    let idx: Option<u64> = .None
+    for i in 0..norm.len() {
+        if (norm.byte(i) == '/') {
+            idx = .Some(i)
+        }
+    }
+    match idx {
+        .None => norm,
+        .Some(pos) => norm[(pos + 1)..norm.len()].clone(),
+    }
+}
+
+/// Report whether `target_path` resides strictly inside `root_dir`.
+pub fn is_subpath_of(root_dir: str, target_path: str) -> bool {
+    let root = normalize_slashes(root_dir)
+    let target = normalize_slashes(target_path)
+    if (root.is_empty() || target.is_empty() || root == ".") {
+        return false
+    }
+    if (target == root) {
+        return false
+    }
+    let prefix = if (root == "/") { "/" } else { "$root/" }
+    target.starts_with(prefix)
+}
+
+/// Resolve `rel_path` safely inside `bundle_dir`, rejecting traversal outside `bundle_dir`.
+pub fn resolve_asset_path(bundle_dir: str, rel_path: str) -> Option<str> {
+    let cleaned = match clean_relative_segments(clean_bundle_rel_path(rel_path)) {
+        .Some(c) if !c.is_empty() => c,
+        _ => return .None,
+    }
+    let root = normalize_slashes(bundle_dir)
+    if (root.is_empty()) {
+        return .None
+    }
+    let candidate = normalize_slashes(join_path(root, cleaned))
+    if (!is_subpath_of(root, candidate)) {
+        return .None
+    }
+    .Some(candidate)
+}
+
+/// Extract lowercase file extension including leading dot (e.g. ".html"), or "".
+pub fn path_ext_lower(p: str) -> str {
+    let name = base_name(p)
+    let dot: Option<u64> = .None
+    for i in 0..name.len() {
+        if (name.byte(i) == '.') {
+            dot = .Some(i)
+        }
+    }
+    match dot {
+        .None => "",
+        .Some(0) => "",
+        .Some(pos) => ascii_lower(name[pos..name.len()].clone()),
+    }
+}
+
+/// Return a basic MIME Content-Type for common Property Inspector asset extensions.
+pub fn mime_type_for_ext(ext: str) -> str {
+    let e = ascii_lower(ext)
+    if (e == ".html" || e == ".htm") {
+        return "text/html; charset=utf-8"
+    }
+    if (e == ".js" || e == ".mjs" || e == ".cjs") {
+        return "text/javascript; charset=utf-8"
+    }
+    if (e == ".css") {
+        return "text/css; charset=utf-8"
+    }
+    if (e == ".json") {
+        return "application/json; charset=utf-8"
+    }
+    if (e == ".svg") {
+        return "image/svg+xml"
+    }
+    if (e == ".png") {
+        return "image/png"
+    }
+    if (e == ".jpg" || e == ".jpeg") {
+        return "image/jpeg"
+    }
+    if (e == ".gif") {
+        return "image/gif"
+    }
+    if (e == ".webp") {
+        return "image/webp"
+    }
+    if (e == ".woff2") {
+        return "font/woff2"
+    }
+    "application/octet-stream"
+}
+
+/// Extract a string property from a JSON object map, returning `""` if missing or wrong type.
+pub fn json_str_field(m: Map<str, std.json.Value>, key: str) -> str {
+    match m.lookup(key) {
+        .Some(.Str { value }) => value.clone(),
+        _ => "",
+    }
+}
+
+/// Extract an optional i64 property from a JSON object map.
+pub fn json_i64_field(m: Map<str, std.json.Value>, key: str) -> Option<i64> {
+    match m.lookup(key) {
+        .Some(.Number { value }) => {
+            let n = std.num.parse_i64(value.text.trim()) catch {
+                std.Overflow => return .None,
+                std.Malformed => return .None,
+            }
+            .Some(n)
+        },
+        _ => .None,
+    }
+}
+
+/// Extract a bool property from a JSON object map, returning `fallback` if missing.
+pub fn json_bool_field(m: Map<str, std.json.Value>, key: str, fallback: bool) -> bool {
+    match m.lookup(key) {
+        .Some(.Bool { value }) => value,
+        _ => fallback,
+    }
+}
+
+/// Convert `std.json.Value.Object` `(keys, values)` buffers into a `Map<str, std.json.Value>`.
+pub fn json_obj_to_map(keys: [str], values: [std.json.Value]) -> Map<str, std.json.Value> {
+    let out: Map<str, std.json.Value> = Map.new()
+    let count = if (keys.len() < values.len()) { keys.len() } else { values.len() }
+    for i in 0..count {
+        out.insert(keys[i].clone(), values[i].clone())
+    }
+    out
+}
+
+/// Build a `std.json.Value.Object` from a `Map<str, std.json.Value>`.
+pub fn json_map_to_obj(m: Map<str, std.json.Value>) -> std.json.Value {
+    let keys: Vec<str> = Vec.with_capacity<str>(m.len())
+    let values: Vec<std.json.Value> = Vec.with_capacity<std.json.Value>(m.len())
+    m.for_each { k, v =>
+        keys.push(k.clone())
+        values.push(v.clone())
+    }
+    .Object { keys: keys.items, values: values.items }
+}
+
+/// Build a `std.json.Value.List` from a `Vec<std.json.Value>`.
+pub fn json_vec_to_list(move items: Vec<std.json.Value>) -> std.json.Value {
+    .List { items: items.items }
+}
+
+/// If `v` is a JSON object, return its members as a `Map<str, std.json.Value>`.
+pub fn json_val_obj_map(v: std.json.Value) -> Option<Map<str, std.json.Value>> {
+    match v {
+        .Object { keys, values } => .Some(json_obj_to_map(keys.view_of(), values.view_of())),
+        _ => .None,
+    }
+}
+
+/// If `v` is a JSON array (`List`), return a cloned `Vec<std.json.Value>`.
+pub fn json_val_list(v: std.json.Value) -> Option<Vec<std.json.Value>> {
+    match v {
+        .List { items } => {
+            let out: Vec<std.json.Value> = Vec.with_capacity<std.json.Value>(items.len())
+            let iv = items.view_of()
+            for i in 0..iv.len() {
+                out.push(iv[i].clone())
+            }
+            .Some(out)
+        },
+        _ => .None,
+    }
+}
+
+/// Extract a nested JSON object map, returning an empty map if missing or not an object.
+pub fn json_obj_field(m: Map<str, std.json.Value>, key: str) -> Map<str, std.json.Value> {
+    match m.lookup(key) {
+        .Some(.Object { keys, values }) => json_obj_to_map(keys.view_of(), values.view_of()),
+        _ => Map.new(),
+    }
+}
+
+/// Return whether `path` exists on `std.sys.Fs` (treating I/O errors as `false`).
+pub fn fs_exists(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(path) catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// Format a `std.sys.IoError` for diagnostic strings.
+pub fn fmt_io_err(e: std.sys.IoError) -> str {
+    std.text.show(e)
+}
+
+/// Deep-clone a JSON object map.
+pub fn clone_json_object(src: Map<str, std.json.Value>) -> Map<str, std.json.Value> {
+    let out: Map<str, std.json.Value> = Map.new()
+    src.for_each { k, v =>
+        out.insert(k.clone(), v.clone())
+    }
+    out
+}
+
+/// Clone a `Vec<str>`.
+pub fn clone_str_vec(src: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity<str>(src.len())
+    for i in 0..src.len() {
+        out.push(src[i].clone())
+    }
+    out
+}
+
+/// Clone a `Map<str, str>`.
+pub fn clone_str_map(src: Map<str, str>) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    src.for_each { k, v =>
+        out.insert(k.clone(), v.clone())
+    }
+    out
+}
+
+/// Check whether `target` matches a UTF-8 byte prefix `"ELGATO"` (DRM-encrypted manifest).
+pub fn is_elgato_encrypted_manifest(raw: [u8]) -> bool {
+    if (raw.len() < 6) {
+        return false
+    }
+    raw[0] == 'E' && raw[1] == 'L' && raw[2] == 'G' && raw[3] == 'A' && raw[4] == 'T' && raw[5] == 'O'
+}
+
+/// Format an ASCII string to a random-free hex-stripped token using `std.Uuid.v4`.
+pub fn new_token() -> str needs { std.sys.Random } {
+    pc_deck.new_uuid().replace("-", "")
+}
+
+/// Escape percent-encoded URL path segments while preserving `/` delimiters.
+pub fn escape_url_path_segments(rel: str) -> str {
+    let parts = rel.split("/")
+    let out: Vec<str> = Vec.with_capacity<str>(parts.len())
+    for i in 0..parts.len() {
+        out.push(url_encode_segment(parts[i]))
+    }
+    std.text.join(out, "/")
+}
+
+/// Percent-encode a single URL path segment or query parameter (RFC 3986 unreserved kept).
+pub fn url_encode_segment(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        let unreserved = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '-' || b == '_' || b == '.' || b == '~'
+        if (unreserved) {
+            out.push_byte(b)
+        } else {
+            out.push_byte('%')
+            out.push_byte(std.enc.hex_digit_upper((b >> 4).to_u64()))
+            out.push_byte(std.enc.hex_digit_upper((b & 0x0F).to_u64()))
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => raw.clone() }
+}
+
+/// Percent-decode a URL path segment or query value.
+pub fn url_decode_segment(raw: str) -> str {
+    let out = ""
+    std.enc.push_percent_decode_lossy(mut out, raw)
+    out
+}

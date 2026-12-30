@@ -1,0 +1,309 @@
+namespace pc_tile
+
+test "normalize_rect_radii mirrors rx to ry" {
+    let input = "<svg viewBox=\"0 0 24 24\"><rect x=\"2\" y=\"2\" width=\"20\" height=\"20\" rx=\"4\" fill=\"#fff\"/></svg>"
+    let got = normalize_rect_radii(input)
+    assert got.contains("rx=\"4\"")
+    assert got.contains("ry=\"4\"")
+}
+
+test "normalize_rect_radii mirrors ry to rx" {
+    let input = "<svg><rect x='1' y='1' width='10' height='10' ry='3'/></svg>"
+    let got = normalize_rect_radii(input)
+    assert got.contains("ry='3'")
+    assert got.contains("rx=\"3\"")
+}
+
+test "normalize_rect_radii preserves explicit both" {
+    let input = "<svg><rect x=\"0\" y=\"0\" width=\"10\" height=\"10\" rx=\"2\" ry=\"5\"/></svg>"
+    let got = normalize_rect_radii(input)
+    assert got == input
+}
+
+test "normalize_rect_radii ignores non-rect tags" {
+    let input = "<svg><rectangle rx=\"4\"/></svg>"
+    assert normalize_rect_radii(input) == input
+}
+
+test "normalize_viewbox_origin shifts negative origin" {
+    let input = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 -960 960 960\"><path d=\"M0 0\"/></svg>"
+    let got = normalize_viewbox_origin(input)
+    assert got.contains("viewBox=\"0 0 960 960\"")
+    assert got.contains("<g transform=\"translate(")
+    assert got.contains("960")
+}
+
+test "strip_text_elements removes text and keeps shapes" {
+    let input = "<svg><rect x=\"0\" y=\"0\" width=\"10\" height=\"10\"/><text x=\"5\" y=\"5\">LIVE</text><text x=\"1\" y=\"1\"/><circle cx=\"5\" cy=\"5\" r=\"2\"/></svg>"
+    let got = strip_text_elements(input)
+    assert !got.contains("<text")
+    assert !got.contains("LIVE")
+    assert got.contains("<rect")
+    assert got.contains("<circle")
+}
+
+test "tint_svg replaces currentColor and adds fill" {
+    let with_cc = "<svg viewBox=\"0 0 24 24\"><path fill=\"currentColor\" d=\"M0 0\"/></svg>"
+    let tinted = tint_svg(with_cc, "#38bdf8")
+    assert tinted.contains("fill=\"#38BDF8\"")
+    assert !tinted.contains("currentColor")
+
+    let bare = "<svg viewBox=\"0 0 24 24\"><path d=\"M0 0\"/></svg>"
+    let tinted2 = tint_svg(bare, "#0af")
+    assert tinted2.contains("fill=\"#00AAFF\"")
+
+    let stroked = "<svg stroke=\"#fff\"><path d=\"M0 0\"/></svg>"
+    assert tint_svg(stroked, "#123456") == stroked
+
+    assert tint_svg(bare, "not-a-color") == bare
+}
+
+test "parse_color_rgba and normalize_hex_color" {
+    assert normalize_hex_color("#0af") == .Some("#00AAFF")
+    assert normalize_hex_color("38bdf8") == .Some("#38BDF8")
+    assert normalize_hex_color("#12345") == .None
+    assert parse_color_rgba("#f08") == .Some(RgbaColor { r: 255, g: 0, b: 136, a: 255 })
+    assert parse_color_rgba("#38BDF8") == .Some(RgbaColor { r: 56, g: 189, b: 248, a: 255 })
+    assert parse_color_rgba("#01020380") == .Some(RgbaColor { r: 1, g: 2, b: 3, a: 128 })
+    assert parse_color_rgba("white") == .Some(RgbaColor { r: 255, g: 255, b: 255, a: 255 })
+    assert parse_color_rgba("transparent") == .None
+    assert parse_color_rgba("none") == .None
+}
+
+test "builtin icons library and lookup" {
+    let all = list_builtin_icons()
+    assert all.len() == 29
+    let .Some(mic) = find_builtin_icon("MIC") else {
+        assert false
+        return
+    }
+    assert mic.id == "mic"
+    assert mic.category == "OBS Studio"
+    assert mic.data_uri.starts_with("data:image/svg+xml;base64,")
+    assert mic.svg.contains("<svg")
+    assert find_builtin_icon("nonexistent-icon") == .None
+}
+
+test "detect_image_kind magic bytes" {
+    let png: Vec<u8> = [137, 80, 78, 71, 13, 10, 26, 10, 0]
+    assert detect_image_kind(png.view_of()) == .Png
+
+    let jpg: Vec<u8> = [255, 216, 255, 224]
+    assert detect_image_kind(jpg.view_of()) == .Jpeg
+
+    let gif: Vec<u8> = [71, 73, 70, 56, 57, 97, 1, 0]
+    assert detect_image_kind(gif.view_of()) == .Gif
+
+    let svg_bs = std.bytes.of_str("<?xml version=\"1.0\"?><svg viewBox=\"0 0 24 24\"></svg>")
+    assert detect_image_kind(svg_bs.view_of()) == .Svg
+
+    let unk: Vec<u8> = [1, 2, 3, 4]
+    assert detect_image_kind(unk.view_of()) == .Unknown
+}
+
+test "data URI round trip base64 and percent" {
+    let raw = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 10 10\"><rect x=\"1\" y=\"1\" width=\"8\" height=\"8\" rx=\"2\"/></svg>"
+    let uri = encode_svg_data_uri(raw)
+    assert is_data_uri(uri)
+    let (meta, decoded) = decode_data_uri(uri)?
+    assert meta.contains("image/svg+xml")
+    let back = std.text.from_utf8(decoded)?
+    assert back == raw
+
+    let pct = "data:image/svg+xml,%3Csvg%3E%3C%2Fsvg%3E"
+    let (pm, pd) = decode_data_uri(pct)?
+    assert pm == "image/svg+xml"
+    let pback = std.text.from_utf8(pd)?
+    assert pback == "<svg></svg>"
+}
+
+test "sanitize_relative_path guards" {
+    let ok = sanitize_relative_path("./icons\\mic.svg")?
+    assert ok == "icons/mic.svg"
+
+    let r1 = try { sanitize_relative_path("../secret.txt")? }
+    assert r1.is_err()
+    let r2 = try { sanitize_relative_path("icons/../../etc/passwd")? }
+    assert r2.is_err()
+    let r3 = try { sanitize_relative_path("/etc/passwd")? }
+    assert r3.is_err()
+    let r4 = try { sanitize_relative_path("C:\\Windows\\System32\\cmd.exe")? }
+    assert r4.is_err()
+    let r5 = try { sanitize_relative_path("")? }
+    assert r5.is_err()
+}
+
+test "decode SVG with omitted ry and encode PNG round trip" {
+    let svg_src = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"32\" height=\"32\" viewBox=\"0 0 32 32\"><rect x=\"2\" y=\"2\" width=\"28\" height=\"28\" rx=\"6\" fill=\"#38BDF8\"/><text x=\"16\" y=\"20\" fill=\"#fff\">OK</text></svg>"
+    let raw = std.bytes.of_str(svg_src)
+    let buf = decode_image_bytes(raw.view_of(), 32)?
+    assert buf.width == 32
+    assert buf.height == 32
+    let center = buf.get_pixel(16, 16)
+    assert center.a > 200
+    assert center.b > center.r
+
+    let png = encode_png(buf)?
+    assert detect_image_kind(png.view_of()) == .Png
+
+    let dec = decode_image_bytes(png.view_of(), 32)?
+    assert dec.width == 32
+    assert dec.height == 32
+}
+
+test "render_tile_svg standard vs full_bleed_art" {
+    let std_spec = TileSpec {
+        size: 144,
+        background: "#0A0A0C",
+        accent_color: "#38BDF8",
+        full_bleed_art: false,
+        active: true,
+        pressed: false,
+        state_label: "ON",
+        icon_uri: icon_mic(),
+        title: "Main Mic",
+        subtitle: "Live",
+        badge_text: "2",
+    }
+    let std_svg = render_tile_svg(std_spec)
+    assert std_svg.contains("rx=\"18\" ry=\"18\"")
+    assert std_svg.contains("stroke=\"#38BDF8\"")
+    assert std_svg.contains("Main Mic")
+    assert std_svg.contains("Live")
+    assert std_svg.contains("ON")
+    assert std_svg.contains(">2</text>")
+
+    let bleed_spec = TileSpec {
+        size: 144,
+        background: "#0A0A0C",
+        accent_color: "#38BDF8",
+        full_bleed_art: true,
+        active: true,
+        icon_uri: icon_scene(),
+        title: "Intro",
+    }
+    let bleed_svg = render_tile_svg(bleed_spec)
+    assert bleed_svg.contains("preserveAspectRatio=\"xMidYMid slice\"")
+    assert !bleed_svg.contains("stroke=\"#38BDF8\"")
+    assert !bleed_svg.contains("stroke-width=")
+    assert bleed_svg.contains("Intro")
+}
+
+test "render_tile_rgba full_bleed_art and png data uri" {
+    let icon = rgba_buffer_new(40, 20, rgba_color(255, 0, 128, 255))
+    let cropped = crop_square(icon)
+    assert cropped.width == 20
+    assert cropped.height == 20
+
+    let spec = TileSpec {
+        size: 72,
+        background: "#0A0A0C",
+        accent_color: "#38BDF8",
+        full_bleed_art: true,
+        active: true,
+        title: "CAM 1",
+        badge_text: "HD",
+    }
+    let rgba = render_tile_rgba(spec, .Some(icon))
+    assert rgba.width == 72
+    assert rgba.height == 72
+    assert rgba.get_pixel(0, 0) == rgba_color(255, 0, 128, 255)
+
+    let uri = render_tile_png_data_uri(spec, .None)?
+    assert uri.starts_with("data:image/png;base64,")
+}
+
+test "render_tile_rgba standard has border and rounded corners" {
+    let spec = TileSpec {
+        size: 64,
+        background: "#111318",
+        accent_color: "#38BDF8",
+        full_bleed_art: false,
+        active: true,
+        title: "MIC",
+    }
+    let rgba = render_tile_rgba(spec, .None)
+    assert rgba.width == 64
+    assert rgba.get_pixel(0, 0).a == 0
+    assert rgba.get_pixel(32, 0) == rgba_color(56, 189, 248, 255)
+}
+
+test "import_image_bytes memfs dedups by sha256" {
+    provide { std.sys.MemFs } {
+        let svg_src = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\" viewBox=\"0 0 24 24\"><circle cx=\"12\" cy=\"12\" r=\"8\" fill=\"#fff\"/></svg>"
+        let raw = std.bytes.of_str(svg_src)
+        let uri = import_image_bytes("", ".svg", raw.view_of())?
+        assert uri.starts_with("data:image/svg+xml;base64,")
+
+        let p1 = import_image_bytes("/assets", "SVG", raw.view_of())?
+        let p2 = import_image_bytes("/assets", ".svg", raw.view_of())?
+        assert p1 == p2
+        assert p1.ends_with(".svg")
+    }
+}
+
+test "tile_cache bounded eviction" {
+    let cache = tile_cache_new(2)
+    cache.put("a", 64, rgba_buffer_new(2, 2, rgba_color(1, 0, 0, 255)))
+    cache.put("b", 64, rgba_buffer_new(2, 2, rgba_color(2, 0, 0, 255)))
+    cache.put("c", 64, rgba_buffer_new(2, 2, rgba_color(3, 0, 0, 255)))
+    assert cache.len() == 2
+    assert cache.get("a", 64).is_none()
+    assert cache.get("b", 64).is_some()
+    assert cache.get("c", 64).is_some()
+}
+
+test "wrap_text limits lines and width" {
+    let lines = wrap_text("one two three four five six", 9, 2)
+    assert lines.len() == 2
+    assert lines[0] == "one two"
+    assert lines[1] == "three"
+}
+
+test "decode_image supports builtin:// and utf8/base64 SVG data URIs" {
+    provide { std.sys.MemFs() } {
+        let b = decode_image("builtin://folder", 32) catch {
+            e => {
+                dbg(tile_error_message(e))
+                assert false
+                return
+            }
+        }
+        assert b.width == 32 && b.height == 32
+
+        let utf8_uri = "data:image/svg+xml;utf8,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20viewBox%3D%220%200%2024%2024%22%3E%3Crect%20x%3D%222%22%20y%3D%222%22%20width%3D%2220%22%20height%3D%2220%22%20rx%3D%224%22%20fill%3D%22%2338BDF8%22%2F%3E%3C%2Fsvg%3E"
+        let u = decode_image(utf8_uri, 24) catch {
+            e => {
+                dbg(tile_error_message(e))
+                assert false
+                return
+            }
+        }
+        assert u.width == 24 && u.height == 24
+
+        let raw_svg = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\"><circle cx=\"12\" cy=\"12\" r=\"10\" fill=\"#22C55E\"/></svg>"
+        let b64_uri = encode_svg_data_uri(raw_svg)
+        let b64 = decode_image(b64_uri, 24) catch {
+            e => {
+                dbg(tile_error_message(e))
+                assert false
+                return
+            }
+        }
+        assert b64.width == 24 && b64.height == 24
+    }
+}
+
+test "extract_svg_text_runs parses TownCrier-style SVG text labels and inheritance" {
+    let svg_src = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 144 144\"><g fill=\"#38BDF8\" text-anchor=\"middle\"><text x=\"72\" y=\"96\" font-size=\"20\" font-weight=\"bold\">AUDIO &amp; MIC</text><text x=\"72\" y=\"120\" font-size=\"14\" fill=\"#22C55E\">SAFE</text></g></svg>"
+    let (vp, runs) = extract_svg_text_runs(svg_src)
+    assert vp.vb_w == 144.0 && vp.vb_h == 144.0
+    assert runs.len() == 2u64
+    assert runs[0u64].text == "AUDIO & MIC"
+    assert runs[0u64].x == 72.0 && runs[0u64].y == 96.0
+    assert runs[0u64].font_size == 20.0 && runs[0u64].bold && runs[0u64].anchor == 1u8
+    assert runs[0u64].color == rgba_color(56, 189, 248, 255)
+    assert runs[1u64].text == "SAFE"
+    assert runs[1u64].y == 120.0 && !runs[1u64].bold
+    assert runs[1u64].color == rgba_color(34, 197, 94, 255)
+}

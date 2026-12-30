@@ -1,0 +1,125 @@
+namespace pc_audio
+
+// PoundControl native audio subsystem:
+//   - Polyphonic 48 kHz stereo float32 soundboard mixer (overlap/restart/toggle/hold, fades, soft-limiter)
+//   - Pure-Blood WAV & FLAC decoders (via locked `flac` dep)
+//   - Pure-Blood Ogg Opus demuxer + optional dynamic libopus/opus.dll decoding
+//   - Windows Media Foundation IMFSourceReader decoder (MP4/AAC, MP3, etc.)
+//   - Windows winmm + Linux PulseAudio (dlopen libpulse-simple.so.0) + NullBackend
+//
+// NOTE: Downstream packages importing pc-audio require `allow_ffi: true` on the dependency.
+
+pub fn version() -> str {
+    "0.2.1"
+}
+
+shareable extern service WinAudioSys {
+    fn available() -> i32 = "pc_winaudio_available"
+    fn device_count() -> i32 = "pc_winaudio_device_count"
+    fn device_name(idx: i32, @ptr mut dst: [u8], cap: i32) -> i32 = "pc_winaudio_device_name"
+    fn open(dev_name: std.ffi.CStr, sample_rate: i32) -> i32 = "pc_winaudio_open"
+    fn clear_abort() -> i32 = "pc_winaudio_clear_abort"
+    fn write_f32(@ptr stereo: [f32], num_floats: i32) -> i32 = "pc_winaudio_write_f32"
+    fn pause() -> i32 = "pc_winaudio_pause"
+    fn resume() -> i32 = "pc_winaudio_resume"
+    fn flush() -> i32 = "pc_winaudio_flush"
+    fn drain() -> i32 = "pc_winaudio_drain"
+    fn close() -> i32 = "pc_winaudio_close"
+    fn last_error(@ptr mut dst: [u8], cap: i32) -> i32 = "pc_winaudio_last_error"
+    fn active_info(@ptr mut dst: [u8], cap: i32) -> i32 = "pc_winaudio_active_info"
+}
+
+shareable extern service PulseAudioSys {
+    fn available() -> i32 = "pc_pulse_available"
+    fn open(app_name: std.ffi.CStr, sink_name: std.ffi.CStr, sample_rate: i32) -> i32 = "pc_pulse_open"
+    fn write_f32(@ptr stereo: [f32], num_floats: i32) -> i32 = "pc_pulse_write_f32"
+    fn flush() -> i32 = "pc_pulse_flush"
+    fn drain() -> i32 = "pc_pulse_drain"
+    fn close() -> i32 = "pc_pulse_close"
+    fn last_error(@ptr mut dst: [u8], cap: i32) -> i32 = "pc_pulse_last_error"
+}
+
+shareable extern service AudioCodecSys {
+    fn mf_available() -> i32 = "pc_mf_available"
+    fn mf_reader_open(path_utf8: std.ffi.CStr) -> i32 = "pc_mf_reader_open"
+    fn mf_reader_read_f32(@ptr mut out_pcm: [f32], out_cap_floats: i32) -> i32 = "pc_mf_reader_read_f32"
+    fn mf_reader_seek_ms(pos_ms: i64) -> i32 = "pc_mf_reader_seek_ms"
+    fn mf_reader_close() = "pc_mf_reader_close"
+    fn opus_available() -> i32 = "pc_opus_available"
+    fn opus_open(sample_rate: i32, channels: i32) -> i32 = "pc_opus_open"
+    fn opus_decode_f32(@ptr pkt: [u8], pkt_len: i32, @ptr mut out_pcm: [f32], frame_size_per_ch: i32) -> i32 = "pc_opus_decode_f32"
+    fn opus_close() = "pc_opus_close"
+}
+
+@derive(Copy, Eq, Show)
+pub struct BackendAvailability {
+    pub winaudio: bool
+    pub pulseaudio: bool
+    pub media_foundation: bool
+    pub opus: bool
+}
+
+pub fn probe_backends() -> BackendAvailability needs { WinAudioSys, PulseAudioSys, AudioCodecSys } {
+    BackendAvailability {
+        winaudio: WinAudioSys.available() != 0
+        pulseaudio: PulseAudioSys.available() != 0
+        media_foundation: AudioCodecSys.mf_available() != 0
+        opus: AudioCodecSys.opus_available() != 0
+    }
+}
+
+pub fn list_output_devices() -> Vec<OutputDevice> needs { WinAudioSys } {
+    let devices: Vec<OutputDevice> = []
+    devices.push(OutputDevice {
+        id: "default"
+        name: SYSTEM_DEFAULT_DEVICE.clone()
+        is_default: true
+    })
+    if (WinAudioSys.available() == 0) {
+        return devices
+    }
+    let count = WinAudioSys.device_count()
+    if (count <= 0) {
+        return devices
+    }
+    let name_buf: Vec<u8> = Vec.filled(128, 0u8)
+    for i in 0..count {
+        let dst = name_buf.items.slice_mut(0, 128)
+        let n = WinAudioSys.device_name(i, mut dst, 128)
+        if (n > 0) {
+            let b = std.bytes.Bytes.with_capacity(n.to_u64())
+            for j in 0..n.to_u64() {
+                b.push_byte(name_buf[j])
+            }
+            let name = b.to_str() ?? ""
+            if (!name.is_empty()) {
+                devices.push(OutputDevice {
+                    id: "${i}"
+                    name: name
+                    is_default: false
+                })
+            }
+        }
+    }
+    devices
+}
+
+pub fn winaudio_last_error_str() -> str needs { WinAudioSys } {
+    let buf: Vec<u8> = Vec.filled(256, 0u8)
+    let dst = buf.items.slice_mut(0, 256)
+    let n = WinAudioSys.last_error(mut dst, 256)
+    if (n <= 0) { return "" }
+    let b = std.bytes.Bytes.with_capacity(n.to_u64())
+    for i in 0..n.to_u64() { b.push_byte(buf[i]) }
+    b.to_str() ?? ""
+}
+
+pub fn pulse_last_error_str() -> str needs { PulseAudioSys } {
+    let buf: Vec<u8> = Vec.filled(256, 0u8)
+    let dst = buf.items.slice_mut(0, 256)
+    let n = PulseAudioSys.last_error(mut dst, 256)
+    if (n <= 0) { return "" }
+    let b = std.bytes.Bytes.with_capacity(n.to_u64())
+    for i in 0..n.to_u64() { b.push_byte(buf[i]) }
+    b.to_str() ?? ""
+}

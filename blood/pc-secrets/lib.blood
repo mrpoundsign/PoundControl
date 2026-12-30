@@ -1,0 +1,370 @@
+namespace pc_secrets
+
+// OS-native credential storage for PoundControl:
+// - Windows: advapi32 CredWriteW/CredReadW/CredDeleteW (target prefix "PoundControl/",
+//   transparently chunked with generation swap up to 64 KiB).
+// - Linux: dlopen("libsecret-1.so.0") Secret Service API with 64 KiB in-memory fallback
+//   when running headless without D-Bus.
+// - Pure-Blood MemoryStore and KeyringStore (cache + negative cache + fallback) matching
+//   pkg/secrets/keyring.go semantics.
+
+pub fn version() -> str {
+    "0.2.1"
+}
+
+pub const SERVICE_NAME: str = "PoundControl"
+pub const TARGET_PREFIX: str = "PoundControl/"
+pub const MAX_SECRET_BYTES: u64 = 65536u64
+pub const CHUNK_SIZE_BYTES: u64 = 2000u64
+pub const MAX_KEY_BYTES: u64 = 200u64
+
+pub const KEY_OBS_PASSWORD: str = "obs_password"
+pub const KEY_WEBDECK_PAIRING_SECRET: str = "webdeck_pairing_secret"
+pub const KEY_WEBHOOK_TOKEN: str = "webhook_token"
+
+@derive(Eq, Show)
+pub enum SecretError {
+    NotFound
+    InvalidKey(str)
+    TooLarge(u64)
+    BackendError(str)
+}
+
+pub fn SecretError.is_not_found(e: SecretError) -> bool {
+    e is .NotFound
+}
+
+pub shareable extern service SecretsSys {
+    fn set_raw(@ptr key: [u8], key_len: i32, @ptr value: [u8], val_len: i32) -> i32 = "pc_secret_set"
+    fn get_raw(@ptr key: [u8], key_len: i32, @ptr mut dst: [u8], cap: i32) -> i32 = "pc_secret_get"
+    fn del_raw(@ptr key: [u8], key_len: i32) -> i32 = "pc_secret_delete"
+    fn backend_raw(@ptr mut dst: [u8], cap: i32) -> i32 = "pc_secret_backend"
+}
+
+/// Validates and trims a secret key.
+/// Rejects empty keys, keys longer than MAX_KEY_BYTES, ASCII control characters,
+/// and `#` (reserved for Windows CredMan chunk metadata suffixes).
+pub fn sanitize_key(key: str) -> Result<str, SecretError> {
+    let k = key.trim()
+    if (k.is_empty()) {
+        return .Err(.InvalidKey("secret key cannot be empty"))
+    }
+    if (k.len() > MAX_KEY_BYTES) {
+        return .Err(.InvalidKey("secret key exceeds ${MAX_KEY_BYTES} bytes"))
+    }
+    for i in 0..k.len() {
+        let b = k.byte(i)
+        if (b < 0x20u8 || b == 0x7Fu8) {
+            return .Err(.InvalidKey("secret key contains control character"))
+        }
+        if (b == '#') {
+            return .Err(.InvalidKey("secret key cannot contain '#'"))
+        }
+    }
+    .Ok(k.clone())
+}
+
+/// Formats the canonical credential target name `<service>/<key>`.
+/// Empty service defaults to `SERVICE_NAME` (`"PoundControl"`).
+pub fn format_target(service: str, key: str) -> Result<str, SecretError> {
+    let k = sanitize_key(key)?
+    let svc_raw = service.trim()
+    let svc = if (svc_raw.is_empty()) { SERVICE_NAME } else { svc_raw }
+    for i in 0..svc.len() {
+        let b = svc.byte(i)
+        if (b < 0x20u8 || b == 0x7Fu8 || b == '/' || b == '#') {
+            return .Err(.InvalidKey("service name contains invalid character"))
+        }
+    }
+    .Ok("${svc}/${k}")
+}
+
+/// Returns the scoped storage key passed to the C bridge (which always prefixes `PoundControl/`).
+/// For the default `SERVICE_NAME`, returns `<key>` directly so CredMan targets are `PoundControl/<key>`.
+/// For a custom service name, returns `<service>:<key>`.
+fn scoped_os_key(service: str, key: str) -> Result<str, SecretError> {
+    let k = sanitize_key(key)?
+    let svc = service.trim()
+    if (svc.is_empty() || svc == SERVICE_NAME) {
+        return .Ok(k)
+    }
+    for i in 0..svc.len() {
+        let b = svc.byte(i)
+        if (b < 0x20u8 || b == 0x7Fu8 || b == '/' || b == '#') {
+            return .Err(.InvalidKey("service name contains invalid character"))
+        }
+    }
+    let full = "${svc}:${k}"
+    if (full.len() > MAX_KEY_BYTES) {
+        return .Err(.InvalidKey("scoped secret key exceeds ${MAX_KEY_BYTES} bytes"))
+    }
+    .Ok(full)
+}
+
+/// Validates both key and value size before storing.
+pub fn validate_secret_input(key: str, value: str) -> Result<str, SecretError> {
+    let k = sanitize_key(key)?
+    let vlen = std.bytes.of_str(value).len()
+    if (vlen > MAX_SECRET_BYTES) {
+        return .Err(.TooLarge(vlen))
+    }
+    .Ok(k)
+}
+
+/// Stores a secret directly in the OS keyring under `PoundControl/<key>`.
+/// Note: empty string is stored as an empty secret (use `delete_secret` to remove).
+pub fn set_secret(key: str, value: str) -> Result<(), SecretError> needs { SecretsSys } {
+    let k = validate_secret_input(key, value)?
+    let kb = std.bytes.of_str(k)
+    let vb = std.bytes.of_str(value)
+    let ok = SecretsSys.set_raw(kb.view_of(), kb.len().to_i32(), vb.view_of(), vb.len().to_i32())
+    if (ok == 0) {
+        return .Err(.BackendError("failed to store secret '${k}'"))
+    }
+    .Ok(())
+}
+
+/// Retrieves a secret directly from the OS keyring under `PoundControl/<key>`.
+/// Returns `.Err(.NotFound)` when the key does not exist.
+pub fn get_secret(key: str) -> Result<str, SecretError> needs { SecretsSys } {
+    let k = sanitize_key(key)?
+    let kb = std.bytes.of_str(k)
+    let out: Vec<u8> = Vec.filled(MAX_SECRET_BYTES, 0u8)
+    let dst = out.items.slice_mut(0u64, MAX_SECRET_BYTES)
+    let n = SecretsSys.get_raw(kb.view_of(), kb.len().to_i32(), mut dst, MAX_SECRET_BYTES.to_i32())
+    if (n < 0) {
+        return .Err(.NotFound)
+    }
+    if (n == 0) {
+        return .Ok("")
+    }
+    let bytes = std.bytes.Bytes.with_capacity(n.to_u64())
+    for i in 0..n.to_u64() {
+        bytes.push_byte(out[i])
+    }
+    try { .Ok(bytes.to_str()?) } catch { std.Malformed { .. } => .Err(.BackendError("secret is not valid UTF-8")) }
+}
+
+/// Deletes a secret directly from the OS keyring under `PoundControl/<key>`.
+pub fn delete_secret(key: str) -> Result<(), SecretError> needs { SecretsSys } {
+    let k = sanitize_key(key)?
+    let kb = std.bytes.of_str(k)
+    let ok = SecretsSys.del_raw(kb.view_of(), kb.len().to_i32())
+    if (ok == 0) {
+        return .Err(.BackendError("failed to delete secret '${k}'"))
+    }
+    .Ok(())
+}
+
+/// Returns the active OS keyring backend identifier (`"windows-credman"`, `"libsecret"`, or `"memory-fallback"`).
+pub fn backend_name() -> str needs { SecretsSys } {
+    let out: Vec<u8> = Vec.filled(64u64, 0u8)
+    let dst = out.items.slice_mut(0u64, 64u64)
+    let n = SecretsSys.backend_raw(mut dst, 64)
+    if (n <= 0) { return "unknown" }
+    let bytes = std.bytes.Bytes.with_capacity(n.to_u64())
+    for i in 0..n.to_u64() {
+        bytes.push_byte(out[i])
+    }
+    bytes.to_str() ?? "unknown"
+}
+
+/// Pure-Blood in-memory secret store matching Go's `secrets.MemoryStore`.
+/// Safe for unit tests and ephemeral sessions without touching OS keyrings.
+pub struct MemoryStore {
+    entries: Map<str, str>
+}
+
+pub fn MemoryStore.new() -> MemoryStore {
+    MemoryStore { entries: Map.new() }
+}
+
+pub fn MemoryStore.backend_name(_m: MemoryStore) -> str {
+    "memory"
+}
+
+pub fn MemoryStore.set(mut m: MemoryStore, key: str, value: str) -> Result<(), SecretError> {
+    let k = validate_secret_input(key, value)?
+    m.entries.insert(k, value.clone())
+    .Ok(())
+}
+
+pub fn MemoryStore.get(m: MemoryStore, key: str) -> Result<str, SecretError> {
+    let k = sanitize_key(key)?
+    match (m.entries.lookup(k)) {
+        .Some(v) => .Ok(v)
+        .None => .Err(.NotFound)
+    }
+}
+
+pub fn MemoryStore.delete(mut m: MemoryStore, key: str) -> Result<(), SecretError> {
+    let k = sanitize_key(key)?
+    let _ = m.entries.remove(k)
+    .Ok(())
+}
+
+pub fn MemoryStore.contains(m: MemoryStore, key: str) -> bool {
+    match (sanitize_key(key)) {
+        .Ok(k) => m.entries.contains(k)
+        .Err(_) => false
+    }
+}
+
+pub fn MemoryStore.len(m: MemoryStore) -> u64 {
+    m.entries.len()
+}
+
+pub fn MemoryStore.clear(mut m: MemoryStore) {
+    m.entries = Map.new()
+}
+
+/// Backing provider mode for `KeyringStore`.
+@derive(Eq, Show)
+pub enum StoreBackend {
+    /// Delegates to OS credential manager via `SecretsSys`.
+    Os
+    /// Delegates to an isolated in-memory store (for deterministic unit tests).
+    Memory
+    /// Always fails (simulates locked/unavailable OS keyring in unit tests).
+    Failing(str)
+}
+
+/// KeyringStore mirrors Go's `pkg/secrets.KeyringStore`:
+/// - Binds to a service name (defaulting to `SERVICE_NAME` = `"PoundControl"`).
+/// - Maintains an in-memory value cache and negative (`not_found`) cache.
+/// - Falls back to an internal `MemoryStore` when the backing provider fails.
+pub struct KeyringStore {
+    pub service: str
+    backend: StoreBackend
+    mem_store: MemoryStore
+    fallback: MemoryStore
+    cache: Map<str, str>
+    not_found: Set<str>
+}
+
+pub fn KeyringStore.new(service: str) -> KeyringStore {
+    let svc = service.trim()
+    let eff = if (svc.is_empty()) { SERVICE_NAME } else { svc.clone() }
+    KeyringStore {
+        service: eff
+        backend: .Os
+        mem_store: MemoryStore.new()
+        fallback: MemoryStore.new()
+        cache: Map.new()
+        not_found: Set.new()
+    }
+}
+
+pub fn KeyringStore.with_memory(service: str) -> KeyringStore {
+    let svc = service.trim()
+    let eff = if (svc.is_empty()) { SERVICE_NAME } else { svc.clone() }
+    KeyringStore {
+        service: eff
+        backend: .Memory
+        mem_store: MemoryStore.new()
+        fallback: MemoryStore.new()
+        cache: Map.new()
+        not_found: Set.new()
+    }
+}
+
+pub fn KeyringStore.with_failing_backend(service: str, reason: str) -> KeyringStore {
+    let svc = service.trim()
+    let eff = if (svc.is_empty()) { SERVICE_NAME } else { svc.clone() }
+    KeyringStore {
+        service: eff
+        backend: .Failing(reason.clone())
+        mem_store: MemoryStore.new()
+        fallback: MemoryStore.new()
+        cache: Map.new()
+        not_found: Set.new()
+    }
+}
+
+pub fn KeyringStore.backend_name(k: KeyringStore) -> str needs { SecretsSys } {
+    match (k.backend) {
+        .Os => backend_name()
+        .Memory => "memory"
+        .Failing(_) => "failing-fallback"
+    }
+}
+
+pub fn KeyringStore.clear_cache(mut k: KeyringStore) {
+    k.cache = Map.new()
+    k.not_found = Set.new()
+}
+
+pub fn KeyringStore.set(mut k: KeyringStore, key: str, value: str) -> Result<(), SecretError> needs { SecretsSys } {
+    let sk = sanitize_key(key)?
+    let vlen = std.bytes.of_str(value).len()
+    if (vlen > MAX_SECRET_BYTES) {
+        return .Err(.TooLarge(vlen))
+    }
+    let os_key = scoped_os_key(k.service, sk)?
+
+    k.cache.insert(sk.clone(), value.clone())
+    let _ = k.not_found.remove(sk)
+
+    let write_res: Result<(), SecretError> = match (k.backend) {
+        .Os => set_secret(os_key, value)
+        .Memory => k.mem_store.set(os_key, value)
+        .Failing(msg) => .Err(.BackendError(msg.clone()))
+    }
+    if (write_res is .Err(_)) {
+        let _ = k.fallback.set(sk, value)
+    } else {
+        let _ = k.fallback.delete(sk)
+    }
+    .Ok(())
+}
+
+pub fn KeyringStore.get(mut k: KeyringStore, key: str) -> Result<str, SecretError> needs { SecretsSys } {
+    let sk = sanitize_key(key)?
+    if (k.cache.lookup(sk) is .Some(cached)) {
+        return .Ok(cached)
+    }
+    if (k.not_found.contains(sk)) {
+        return .Err(.NotFound)
+    }
+    let os_key = scoped_os_key(k.service, sk)?
+
+    let read_res: Result<str, SecretError> = match (k.backend) {
+        .Os => get_secret(os_key)
+        .Memory => k.mem_store.get(os_key)
+        .Failing(msg) => .Err(.BackendError(msg.clone()))
+    }
+    match (read_res) {
+        .Ok(val) => {
+            k.cache.insert(sk.clone(), val.clone())
+            let _ = k.not_found.remove(sk)
+            .Ok(val)
+        }
+        .Err(err) => {
+            if (k.fallback.get(sk) is .Ok(fb_val)) {
+                k.cache.insert(sk.clone(), fb_val.clone())
+                let _ = k.not_found.remove(sk)
+                return .Ok(fb_val)
+            }
+            if (err is .NotFound) {
+                let _ = k.not_found.insert(sk)
+                return .Err(.NotFound)
+            }
+            .Err(err)
+        }
+    }
+}
+
+pub fn KeyringStore.delete(mut k: KeyringStore, key: str) -> Result<(), SecretError> needs { SecretsSys } {
+    let sk = sanitize_key(key)?
+    let os_key = scoped_os_key(k.service, sk)?
+
+    let _ = k.cache.remove(sk)
+    let _ = k.not_found.insert(sk.clone())
+    let _ = k.fallback.delete(sk)
+    let _: Result<(), SecretError> = match (k.backend) {
+        .Os => delete_secret(os_key)
+        .Memory => k.mem_store.delete(os_key)
+        .Failing(msg) => .Err(.BackendError(msg.clone()))
+    }
+    .Ok(())
+}

@@ -1,0 +1,7 @@
+Package {
+    name: "pc_plugin"
+    version: "0.2.1"
+    deps: [
+        Dep { name: "pc-deck", source: .Path { path: "../pc-deck" } }
+    ]
+}

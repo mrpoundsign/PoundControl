@@ -1,0 +1,40 @@
+namespace pc_webdeck
+
+// LAN HTTP/WS touch deck server, SPAKE2 + Ed25519 + X25519 mutual authentication,
+// independent per-device viewport persistence, static PWA serving, and PI proxy hook.
+//
+// Wire-compatible with Go `internal/webdeck/` and Android/Wear OS `:protocol` module.
+
+pub const VERSION: str = "0.2.1"
+
+pub fn version() -> str {
+    VERSION
+}
+
+/// Shared ASCII lowercase helper used across URL, MIME, and header checks.
+pub fn ascii_lower(s: str) -> str {
+    pc_platform.ascii_lower_str(s)
+}
+
+/// Shared ASCII uppercase helper used for fingerprints and hex formatting.
+pub fn ascii_upper(s: str) -> str {
+    pc_platform.ascii_upper_str(s)
+}
+
+/// Check if a byte is ASCII whitespace (space, tab, CR, LF).
+pub fn is_ascii_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+/// Check if a byte is a decimal digit ('0'..'9').
+pub fn is_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+/// Split a string at the first occurrence of `sep`, returning `(left, right)` if found.
+pub fn cut_once(s: str, sep: str) -> Option<(str, str)> {
+    let idx = s.find(sep) catch { NotFound { .. } => return .None }
+    let left = s[0..idx].clone()
+    let right = s[(idx + sep.len())..s.len()].clone()
+    .Some((left, right))
+}

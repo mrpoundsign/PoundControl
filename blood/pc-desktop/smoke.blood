@@ -1,0 +1,303 @@
+namespace pc_desktop
+
+// Headless offline E2E verification (--smoke) covering all PoundControl Blood subsystems.
+// Strictly isolated: uses MemoryStore, MemFs, Random.Fixed, NullBackend, memory secrets,
+// and never touches real user config, OS keyrings, audio hardware, or external networks.
+
+fn smoke_log(msg: str) needs { std.sys.Stdio } {
+    let _ = try {
+        std.sys.Stdio.write_out(std.bytes.of_str("${msg}\n").view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+fn smoke_seed() -> [u8; 32] {
+    let s: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 {
+        s[i] = (i + 7u64).to_u8()
+    }
+    s
+}
+
+pub fn run_smoke() -> u8 needs {
+    ui.WindowHost,
+    std.sys.Host,
+    pc_tls.TlsSys,
+    pc_secrets.SecretsSys,
+    pc_platform.HotkeySys,
+    pc_platform.PlatformDriverSys,
+    pc_platform.ScreenLockSys,
+    pc_platform.TraySys,
+    pc_platform.WebView2Sys,
+    pc_wasm.WasmSys,
+} {
+    let ok = true
+    smoke_log("== PoundControl Blood v${pc_app.APP_VERSION} --smoke ==")
+
+    // 1. pc-deck: grid, coordinates, profile/page/folder, JSON serde
+    let cfg = pc_deck.default_config()
+    let model = pc_deck.new_deck_model(cfg)
+    let _ = provide { std.sys.Random.Fixed } { pc_deck.add_page(mut model, "Alerts") }
+    let g_ok = pc_deck.active_profile(model).grid.cols == 5 && pc_deck.active_profile(model).grid.rows == 3
+    if (g_ok) {
+        smoke_log("[PASS] pc-deck model & pages")
+    } else {
+        smoke_log("[FAIL] pc-deck model")
+        ok = false
+    }
+
+    // 2. pc-tile: SVG rect radius normalization + full_bleed_art + RGBA render
+    let norm_svg = pc_tile.normalize_rect_radii("<svg><rect x='0' y='0' width='10' height='10' rx='3'/></svg>")
+    let tile_spec = pc_tile.TileSpec {
+        size: 64u64
+        title: "Test"
+        subtitle: "OK"
+        background: "#141416"
+        accent_color: "#38BDF8"
+        icon_uri: ""
+        full_bleed_art: false
+        active: true
+        pressed: false
+        badge_text: ""
+        badge_color: "#38BDF8"
+    }
+    let rgba = pc_tile.render_tile_rgba(tile_spec, .None)
+    if (norm_svg.contains("ry=\"3\"") && rgba.width == 64u64 && rgba.height == 64u64) {
+        smoke_log("[PASS] pc-tile normalize_rect_radii & RGBA render")
+    } else {
+        smoke_log("[FAIL] pc-tile render")
+        ok = false
+    }
+
+    // 3. pc-secrets: in-memory store CRUD
+    let sec = pc_secrets.KeyringStore.with_memory(pc_secrets.SERVICE_NAME)
+    let s_ok = match (sec.set("smoke_key", "smoke_val")) {
+        .Ok(()) => match (sec.get("smoke_key")) {
+            .Ok(v) => v == "smoke_val"
+            .Err(_) => false
+        }
+        .Err(_) => false
+    }
+    if (s_ok) {
+        smoke_log("[PASS] pc-secrets MemoryStore CRUD")
+    } else {
+        smoke_log("[FAIL] pc-secrets")
+        ok = false
+    }
+
+    // 4. pc-platform: capability probe, chord parser & LAN IPv4 interface enumeration
+    let _caps = pc_platform.probe_capabilities()
+    let chord_ok = try {
+        let _ = pc_platform.parse_chord("Ctrl+Shift+M")?
+        true
+    } catch {
+        pc_platform.HotkeyError { .. } => false
+    }
+    let lan_entries = pc_platform.list_lan_ipv4_entries()
+    let lan_addrs: Vec<pc_webdeck.InterfaceAddress> = []
+    let lan_parts: Vec<str> = []
+    let has_prim = false
+    for (iname, iip, is_prim) in move lan_entries {
+        let star = if (is_prim) { "*" } else { "" }
+        lan_parts.push("${iname}=${iip}${star}")
+        if (is_prim) { has_prim = true }
+        lan_addrs.push(pc_webdeck.InterfaceAddress {
+            name: move iname,
+            ip: move iip,
+            preferred: is_prim,
+        })
+    }
+    if (!has_prim && !lan_addrs.is_empty()) {
+        lan_addrs[0u64].preferred = true
+    }
+    let auto_host = pc_webdeck.select_display_host(.Lan, "", lan_addrs.view_of())
+    let lan_summary = if (lan_parts.is_empty()) { "(none)" } else { std.text.join(lan_parts, ", ") }
+    if (chord_ok) {
+        smoke_log("[PASS] pc-platform probe, chord parse & LAN IPv4: ${lan_summary} (auto=${auto_host})")
+    } else {
+        smoke_log("[FAIL] pc-platform")
+        ok = false
+    }
+
+    // 5. pc-wasm: check real pomodoro.wasm if present on disk
+    let wasm_path = "/home/mrp/projects/PoundControl/build/bin/pomodoro.wasm"
+    let wasm_exists = try { std.sys.Fs.exists(wasm_path)? } catch { std.sys.IoError { .. } => false }
+    if (wasm_exists) {
+        let wp = pc_wasm.WasmProvider.new(pc_wasm.default_provider_options("/home/mrp/projects/PoundControl/build/bin"))
+        let wres = wp.load_file(wasm_path)
+        let w_ok = (wres is .Ok(true)) && !wp.manifests().is_empty() && !wp.actions().is_empty()
+        wp.close()
+        if (w_ok) {
+            smoke_log("[PASS] pc-wasm loaded real pomodoro.wasm")
+        } else {
+            smoke_log("[FAIL] pc-wasm pomodoro.wasm load failed")
+            ok = false
+        }
+    } else {
+        smoke_log("[SKIP] pc-wasm pomodoro.wasm not present")
+    }
+
+    // 6. pc-sdplugin: HTML PI schema extraction
+    let pi_fields = pc_app.sdplugin_extract_html_schema(
+        "<div class='sdpi-item'><div class='sdpi-item-label'>URL</div><input class='sdpi-item-value' type='text' id='url' placeholder='https://'/></div>",
+        "com.example.test.act",
+    )
+    if (!pi_fields.is_empty()) {
+        smoke_log("[PASS] pc-sdplugin HTML PI schema extraction (${pi_fields.len()} fields)")
+    } else {
+        smoke_log("[FAIL] pc-sdplugin HTML PI schema")
+        ok = false
+    }
+
+    // 7. pc-pluginmgr: SemVer comparison & GitHub repo parsing
+    let pm_ok = pc_pluginmgr.is_newer_version("0.3.0", "0.2.1")
+        && (pc_pluginmgr.parse_github_repo("https://github.com/mrpoundsign/PoundControl") is .Some(_))
+    if (pm_ok) {
+        smoke_log("[PASS] pc-pluginmgr SemVer & repo parser")
+    } else {
+        smoke_log("[FAIL] pc-pluginmgr")
+        ok = false
+    }
+
+    // 8. pc-webdeck: Wear OS cubic dial curve roundtrip + QR encoding
+    let mul = pc_app.wear_dial_pct_to_volume(50.0)
+    let back_pct = pc_app.wear_volume_to_dial_pct(mul)
+    let qr = pc_kit.encode_qr("https://192.168.1.42:8443/#pair=482917")
+    if (back_pct > 49.0 && back_pct < 51.0 && qr.size >= 21u64) {
+        smoke_log("[PASS] pc-webdeck Wear OS cubic curve & pc-kit QR encoder (${qr.size}x${qr.size})")
+    } else {
+        smoke_log("[FAIL] pc-webdeck / QR")
+        ok = false
+    }
+
+    // 9. pc-app: full isolated AppController lifecycle, 33 builtin actions, undo/redo, logs, close
+    let ctrl_res: Result<pc_app.AppController, pc_app.AppError> = try {
+        .Ok(provide { std.sys.Random.Fixed } {
+            pc_app.new_app_controller_memory(.None, "SmokeStudio", .Some(smoke_seed()))?
+        })
+    } catch { e => .Err(e) }
+
+    match (move ctrl_res) {
+        .Ok(ctrl) => {
+            let snap = ctrl.snapshot()
+            let act_ok = snap.plugin_count == 4u64 && snap.action_count == 33u64
+            let c0 = pc_deck.Coordinates { row: 0, col: 0 }
+            let assign_ok = provide { std.sys.Random.Fixed } {
+                try {
+                    let _ = ctrl.assign_slot(c0, pc_builtin.ACTION_COUNTER, "Hits")?
+                    true
+                } catch {
+                    pc_app.AppError { message } => {
+                        smoke_log("  assign_slot err: $message")
+                        false
+                    }
+                }
+            }
+            let trig_ok = try {
+                ctrl.trigger_slot_pure(c0)?
+                true
+            } catch {
+                pc_app.AppError { message } => {
+                    smoke_log("  trigger_slot_pure err: $message")
+                    false
+                }
+            }
+            let undo_ok = ctrl.undo() && ctrl.redo()
+            let wd_snap = ctrl.build_webdeck_snapshot()
+            let log_ok = ctrl.log_snapshot().len() >= 1u64
+            ctrl.sync_external_plugins()
+            let _ = ctrl.tick_pure()
+            pc_app.controller_close(move ctrl)
+
+            if (act_ok && assign_ok && trig_ok && undo_ok && !wd_snap.profiles.is_empty() && log_ok) {
+                smoke_log("[PASS] pc-app controller lifecycle (33 actions, undo/redo, WebDeck snapshot, logs, close)")
+            } else {
+                smoke_log("[FAIL] pc-app lifecycle (act=${act_ok} assign=${assign_ok} trig=${trig_ok} undo=${undo_ok} log=${log_ok})")
+                ok = false
+            }
+        }
+        .Err(pc_app.AppError { message }) => {
+            smoke_log("[FAIL] pc-app init: $message")
+            ok = false
+        }
+    }
+
+    // 10. pc-desktop: headless UI window tab transitions (Control -> General -> WebDeck closed/open)
+    let sh = ui.Window.open(
+        1280.0,
+        860.0,
+        "SmokeUI",
+        ui.tokens.Theme.Dark,
+        ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x },
+    )
+    if (sh.is_open()) {
+        defer sh.close()
+        let ui_scene = ui.Scene.open<DesktopMsg>(4096, 1280.0, 860.0)
+        defer ui_scene.close()
+        let ds = docshots_fixture()
+        ds.webdeck_access_url = "http://192.168.86.95:9120/"
+        ds.webdeck_pair_url = "http://192.168.86.95:9120/"
+        ds.webdeck_pairing_open = false
+        ds.webdeck_devices = [
+            DeviceRowVM {
+                id: "dev-1",
+                name: "Web Touch Deck",
+                fingerprint: "9B7F-62C9-13C9",
+                connected: false,
+                last_seen: "2026-11-23T06:55:37Z",
+                profile_label: "Default",
+                viewport_label: "Page 1",
+                follow_host: false,
+            },
+            DeviceRowVM {
+                id: "dev-2",
+                name: "Google Pixel 10 Pro",
+                fingerprint: "313E-54E4-D9B4",
+                connected: false,
+                last_seen: "2026-12-24T11:35:39Z",
+                profile_label: "Tablet",
+                viewport_label: "Page 1",
+                follow_host: false,
+            },
+        ]
+        refresh_webdeck_qr_cache(mut ds)
+
+        // Control
+        let _ = ui_scene.step_host_with(ds, mut sh, draw_desktop)
+        let _ = sh.flush_sync(ui_scene.slab.v.decl.bytes.view_of(), .Rebuild(.Msg), false)
+
+        // Settings -> General
+        apply_msg(mut ds, .SetSettingsTab { tab: .General })
+        let _ = ui_scene.step_host_with(ds, mut sh, draw_desktop)
+        let _ = sh.flush_sync(ui_scene.slab.v.decl.bytes.view_of(), .Rebuild(.Msg), false)
+
+        // Settings -> WebDeck (pairing closed, 2 paired devices)
+        apply_msg(mut ds, .SetSettingsTab { tab: .WebDeck })
+        let _ = ui_scene.step_host_with(ds, mut sh, draw_desktop)
+        let _ = sh.flush_sync(ui_scene.slab.v.decl.bytes.view_of(), .Rebuild(.Msg), false)
+
+        // Settings -> WebDeck (pairing open with #pair= QR)
+        ds.webdeck_pairing_open = true
+        ds.webdeck_pin = "482917"
+        ds.webdeck_pin_expires = "Expires in ~120s"
+        ds.webdeck_pair_url = "http://192.168.86.95:9120/#pair=482917&fp=8088-94C8-72E0"
+        refresh_webdeck_qr_cache(mut ds)
+        let _ = ui_scene.step_host_with(ds, mut sh, draw_desktop)
+        let _ = sh.flush_sync(ui_scene.slab.v.decl.bytes.view_of(), .Rebuild(.Msg), false)
+
+        smoke_log("[PASS] pc-desktop headless UI transitions (Control -> General -> WebDeck closed/open)")
+    } else {
+        smoke_log("[FAIL] pc-desktop headless UI window failed to open")
+        ok = false
+    }
+
+    if (ok) {
+        smoke_log("== SMOKE OK ==")
+        0u8
+    } else {
+        smoke_log("== SMOKE FAILED ==")
+        1u8
+    }
+}

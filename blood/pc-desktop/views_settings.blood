@@ -1,0 +1,790 @@
+namespace pc_desktop
+
+// Settings tabs: General, OBS Studio, Web Deck (with live QR matrix + PIN + paired devices),
+// Plugins host settings, Plugin Config, and Icon Packs.
+
+fn draw_settings_subtabs(s: DesktopState, mut v: ui.View<DesktopMsg>) {
+    let bar_st = v.style(ui.Style {
+        bg: .Some(pc_kit.panel_bg())
+        pad: ui.Insets.xy(14.0, 2.0)
+    })
+    v.col("st_wrap", ui.Box.col(0.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+        v.row("st_bar", ui.Box.row(4.0).with_w(.Fill).with_h(.Hug).with_align(.Center).with_style(bar_st)) { mut v =>
+            pc_kit.nav_tab(mut v, "st_gen", "General", .None, s.settings_tab is .General, .SetSettingsTab { tab: .General })
+            pc_kit.nav_tab(mut v, "st_obs", "OBS Studio", .None, s.settings_tab is .Obs, .SetSettingsTab { tab: .Obs })
+            pc_kit.nav_tab(mut v, "st_wd", "Web Deck", .None, s.settings_tab is .WebDeck, .SetSettingsTab { tab: .WebDeck })
+            pc_kit.nav_tab(mut v, "st_ip", "Icon Packs", .None, s.settings_tab is .IconPacks, .SetSettingsTab { tab: .IconPacks })
+            pc_kit.nav_tab(mut v, "st_pl", "Host", .None, s.settings_tab is .Plugins, .SetSettingsTab { tab: .Plugins })
+            pc_kit.nav_tab(mut v, "st_pc", "Plugin Config", .None, s.settings_tab is .PluginConfig, .SetSettingsTab { tab: .PluginConfig })
+            v.space()
+        }
+        pc_kit.divider(mut v, "st_div")
+    }
+}
+
+fn draw_settings_general(s: DesktopState, mut v: ui.View<DesktopMsg>) {
+    let mono_st = pc_kit.st_mono(mut v)
+    let desc_st = pc_kit.st_secondary(mut v)
+    let body_st = pc_kit.st_body(mut v)
+    let title_st = pc_kit.st_title(mut v)
+    let prof_name = if (s.selected_profile_idx < s.profiles.len()) { s.profiles[s.selected_profile_idx] } else { "Default" }
+    let prof_summary = "${prof_name} (${s.grid_cols}x${s.grid_rows}, ${s.dials.len()} dials, ${s.page_names.len()} pages)"
+
+    v.col("gen_col", ui.Box.col(14.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+        // Top 2-column row: Studio Overview | Application & Plugin Updates
+        v.row("gen_top", ui.Box.row(14.0).with_w(.Fill).with_h(.Hug).with_align(.Start)) { mut v =>
+            pc_kit.card(mut v, "cfg_card", .Fill, .Hug, 10.0, 16.0) { mut v =>
+                v.text("ov_t", "Studio Overview", title_st)
+                v.text("ov_d", "Runtime configuration, active profile dimensions, and global hotkey bindings.", desc_st)
+                pc_kit.form_row(mut v, "app_r", "Application", 110.0) { mut v =>
+                    v.text("app_v", "PoundControl ${s.version_str} (Blood)", body_st)
+                }
+                pc_kit.form_row(mut v, "cfg_p", "Config File", 110.0) { mut v =>
+                    v.text("cp_v", s.config_path, mono_st)
+                    v.space()
+                    pc_kit.btn(mut v, "cp_cpy", "Copy", .Secondary, .Some(.Copy), false, .CopyConfigPath)
+                }
+                pc_kit.form_row(mut v, "pr_r", "Active Profile", 110.0) { mut v =>
+                    v.text("pr_v", prof_summary, body_st)
+                }
+                pc_kit.form_row(mut v, "hk_row", "Global Hotkeys", 110.0) { mut v =>
+                    v.text("hk_v", "${s.active_hotkeys_count} active on current page/folder", body_st)
+                }
+                v.row("ov_btns", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                    pc_kit.btn(mut v, "pop_open", "Open Pop-Out Pad", .Secondary, .Some(.Popout), false, .TogglePopoutMode)
+                    pc_kit.btn(mut v, "lg_btn", "View Logs", .Secondary, .Some(.Logs), false, .OpenModal { modal: .Logs })
+                }
+            }
+
+            pc_kit.card(mut v, "upd_card", .Fill, .Hug, 10.0, 16.0) { mut v =>
+                v.text("up_t", "Application & Plugin Updates", title_st)
+                v.text("up_d", "Manage automatic update checks and verify releases on GitHub.", desc_st)
+                v.row("up_btn_row", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                    pc_kit.btn(mut v, "upd_chk", "Check for Updates", .Primary, .Some(.Download), false, .CheckUpdates)
+                }
+                v.text("up_ver", "Installed version: ${s.version_str}", desc_st)
+                pc_kit.checkbox(mut v, "au_ck", "Check for updates on startup", s.check_updates_startup, .ToggleCheckUpdatesStartup)
+                pc_kit.checkbox(mut v, "pu_ck", "Check for plugin updates on startup", s.check_plugin_updates_startup, .ToggleCheckPluginUpdatesStartup)
+            }
+        }
+
+        // System Tray, Startup & Security card
+        pc_kit.card(mut v, "tray_card", .Fill, .Hug, 10.0, 16.0) { mut v =>
+            v.text("tr_t", "System Tray, Startup & Security", title_st)
+            v.text("tr_d", "Closing the window keeps hotkeys, plugins, and Web/Mobile Deck running in the background. Use the tray icon menu to quit (or pass --minimized on launch). Actions from hotkeys and Web/Mobile/Wear OS clients are blocked while the OS screen is locked unless enabled below.", desc_st)
+            pc_kit.checkbox(mut v, "tr_keep", "Keep in system tray on close", s.keep_in_tray_on_close, .ToggleKeepInTray)
+            pc_kit.checkbox(mut v, "tr_min", "Start minimized to system tray", s.start_minimized_to_tray, .ToggleStartMinimized)
+            pc_kit.checkbox(mut v, "tr_lk", "Allow actions while OS screen is locked", s.allow_while_locked, .ToggleAllowWhileLocked)
+        }
+
+        // Custom Color Palette card (2-column swatch grid)
+        pc_kit.card(mut v, "pal_card", .Fill, .Hug, 10.0, 16.0) { mut v =>
+            v.text("pl_t", "Custom Color Palette", title_st)
+            v.text("pl_d", "Saved accent and background swatches available across the Action Inspector.", desc_st)
+            if (s.color_palette.is_empty()) {
+                v.text("pl_empty", "No custom swatches saved.", pc_kit.st_muted(mut v))
+            } else {
+                let n = s.color_palette.len()
+                let rows = (n + 1u64) / 2u64
+                for ri in 0..rows {
+                    let left_i = ri * 2u64
+                    let right_i = left_i + 1u64
+                    v.row("pal_r_${ri}", ui.Box.row(10.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                        let sw_l = s.color_palette[left_i]
+                        let col_l = pc_kit.parse_hex_color(sw_l.hex, pc_kit.primary())
+                        let cell_l = v.style(ui.Style {
+                            bg: .Some(pc_kit.subtle_bg())
+                            border_w: 1.0
+                            border: .Some(pc_kit.border_subtle())
+                            radius: 8.0
+                            pad: ui.Insets.xy(12.0, 8.0)
+                        })
+                        let chip_l = v.style(ui.Style { bg: .Some(col_l), radius: 4.0 })
+                        v.row("pal_c_${left_i}", ui.Box.row(10.0).with_w(.Fill).with_h(.Hug).with_align(.Center).with_style(cell_l)) { mut v =>
+                            v.rect("sw", ui.Box { w: .Fixed { pt: 20.0 }, h: .Fixed { pt: 20.0 }, style: chip_l })
+                            v.text("nm", "${sw_l.name} (${sw_l.hex})", body_st)
+                            v.space()
+                        }
+                        if (right_i < n) {
+                            let sw_r = s.color_palette[right_i]
+                            let col_r = pc_kit.parse_hex_color(sw_r.hex, pc_kit.primary())
+                            let cell_r = v.style(ui.Style {
+                                bg: .Some(pc_kit.subtle_bg())
+                                border_w: 1.0
+                                border: .Some(pc_kit.border_subtle())
+                                radius: 8.0
+                                pad: ui.Insets.xy(12.0, 8.0)
+                            })
+                            let chip_r = v.style(ui.Style { bg: .Some(col_r), radius: 4.0 })
+                            v.row("pal_c_${right_i}", ui.Box.row(10.0).with_w(.Fill).with_h(.Hug).with_align(.Center).with_style(cell_r)) { mut v =>
+                                v.rect("sw", ui.Box { w: .Fixed { pt: 20.0 }, h: .Fixed { pt: 20.0 }, style: chip_r })
+                                v.text("nm", "${sw_r.name} (${sw_r.hex})", body_st)
+                                v.space()
+                            }
+                        } else {
+                            v.spacer("pal_pad_${ri}", .Fill, .Fixed { pt: 1.0 })
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn draw_settings_obs(s: DesktopState, mut v: ui.View<DesktopMsg>) {
+    let dot = if (s.obs_connected) { pc_kit.success() } else { pc_kit.muted() }
+    let bg = if (s.obs_connected) { pc_kit.success_bg() } else { pc_kit.subtle_bg() }
+    let bd = if (s.obs_connected) { pc_kit.success_border() } else { pc_kit.border() }
+    let muted_st = pc_kit.st_muted(mut v)
+
+    v.col("obs_col", ui.Box.col(16.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+        pc_kit.card(mut v, "obs_card", .Fill, .Hug, 12.0, 18.0) { mut v =>
+            pc_kit.section_header(mut v, "obs_sh", "OBS Studio (WebSocket v5)", "Connect directly to OBS Studio for scenes, sources, audio mixing, streaming, and replay buffer control.") { mut v =>
+                pc_kit.status_pill(mut v, "obs_st", dot, s.obs_status_text, bg, pc_kit.fg(), .Some(bd))
+            }
+            pc_kit.form_row(mut v, "oh_r", "Host", 150.0) { mut v =>
+                pc_kit.text_input(mut v, "oh_i", "127.0.0.1", s.obs_host, .Fixed { pt: 260.0 }, { move text => .SetObsHost { text } })
+            }
+            pc_kit.form_row(mut v, "op_r", "Port", 150.0) { mut v =>
+                pc_kit.text_input(mut v, "op_i", "4455", s.obs_port, .Fixed { pt: 120.0 }, { move text => .SetObsPort { text } })
+            }
+            pc_kit.form_row(mut v, "pw_r", "Password", 150.0) { mut v =>
+                pc_kit.password_input(
+                    mut v,
+                    "pw_i",
+                    "Stored in OS keyring",
+                    s.obs_password,
+                    s.obs_password_revealed,
+                    .Fixed { pt: 300.0 },
+                    { move text => .SetObsPassword { text } },
+                    .ToggleObsPasswordReveal,
+                    .None,
+                )
+            }
+            pc_kit.form_row_desc(mut v, "ar_r", "Auto-Reconnect", "Automatically reconnect with 1s→15s backoff if OBS restarts.") { mut v =>
+                pc_kit.toggle(mut v, "ar_t", "", s.obs_auto_reconnect, .ToggleObsAutoReconnect)
+            }
+            pc_kit.form_row_desc(mut v, "tl_r", "Allow Self-Signed TLS", "Enable only for local wss:// OBS proxies with self-signed certificates.") { mut v =>
+                pc_kit.toggle(mut v, "tl_t", "", s.obs_tls_insecure, .ToggleObsTlsInsecure)
+            }
+            v.row("obs_btns", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                v.text("obs_meta", "${s.obs_scenes.len()} scenes • ${s.obs_input_count} audio inputs discovered", muted_st)
+                v.space()
+                pc_kit.btn(
+                    mut v,
+                    "obs_conn",
+                    if (s.obs_connected) { "Disconnect" } else { "Connect" },
+                    if (s.obs_connected) { .Danger } else { .Primary },
+                    .Some(.Broadcast),
+                    false,
+                    .ObsConnectToggle,
+                )
+            }
+        }
+    }
+}
+
+fn draw_settings_webdeck(s: DesktopState, mut v: ui.View<DesktopMsg>) {
+    let bind_opts = webdeck_bind_options()
+    let mono_st = pc_kit.st_mono(mut v)
+    let muted_st = pc_kit.st_muted(mut v)
+    let title_st = pc_kit.st_title(mut v)
+    let pin_st = v.style(ui.Style { font: pc_kit.font_pin(), color: .Some(pc_kit.fg()) })
+
+    v.col("wd_col", ui.Box.col(10.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+        // Card 1: LAN Touch Deck Server
+        pc_kit.card(mut v, "wd_srv", .Fill, .Hug, 8.0, 14.0) { mut v =>
+            pc_kit.section_header(mut v, "wd_sh", "LAN Touch Deck Server", "Serve a secure touch deck over LAN HTTP/WS (SPAKE2 + Ed25519) to phones, tablets, and Wear OS watches on your LAN.") { mut v =>
+                let dot = if (s.webdeck_running) { pc_kit.success() } else { pc_kit.muted() }
+                let bg = if (s.webdeck_running) { pc_kit.success_bg() } else { pc_kit.subtle_bg() }
+                let bd = if (s.webdeck_running) { pc_kit.success_border() } else { pc_kit.border() }
+                let label = if (s.webdeck_running) { "Live • ${s.webdeck_connected} connected" } else { "Stopped" }
+                pc_kit.status_pill(mut v, "wd_st", dot, label, bg, pc_kit.fg(), .Some(bd))
+            }
+            pc_kit.checkbox(mut v, "wd_en", "Enable LAN Web Touch Deck (auto-starts with PoundControl)", s.webdeck_enabled, .ToggleWebDeckEnabled)
+            v.row("wd_grid", ui.Box.row(14.0).with_w(.Fill).with_h(.Hug).with_align(.End)) { mut v =>
+                v.col("p_col", ui.Box.col(4.0).with_w(.Fixed { pt: 120.0 }).with_h(.Hug)) { mut v =>
+                    v.text("pl", "Port", pc_kit.st_label(mut v))
+                    pc_kit.text_input(mut v, "wd_port", "8443", s.webdeck_port, .Fill, { move text => .SetWebDeckPort { text } })
+                }
+                v.col("b_col", ui.Box.col(4.0).with_w(.Fixed { pt: 220.0 }).with_h(.Hug)) { mut v =>
+                    v.text("bl", "Bind Mode", pc_kit.st_label(mut v))
+                    pc_kit.dropdown(
+                        mut v,
+                        "wd_bind",
+                        bind_opts.view_of(),
+                        s.webdeck_bind_idx,
+                        s.open_dropdown is .WebDeckBindMode,
+                        220.0,
+                        .ToggleDropdown { dd: .WebDeckBindMode },
+                        |idx: u64| -> DesktopMsg { .PickWebDeckBindMode { index: idx } },
+                    )
+                }
+                v.col("i_col", ui.Box.col(4.0).with_w(.Fixed { pt: 230.0 }).with_h(.Hug)) { mut v =>
+                    v.text("il", "LAN Interface", pc_kit.st_label(mut v))
+                    pc_kit.dropdown(
+                        mut v,
+                        "wd_iface",
+                        s.webdeck_ifaces.view_of(),
+                        s.webdeck_iface_idx,
+                        s.open_dropdown is .WebDeckInterface,
+                        230.0,
+                        .ToggleDropdown { dd: .WebDeckInterface },
+                        |idx: u64| -> DesktopMsg { .PickWebDeckInterface { index: idx } },
+                    )
+                }
+                v.space()
+                pc_kit.btn(mut v, "wd_save", "Save & Apply", .Primary, .Some(.Check), false, .WebDeckSaveApply)
+            }
+        }
+
+        // Card 2: Host Identity & Mutual Pairing (SPAKE2 + Live QR Matrix)
+        pc_kit.card(mut v, "wd_pair", .Fill, .Hug, 8.0, 14.0) { mut v =>
+            pc_kit.section_header(mut v, "wp_sh", "Host Identity & Mutual Pairing", "Verify the Host Key fingerprint and scan the QR code or enter the 6-digit PIN from your mobile device.") { mut _v => () }
+            v.row("wp_body", ui.Box.row(18.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                v.col("wp_left", ui.Box.col(7.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+                    pc_kit.form_row(mut v, "fp_r", "Host Key", 90.0) { mut v =>
+                        v.text("fp", s.webdeck_fingerprint, mono_st)
+                    }
+                    pc_kit.form_row(mut v, "du_r", "Deck URL", 90.0) { mut v =>
+                        v.text("du", s.webdeck_access_url, mono_st)
+                        v.space()
+                        pc_kit.btn(mut v, "cp_url", "Copy URL", .Secondary, .Some(.Copy), false, .CopyWebDeckUrl)
+                    }
+                    v.col("pin_box", ui.Box.col(3.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+                        v.text("ph", "ONE-TIME PAIRING PIN (SPAKE2)", muted_st)
+                        v.text("pv", if (s.webdeck_pairing_open) { s.webdeck_pin } else { "Pairing Closed" }, pin_st)
+                        if (s.webdeck_pairing_open) {
+                            v.text("pe", s.webdeck_pin_expires, muted_st)
+                        }
+                    }
+                    v.row("wp_btns", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+                        pc_kit.btn(mut v, "cp_lk", "Copy Pair Link", .Secondary, .Some(.Copy), false, .CopyPairLink)
+                        pc_kit.btn(mut v, "nw_pn", "New PIN & QR", .Secondary, .Some(.Refresh), false, .WebDeckNewPin)
+                        if (s.webdeck_pairing_open) {
+                            pc_kit.btn(mut v, "cl_pn", "Close Pairing", .Danger, .Some(.Close), true, .WebDeckClosePairing)
+                        }
+                    }
+                }
+                // Live ISO/IEC 18004 QR matrix rendered in pure Blood (cached in DesktopState).
+                let qr_frame = v.style(ui.Style {
+                    bg: .Some(pc_kit.fg())
+                    radius: 10.0
+                    pad: ui.Insets.all(10.0)
+                })
+                v.row("qr_box", ui.Box.row(0.0).with_w(.Hug).with_h(.Hug).with_style(qr_frame)) { mut v =>
+                    pc_kit.qr_matrix_view(mut v, "wd_qr", s.webdeck_qr_matrix, 130.0)
+                }
+            }
+            if (!s.webdeck_pending_attempt_id.is_empty()) {
+                let pp_st = v.style(ui.Style {
+                    bg: .Some(pc_kit.card_elevated())
+                    border_w: 1.0
+                    border: .Some(pc_kit.primary())
+                    radius: 8.0
+                    pad: ui.Insets.all(12.0)
+                })
+                v.row("wp_pend", ui.Box.row(12.0).with_w(.Fill).with_h(.Hug).with_align(.Center).with_style(pp_st)) { mut v =>
+                    v.col("pp_info", ui.Box.col(2.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+                        v.text("pp_t", "Confirm Pairing: ${s.webdeck_pending_device}", title_st)
+                        v.text("pp_m", "Verify code ${s.webdeck_pending_sas} matches • Device Key: ${s.webdeck_pending_fp}", muted_st)
+                    }
+                    v.text("pp_sas", s.webdeck_pending_sas, pin_st)
+                    pc_kit.btn(mut v, "pp_ok", "Approve", .Primary, .Some(.Check), false, .WebDeckApprovePair { attempt_id: s.webdeck_pending_attempt_id.clone() })
+                    pc_kit.btn(mut v, "pp_no", "Deny", .Danger, .Some(.Close), true, .WebDeckDenyPair { attempt_id: s.webdeck_pending_attempt_id.clone() })
+                }
+            }
+        }
+
+        // Card 3: Paired Devices & Independent Viewports
+        pc_kit.card(mut v, "wd_devs", .Fill, .Hug, 7.0, 14.0) { mut v =>
+            pc_kit.section_header(mut v, "wdv_sh", "Paired Devices", "Each paired phone, watch, or web client persists its own independent profile, page, and folder viewport.") { mut v =>
+                pc_kit.badge(mut v, "dcnt", "${s.webdeck_devices.len()} paired", pc_kit.card_elevated(), pc_kit.fg_secondary(), .Some(pc_kit.border()), true)
+            }
+            for di in 0..s.webdeck_devices.len() {
+                let dv = s.webdeck_devices[di]
+                let row_st = v.style(ui.Style {
+                    bg: .Some(pc_kit.subtle_bg())
+                    border_w: 1.0
+                    border: .Some(pc_kit.border_subtle())
+                    radius: 8.0
+                    pad: ui.Insets.xy(12.0, 7.0)
+                })
+                v.row("dv_${di}", ui.Box.row(12.0).with_w(.Fill).with_h(.Hug).with_align(.Center).with_style(row_st)) { mut v =>
+                    v.col("dm", ui.Box.col(2.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+                        v.row("dt", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                            v.text("dn", dv.name, title_st)
+                            let (dbg, dfg, dbd): (ui.Color, ui.Color, ui.Color) = if (dv.connected) {
+                                (pc_kit.success_bg(), pc_kit.success(), pc_kit.success_border())
+                            } else {
+                                (pc_kit.card_elevated(), pc_kit.muted(), pc_kit.border())
+                            }
+                            pc_kit.status_pill(mut v, "ds", if (dv.connected) { pc_kit.success() } else { pc_kit.muted() }, if (dv.connected) { "Connected" } else { "Offline" }, dbg, dfg, .Some(dbd))
+                        }
+                        v.text("dk", "Key: ${dv.fingerprint}  •  Last seen ${dv.last_seen}  •  ${dv.viewport_label}", muted_st)
+                    }
+                    pc_kit.badge(mut v, "dp", dv.profile_label, pc_kit.card_elevated(), pc_kit.fg_secondary(), .Some(pc_kit.border()), false)
+                    pc_kit.btn(mut v, "rev_${di}", "Revoke", .Danger, .Some(.Trash), true, .WebDeckRevokeDevice { device_id: dv.id.clone() })
+                }
+            }
+        }
+    }
+}
+
+fn draw_settings_plugins_host(s: DesktopState, mut v: ui.View<DesktopMsg>) {
+    v.col("ph_col", ui.Box.col(16.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+        pc_kit.card(mut v, "wasm_card", .Fill, .Hug, 12.0, 18.0) { mut v =>
+            pc_kit.section_header(mut v, "wm_sh", "WASM & .sdPlugin Host Settings", "Manage allowedHosts network permissions, extra plugin search directories, and Node.js runtime.") { mut v =>
+                pc_kit.btn(mut v, "wm_rel", "Reload All", .Primary, .Some(.Refresh), false, .ReloadPlugins)
+            }
+            pc_kit.form_row(mut v, "ah_r", "Allowed Hosts", 150.0) { mut v =>
+                pc_kit.text_input(mut v, "ah_i", "127.0.0.1:8765, api.twitch.tv", s.wasm_allowed_hosts, .Fill, { move text => .SetWasmAllowedHosts { text } })
+            }
+            pc_kit.form_row(mut v, "ep_r", "Extra Paths", 150.0) { mut v =>
+                pc_kit.text_input(mut v, "ep_i", "Optional folder paths (comma-separated)", s.wasm_extra_paths, .Fill, { move text => .SetWasmExtraPaths { text } })
+            }
+            pc_kit.form_row_desc(mut v, "nd_r", "Node.js Runtime (.sdPlugin)", s.node_label) { mut v =>
+                pc_kit.badge(mut v, "nd_b", if (s.node_ready) { "Ready" } else { "Not Found" }, if (s.node_ready) { pc_kit.success_bg() } else { pc_kit.warning_bg() }, if (s.node_ready) { pc_kit.success() } else { pc_kit.warning() }, .None, true)
+            }
+            pc_kit.form_row_desc(mut v, "pi_r", "Property Inspector (WebView2)", "Embedded Edge WebView2 with feature reduction and automatic browser fallback.") { mut v =>
+                pc_kit.btn(mut v, "pi_test", "Launch PI", .Secondary, .Some(.ExternalLink), false, .OpenActionPI)
+            }
+        }
+    }
+}
+
+fn draw_plugin_config_field(
+    s: DesktopState,
+    plugin_uuid: str,
+    f: PluginConfigFieldVM,
+    fi: u64,
+    mut v: ui.View<DesktopMsg>,
+) {
+    let lbl_st = pc_kit.st_label(mut v)
+    let help_st = pc_kit.st_muted(mut v)
+    let title_st = pc_kit.st_title(mut v)
+    let body_st = pc_kit.st_secondary(mut v)
+    let link_st = v.style(ui.Style {
+        font: pc_kit.font_body()
+        color: .Some(pc_kit.primary())
+    })
+    let fkey = f.key.clone()
+    let puid = plugin_uuid.clone()
+
+    match (f.field_type) {
+        .Info => {
+            let callout_st = v.style(ui.Style {
+                bg: .Some(pc_kit.info_bg())
+                border_w: 1.0
+                border: .Some(pc_kit.info_border())
+                radius: 8.0
+                pad: ui.Insets.xy(14.0, 11.0)
+            })
+            let accent_bar = v.style(ui.Style { bg: .Some(pc_kit.primary()), radius: 2.0 })
+            v.row("pf_${fi}", ui.Box.row(12.0).with_w(.Fill).with_h(.Hug).with_align(.Center).with_style(callout_st)) { mut v =>
+                v.rect("bar", ui.Box { w: .Fixed { pt: 3.0 }, h: .Fixed { pt: 32.0 }, style: accent_bar })
+                v.col("txt", ui.Box.col(3.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+                    if (!f.label.is_empty()) {
+                        v.text("lb", f.label, title_st)
+                    }
+                    if (!f.value.is_empty()) {
+                        v.text("val", f.value, body_st)
+                    }
+                }
+            }
+        }
+        .Bool => {
+            v.col("pf_${fi}", ui.Box.col(3.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+                pc_kit.checkbox(
+                    mut v,
+                    "ck_${fi}",
+                    f.label,
+                    f.value == "true",
+                    .TogglePluginFieldBool { plugin_uuid: puid.clone(), key: fkey.clone() },
+                )
+                if (!f.help.is_empty()) {
+                    v.text("hp", f.help, help_st)
+                }
+            }
+        }
+        .Password => {
+            let ph = if (f.has_saved_secret) {
+                "•••••••• (saved in OS keyring — enter to replace)"
+            } else if (!f.placeholder.is_empty()) {
+                f.placeholder.clone()
+            } else {
+                "Enter secret value"
+            }
+            v.col("pf_${fi}", ui.Box.col(5.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+                v.text("lb", f.label, lbl_st)
+                let p_u2 = puid.clone()
+                let f_k2 = fkey.clone()
+                pc_kit.password_input(
+                    mut v,
+                    "pw_${fi}",
+                    ph,
+                    f.value,
+                    f.revealed,
+                    .Fill,
+                    { move text => .SetPluginFieldValue { plugin_uuid: p_u2.clone(), key: f_k2.clone(), text } },
+                    .TogglePluginFieldReveal { plugin_uuid: puid.clone(), key: fkey.clone() },
+                    .None,
+                )
+                if (f.has_saved_secret) {
+                    pc_kit.checkbox(
+                        mut v,
+                        "clr_${fi}",
+                        "Clear saved ${f.label}",
+                        f.clear_secret,
+                        .TogglePluginFieldClearSecret { plugin_uuid: puid.clone(), key: fkey.clone() },
+                    )
+                }
+                if (!f.help.is_empty()) {
+                    v.text("hp", f.help, help_st)
+                }
+            }
+        }
+        .Multiline => {
+            v.col("pf_${fi}", ui.Box.col(5.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+                v.text("lb", f.label, lbl_st)
+                let p_u2 = puid.clone()
+                let f_k2 = fkey.clone()
+                pc_kit.multiline_input(
+                    mut v,
+                    "ml_${fi}",
+                    f.placeholder,
+                    f.value,
+                    .Fill,
+                    72.0,
+                    { move text => .SetPluginFieldValue { plugin_uuid: p_u2.clone(), key: f_k2.clone(), text } },
+                )
+                if (!f.help.is_empty()) {
+                    v.text("hp", f.help, help_st)
+                }
+            }
+        }
+        .Select => {
+            let dd_key = "${plugin_uuid}:${f.key}"
+            let labels: Vec<str> = []
+            let sel_idx: u64 = 0u64
+            for oi in 0..f.options.len() {
+                labels.push(f.options[oi].label.clone())
+                if (f.options[oi].value == f.value) {
+                    sel_idx = oi
+                }
+            }
+            v.col("pf_${fi}", ui.Box.col(5.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+                v.text("lb", f.label, lbl_st)
+                if (labels.is_empty()) {
+                    let p_u2 = puid.clone()
+                    let f_k2 = fkey.clone()
+                    pc_kit.text_input(
+                        mut v,
+                        "stx_${fi}",
+                        f.placeholder,
+                        f.value,
+                        .Fill,
+                        { move text => .SetPluginFieldValue { plugin_uuid: p_u2.clone(), key: f_k2.clone(), text } },
+                    )
+                } else {
+                    let opt_vals: Vec<str> = []
+                    for oi in 0..f.options.len() {
+                        opt_vals.push(f.options[oi].value.clone())
+                    }
+                    let p_u2 = puid.clone()
+                    let f_k2 = fkey.clone()
+                    pc_kit.dropdown(
+                        mut v,
+                        "dd_${fi}",
+                        labels.view_of(),
+                        sel_idx,
+                        s.open_plugin_select_key == dd_key,
+                        360.0,
+                        .TogglePluginFieldDropdown { key: dd_key },
+                        |idx: u64| -> DesktopMsg {
+                            let val = if (idx < opt_vals.len()) { opt_vals[idx].clone() } else { "" }
+                            .PickPluginFieldOption { plugin_uuid: p_u2.clone(), key: f_k2.clone(), value: val }
+                        },
+                    )
+                }
+                if (!f.help.is_empty()) {
+                    v.text("hp", f.help, help_st)
+                }
+            }
+        }
+        .DynamicSelect => {
+            let dd_key = "${plugin_uuid}:${f.key}"
+            let labels: Vec<str> = []
+            let sel_idx: u64 = 0u64
+            for oi in 0..f.options.len() {
+                labels.push(f.options[oi].label.clone())
+                if (f.options[oi].value == f.value) {
+                    sel_idx = oi
+                }
+            }
+            v.col("pf_${fi}", ui.Box.col(5.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+                v.text("lb", f.label, lbl_st)
+                if (labels.is_empty()) {
+                    let p_u2 = puid.clone()
+                    let f_k2 = fkey.clone()
+                    pc_kit.text_input(
+                        mut v,
+                        "dstx_${fi}",
+                        f.placeholder,
+                        f.value,
+                        .Fill,
+                        { move text => .SetPluginFieldValue { plugin_uuid: p_u2.clone(), key: f_k2.clone(), text } },
+                    )
+                } else {
+                    let opt_vals: Vec<str> = []
+                    for oi in 0..f.options.len() {
+                        opt_vals.push(f.options[oi].value.clone())
+                    }
+                    let p_u2 = puid.clone()
+                    let f_k2 = fkey.clone()
+                    pc_kit.dropdown(
+                        mut v,
+                        "ddd_${fi}",
+                        labels.view_of(),
+                        sel_idx,
+                        s.open_plugin_select_key == dd_key,
+                        360.0,
+                        .TogglePluginFieldDropdown { key: dd_key },
+                        |idx: u64| -> DesktopMsg {
+                            let val = if (idx < opt_vals.len()) { opt_vals[idx].clone() } else { "" }
+                            .PickPluginFieldOption { plugin_uuid: p_u2.clone(), key: f_k2.clone(), value: val }
+                        },
+                    )
+                }
+                if (!f.help.is_empty()) {
+                    v.text("hp", f.help, help_st)
+                }
+            }
+        }
+        .Button => {
+            v.col("pf_${fi}", ui.Box.col(5.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+                v.row("br_${fi}", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                    pc_kit.btn(
+                        mut v,
+                        "btn_${fi}",
+                        f.label,
+                        .Secondary,
+                        .None,
+                        false,
+                        .InvokePluginConfigButton { plugin_uuid: puid.clone(), action_key: fkey.clone() },
+                    )
+                    v.space()
+                }
+                if (!f.help.is_empty()) {
+                    v.text("hp", f.help, help_st)
+                }
+            }
+        }
+        .Link => {
+            let url = if (!f.value.trim().is_empty()) { f.value.clone() } else { f.default_value.clone() }
+            let row_st = v.style(ui.Style {
+                hover_bg: .Some(pc_kit.primary().with_alpha(0.08))
+                radius: 4.0
+                pad: ui.Insets.xy(2.0, 2.0)
+            })
+            v.col("pf_${fi}", ui.Box.col(4.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+                v.row("lk_${fi}", ui.Box.row(6.0).with_w(.Hug).with_h(.Hug).with_align(.Center).with_style(row_st)) { mut v =>
+                    v.on_click(.OpenPluginConfigLink { url: url.clone() })
+                    v.text("lkt", f.label, link_st)
+                    pc_kit.draw_icon(mut v, "lki", .ExternalLink, 12.0, pc_kit.primary())
+                }
+                if (!f.help.is_empty()) {
+                    v.text("hp", f.help, help_st)
+                }
+            }
+        }
+        _ => {
+            v.col("pf_${fi}", ui.Box.col(5.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+                v.text("lb", f.label, lbl_st)
+                let p_u2 = puid.clone()
+                let f_k2 = fkey.clone()
+                pc_kit.text_input(
+                    mut v,
+                    "tx_${fi}",
+                    f.placeholder,
+                    f.value,
+                    .Fill,
+                    { move text => .SetPluginFieldValue { plugin_uuid: p_u2.clone(), key: f_k2.clone(), text } },
+                )
+                if (!f.help.is_empty()) {
+                    v.text("hp", f.help, help_st)
+                }
+            }
+        }
+    }
+}
+
+fn draw_settings_plugin_config(s: DesktopState, mut v: ui.View<DesktopMsg>) {
+    let muted_st = pc_kit.st_muted(mut v)
+    let desc_st = pc_kit.st_secondary(mut v)
+    let mono_st = pc_kit.st_mono(mut v)
+    let title_st = pc_kit.st_title(mut v)
+
+    if (s.plugin_configs.is_empty()) {
+        pc_kit.card(mut v, "pc_empty_card", .Fill, .Hug, 10.0, 18.0) { mut v =>
+            v.text("pc_empty", "No enabled plugins expose global configuration settings.", muted_st)
+            v.text("pc_empty_h", "OBS Studio settings are managed in the OBS Studio tab.", desc_st)
+        }
+        return
+    }
+
+    let sel_idx: u64 = 0u64
+    for i in 0..s.plugin_configs.len() {
+        if (s.plugin_configs[i].uuid == s.selected_plugin_cfg_uuid) {
+            sel_idx = i
+            break
+        }
+    }
+    let sel = s.plugin_configs[sel_idx]
+
+    v.row("pc_split", ui.Box.row(14.0).with_w(.Fill).with_h(.Hug).with_align(.Start)) { mut v =>
+        // Left master rail (240pt)
+        pc_kit.card(mut v, "pc_rail", .Fixed { pt: 240.0 }, .Hug, 5.0, 10.0) { mut v =>
+            for i in 0..s.plugin_configs.len() {
+                let pc = s.plugin_configs[i]
+                let is_sel = i == sel_idx
+                let row_st = v.style(ui.Style {
+                    bg: .Some(if (is_sel) { pc_kit.primary_tint() } else { ui.Color.clear() })
+                    hover_bg: .Some(if (is_sel) { pc_kit.primary_tint() } else { pc_kit.btn_hover() })
+                    border_w: if (is_sel) { 1.0 } else { 0.0 }
+                    border: .Some(pc_kit.deep_sky())
+                    radius: 7.0
+                    pad: ui.Insets.xy(10.0, 8.0)
+                })
+                let nm_st = v.style(ui.Style {
+                    font: ui.Font.sized(12.5, if (is_sel) { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM })
+                    color: .Some(if (is_sel) { pc_kit.primary() } else { pc_kit.fg() })
+                })
+                v.row("pcr_${i}", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center).with_style(row_st)) { mut v =>
+                    v.on_click(.SelectPluginConfigByUuid { plugin_uuid: pc.uuid.clone() })
+                    let ic_tex = s.icon_textures.lookup(pc.icon_uri) ?? ui.ImageId.none()
+                    if (!ic_tex.is_none()) {
+                        v.image("ic_${i}", ui.Size { w: 18.0, h: 18.0 }, ic_tex)
+                    } else {
+                        pc_kit.draw_icon(mut v, "icf_${i}", .Plugins, 15.0, if (is_sel) { pc_kit.primary() } else { pc_kit.fg_secondary() })
+                    }
+                    v.text("nm", pc.name, nm_st)
+                    v.space()
+                    if (pc.dirty) {
+                        let dot_st = v.style(ui.Style { bg: .Some(pc_kit.primary()), corners: .Circle })
+                        v.rect("dt", ui.Box { w: .Fixed { pt: 6.0 }, h: .Fixed { pt: 6.0 }, style: dot_st })
+                    }
+                }
+            }
+        }
+
+        // Right detail pane
+        v.col("pc_detail", ui.Box.col(12.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+            // Header card
+            pc_kit.card(mut v, "pc_hdr", .Fill, .Hug, 6.0, 16.0) { mut v =>
+                v.row("ph_top", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                    let ver_txt = if (sel.version.is_empty()) { sel.name.clone() } else { "${sel.name} v${sel.version}" }
+                    v.text("ph_nm", ver_txt, title_st)
+                    let (kbg, kfg, kbd): (ui.Color, ui.Color, ui.Color) = if (sel.kind_label == "WASM") {
+                        (pc_kit.primary_tint(), pc_kit.primary(), pc_kit.deep_sky())
+                    } else if (sel.kind_label == ".sdPlugin") {
+                        (pc_kit.warning_bg(), pc_kit.warning(), pc_kit.warning_border())
+                    } else {
+                        (pc_kit.card_elevated(), pc_kit.fg_secondary(), pc_kit.border())
+                    }
+                    pc_kit.badge(mut v, "pk", sel.kind_label, kbg, kfg, .Some(kbd), false)
+                    v.space()
+                }
+                let by_txt = if (sel.author.is_empty()) { sel.uuid.clone() } else { "${sel.uuid} • by ${sel.author}" }
+                v.text("ph_id", by_txt, mono_st)
+                if (!sel.description.is_empty()) {
+                    v.text("ph_ds", sel.description, desc_st)
+                }
+            }
+
+            // Declarative form card
+            pc_kit.card(mut v, "pc_form", .Fill, .Hug, 12.0, 16.0) { mut v =>
+                v.text("sec_hdr", "General", title_st)
+                for fi in 0..sel.fields.len() {
+                    let f = sel.fields[fi]
+                    draw_plugin_config_field(s, sel.uuid, f, fi, mut v)
+                }
+                pc_kit.divider(mut v, "pf_div")
+                v.row("pf_actions", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                    if (sel.dirty) {
+                        pc_kit.badge(mut v, "drt", "Unsaved changes", pc_kit.warning_bg(), pc_kit.warning(), .Some(pc_kit.warning_border()), false)
+                    }
+                    v.space()
+                    pc_kit.btn(mut v, "pc_rst", "Reset Defaults", .Secondary, .Some(.Refresh), false, .ResetPluginConfigDefaults { plugin_uuid: sel.uuid.clone() })
+                    pc_kit.btn(mut v, "pc_sav", "Save", .Primary, .Some(.Check), false, .SavePluginConfig { plugin_uuid: sel.uuid.clone() })
+                }
+            }
+        }
+    }
+}
+
+fn draw_settings_icon_packs(s: DesktopState, mut v: ui.View<DesktopMsg>) {
+    let title_st = pc_kit.st_title(mut v)
+    let muted_st = pc_kit.st_muted(mut v)
+    let desc_st = pc_kit.st_secondary(mut v)
+    let q = std.text.ascii_lower_str(s.icon_packs_query.trim())
+
+    v.col("ip_col", ui.Box.col(16.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+        pc_kit.card(mut v, "ip_card", .Fill, .Hug, 12.0, 18.0) { mut v =>
+            pc_kit.section_header(mut v, "ip_sh", "Icon Packs Manager", "Manage installed SVG/PNG icon packs or create a custom local pack.") { mut v =>
+                pc_kit.btn(mut v, "ip_new", "Create Pack", .Primary, .Some(.Plus), false, .OpenModal { modal: .CreateIconPack })
+                pc_kit.btn(mut v, "ip_rel", "Reload", .Secondary, .Some(.Refresh), false, .ReloadIconPacks)
+            }
+            pc_kit.search_input(mut v, "ip_srch", "Filter installed icon packs...", s.icon_packs_query, .Fill, { move text => .SetIconPacksQuery { text } }, .None)
+
+            for i in 0..s.icon_packs.len() {
+                let pk = s.icon_packs[i]
+                if (!q.is_empty() && !std.text.ascii_lower_str(pk.name).contains(q) && !std.text.ascii_lower_str(pk.author).contains(q)) {
+                    continue
+                }
+                let row_st = v.style(ui.Style {
+                    bg: .Some(pc_kit.subtle_bg())
+                    border_w: 1.0
+                    border: .Some(pc_kit.border_subtle())
+                    radius: 8.0
+                    pad: ui.Insets.xy(14.0, 11.0)
+                })
+                v.row("ip_${i}", ui.Box.row(12.0).with_w(.Fill).with_h(.Hug).with_align(.Center).with_style(row_st)) { mut v =>
+                    pc_kit.draw_icon(mut v, "pic", .Palette, 22.0, pc_kit.primary())
+                    v.col("meta", ui.Box.col(2.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+                        v.row("top", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                            v.text("nm", "${pk.name}  v${pk.version}", title_st)
+                            pc_kit.badge(mut v, "cnt", "${pk.icon_count} icons", pc_kit.card_elevated(), pc_kit.fg_secondary(), .Some(pc_kit.border()), false)
+                            if (pk.verified) {
+                                pc_kit.badge(mut v, "vf", "Ed25519 Verified", pc_kit.success_bg(), pc_kit.success(), .Some(pc_kit.success_border()), false)
+                            }
+                        }
+                        v.text("ds", pk.description, desc_st)
+                        v.text("mt", "ID: ${pk.id}  •  Author: ${pk.author}  •  License: ${pk.license}", muted_st)
+                    }
+                    pc_kit.btn(mut v, "use_${i}", "Browse Icons", .Secondary, .Some(.Image), false, .OpenModal { modal: .IconPicker })
+                }
+            }
+        }
+    }
+}
+
+pub fn draw_settings_view(s: DesktopState, mut v: ui.View<DesktopMsg>) {
+    let body_st = v.style(ui.Style {
+        bg: .Some(pc_kit.bg())
+        pad: ui.Insets.all(14.0)
+    })
+    v.col("settings_root", ui.Box.fill()) { mut v =>
+        draw_settings_subtabs(s, mut v)
+        v.scroll("set_sc", ui.Box.col(0.0).with_w(.Fill).with_h(.Fill).with_style(body_st)) { mut v =>
+            match (s.settings_tab) {
+                .General => draw_settings_general(s, mut v)
+                .Obs => draw_settings_obs(s, mut v)
+                .WebDeck => draw_settings_webdeck(s, mut v)
+                .Plugins => draw_settings_plugins_host(s, mut v)
+                .PluginConfig => draw_settings_plugin_config(s, mut v)
+                .IconPacks => draw_settings_icon_packs(s, mut v)
+            }
+        }
+    }
+}

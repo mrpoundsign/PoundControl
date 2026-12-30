@@ -1,0 +1,211 @@
+namespace pc_webdeck
+
+// Static PWA asset resolver with strict allowlist, path-traversal guard,
+// MIME Content-Type headers, and Obsidian-hardened HTTP security headers.
+//
+// Primary asset directory: `blood/pc-webdeck/static/` (copied verbatim from
+// `internal/webdeck/static/` without modifying Go originals).
+
+/// Strict HTML Content-Security-Policy matching Go `internal/webdeck/server.go`.
+pub const HTML_CSP_HEADER: str = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self' ws: wss:; manifest-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
+
+/// Sandbox CSP for served SVG assets.
+pub const SVG_CSP_HEADER: str = "default-src 'none'; style-src 'unsafe-inline'; sandbox"
+
+/// HTTP header key/value pair.
+@derive(std.Eq, std.Show)
+pub struct HttpHeader {
+    pub name: str,
+    pub value: str,
+}
+
+/// Loaded static asset payload with its exact HTTP Content-Type and Cache-Control.
+@derive(std.Eq)
+pub struct StaticAsset {
+    pub name: str,
+    pub content_type: str,
+    pub cache_control: str,
+    pub is_html: bool,
+    pub body: Vec<u8>,
+}
+
+/// Error returned when resolving a static asset path.
+@derive(std.Eq, std.Show)
+pub enum AssetError {
+    ForbiddenPath { path: str },
+    NotFound { path: str },
+    IoFailed { detail: str },
+}
+
+/// Return standard security headers attached to every HTTP response.
+pub fn security_headers(is_html: bool) -> Vec<HttpHeader> {
+    let out: Vec<HttpHeader> = [
+        HttpHeader { name: "X-Content-Type-Options", value: "nosniff" },
+        HttpHeader { name: "X-Frame-Options", value: "DENY" },
+        HttpHeader { name: "Referrer-Policy", value: "no-referrer" },
+        HttpHeader { name: "Cross-Origin-Resource-Policy", value: "same-origin" },
+        HttpHeader { name: "Permissions-Policy", value: "camera=(), geolocation=(), microphone=()" },
+    ]
+    if (is_html) {
+        out.push(HttpHeader { name: "Content-Security-Policy", value: HTML_CSP_HEADER })
+    }
+    out
+}
+
+/// Return the MIME Content-Type for a known PWA asset filename.
+pub fn mime_type_for_asset(filename: str) -> str {
+    let lower = ascii_lower(filename.trim())
+    if (lower.ends_with(".html")) {
+        return "text/html; charset=utf-8"
+    }
+    if (lower.ends_with(".css")) {
+        return "text/css; charset=utf-8"
+    }
+    if (lower.ends_with(".js")) {
+        return "application/javascript; charset=utf-8"
+    }
+    if (lower.ends_with(".webmanifest")) {
+        return "application/manifest+json; charset=utf-8"
+    }
+    if (lower.ends_with(".png")) {
+        return "image/png"
+    }
+    if (lower.ends_with(".svg")) {
+        return "image/svg+xml"
+    }
+    if (lower.ends_with(".json")) {
+        return "application/json; charset=utf-8"
+    }
+    "application/octet-stream"
+}
+
+/// Validate a request path and map it to an allowlisted static asset filename.
+/// Rejects path traversal (`..`, backslashes, NUL bytes, encoded traversal, unknown files).
+pub fn resolve_static_asset_name(request_path: str) -> str fails { AssetError } {
+    // Strip query string if present.
+    let raw_path = match cut_once(request_path, "?") {
+        .Some((p, _)) => p,
+        .None => request_path.clone(),
+    }
+    if (raw_path.contains("\0") || raw_path.contains("\\")) {
+        fail .ForbiddenPath { path: request_path.clone() }
+    }
+    let decoded = url_unescape(raw_path, false)
+    if (decoded.contains("\0") || decoded.contains("\\") || decoded.contains("..")) {
+        fail .ForbiddenPath { path: request_path.clone() }
+    }
+    let lower = ascii_lower(decoded)
+    if (lower.contains("/../") || lower.ends_with("/..") || lower.starts_with("../")) {
+        fail .ForbiddenPath { path: request_path.clone() }
+    }
+
+    match decoded {
+        "/" => "index.html",
+        "/index.html" => "index.html",
+        "/styles.css" => "styles.css",
+        "/crypto.js" => "crypto.js",
+        "/app.js" => "app.js",
+        "/manifest.webmanifest" => "manifest.webmanifest",
+        "/icon.png" => "icon.png",
+        _ => fail .NotFound { path: request_path.clone() },
+    }
+}
+
+/// Static asset store rooted at `static_dir` with optional in-memory override map
+/// for tests or embedded builds.
+pub struct StaticAssetStore {
+    pub static_dir: str,
+    pub overrides: Map<str, Vec<u8>>,
+    pub icon_png: Option<Vec<u8>>,
+}
+
+/// Create a StaticAssetStore backed by a filesystem directory (e.g. `"blood/pc-webdeck/static"`).
+pub fn new_static_asset_store(static_dir: str) -> StaticAssetStore {
+    StaticAssetStore {
+        static_dir: static_dir.trim(),
+        overrides: Map.new(),
+        icon_png: .None,
+    }
+}
+
+/// Register or override an asset payload in memory (by filename such as `"index.html"`).
+pub fn StaticAssetStore.set_override(mut store: StaticAssetStore, name: str, move body: Vec<u8>) {
+    store.overrides.insert(name.clone(), move body)
+}
+
+/// Set the PNG bytes served for `GET /icon.png`.
+pub fn StaticAssetStore.set_icon_png(mut store: StaticAssetStore, move body: Vec<u8>) {
+    store.icon_png = .Some(move body)
+}
+
+/// Load a static PWA asset by HTTP request path, enforcing traversal checks and allowlist.
+pub fn StaticAssetStore.load(store: StaticAssetStore, request_path: str) -> StaticAsset needs { std.sys.Fs } fails { AssetError } {
+    let name = resolve_static_asset_name(request_path)?
+    let is_html = name == "index.html"
+    let content_type = mime_type_for_asset(name)
+    let cache_control = if (is_html) {
+        "no-store"
+    } else if (name == "icon.png") {
+        "public, max-age=3600"
+    } else {
+        "no-cache"
+    }
+
+    if (name == "icon.png") {
+        if store.icon_png is .Some(icon_bytes) {
+            return StaticAsset {
+                name,
+                content_type,
+                cache_control,
+                is_html: false,
+                body: icon_bytes.clone(),
+            }
+        }
+    }
+
+    if store.overrides.get_view(name) is .Some(ov) {
+        return StaticAsset {
+            name,
+            content_type,
+            cache_control,
+            is_html,
+            body: ov.to_owned(),
+        }
+    }
+
+    if (!store.static_dir.is_empty()) {
+        let full_path = std.path.join_in(std.path.host_flavor(), store.static_dir, name)
+        let disk_opt: Option<Vec<u8>> = try {
+            .Some(std.sys.Fs.read(full_path)?)
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                if (kind == .NotFound) {
+                    .None
+                } else {
+                    fail .IoFailed { detail: "read static asset '$name': $kind" }
+                }
+            },
+        }
+        if disk_opt is .Some(bytes) {
+            return StaticAsset {
+                name,
+                content_type,
+                cache_control,
+                is_html,
+                body: bytes,
+            }
+        }
+    }
+
+    if embedded_static_asset_bytes(name) is .Some(emb_bytes) {
+        return StaticAsset {
+            name,
+            content_type,
+            cache_control,
+            is_html,
+            body: emb_bytes,
+        }
+    }
+
+    fail .NotFound { path: request_path.clone() }
+}

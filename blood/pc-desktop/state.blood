@@ -1,0 +1,1792 @@
+namespace pc_desktop
+
+// Desktop Studio state model, pure view models, navigation enums, message enum,
+// pure reducer, and deterministic docshots_fixture() matching PoundControl Go screenshots.
+
+@derive(Copy, Eq, Show)
+pub enum PrimaryTab {
+    Control
+    Plugins
+    Settings
+}
+
+@derive(Copy, Eq, Show)
+pub enum SettingsTab {
+    General
+    Obs
+    WebDeck
+    Plugins
+    PluginConfig
+    IconPacks
+}
+
+@derive(Copy, Eq, Show)
+pub enum ModalKind {
+    None
+    MultiAction
+    CuratedPlugins
+    IconPicker
+    CreateIconPack
+    HotkeyCapture
+    Logs
+    Update
+    NewProfile
+    GridSize
+}
+
+@derive(Copy, Eq, Show)
+pub enum OpenDropdown {
+    None
+    Profile
+    GridSize
+    SceneSelect
+    TargetOutput
+    WebDeckBindMode
+    WebDeckInterface
+    AudioDevice
+    IconPickerPack
+    IconPickerTint
+    LogLevel
+}
+
+@derive(Copy, Eq, Show)
+pub enum SelectionTarget {
+    Keypad { row: i64, col: i64 }
+    Dial { index: i64 }
+}
+
+@derive(Eq, Show)
+pub enum PendingCmd {
+    None
+    SaveConfig
+    Undo
+    Redo
+    SelectProfile { index: u64 }
+    CreateProfile { name: str }
+    ResizeGrid { cols: i64, rows: i64 }
+    PrevPage
+    NextPage
+    GoPage { index: u64 }
+    AddPage
+    BackFolder
+    TriggerSlot { row: i64, col: i64 }
+    ClearSlot { row: i64, col: i64 }
+    RotateDial { index: i64, ticks: i64 }
+    PushDial { index: i64 }
+    AssignAction { action_uuid: str }
+    SaveInspector
+    TogglePlugin { uuid: str, enabled: bool }
+    ReloadPlugins
+    OpenActionPI { plugin_uuid: str, action_uuid: str }
+    ObsConnect
+    ObsDisconnect
+    WebDeckSaveApply
+    WebDeckNewPin
+    WebDeckClosePairing
+    WebDeckApprovePair { attempt_id: str }
+    WebDeckDenyPair { attempt_id: str }
+    WebDeckRevokeDevice { device_id: str }
+    ReloadIconPacks
+    CheckUpdates
+    CopyText { text: str }
+    ClearLogs
+    SaveDesktopPrefs
+    SavePluginConfig { plugin_uuid: str }
+    ResetPluginConfigDefaults { plugin_uuid: str }
+    InvokePluginConfigButton { plugin_uuid: str, action_key: str }
+    OpenUrl { url: str }
+    TogglePopoutWindow
+    Quit
+}
+
+pub struct SlotCardVM {
+    pub row: i64
+    pub col: i64
+    pub title: str
+    pub subtitle: str
+    pub hotkey: str
+    pub badge_text: str
+    pub accent_hex: str
+    pub bg_hex: str
+    pub icon: Option<pc_kit.IconKind>
+    pub action_uuid: str
+    pub plugin_uuid: str
+    pub plugin_name: str
+    pub action_name: str
+    pub action_desc: str
+    pub target_output: str
+    pub scene_name: str
+    pub assigned: bool
+    pub active: bool
+    pub full_bleed_art: bool
+    pub is_sdplugin: bool
+    pub is_multi_action: bool
+    pub is_folder: bool
+    pub icon_uri: str
+    pub override_live_icon: bool
+    pub settings_summary: str
+}
+
+pub struct DialCardVM {
+    pub index: i64
+    pub title: str
+    pub feedback_label: str
+    pub feedback_sublabel: str
+    pub push_label: str
+    pub value_norm: f32
+    pub accent_hex: str
+    pub action_uuid: str
+    pub plugin_name: str
+    pub muted: bool
+}
+
+pub struct CatalogActionVM {
+    pub uuid: str
+    pub plugin_uuid: str
+    pub name: str
+    pub tooltip: str
+    pub icon: Option<pc_kit.IconKind>
+    pub icon_uri: str = ""
+    pub hidden: bool
+}
+
+pub struct CatalogGroupVM {
+    pub plugin_uuid: str
+    pub name: str
+    pub provider_kind: str
+    pub icon: pc_kit.IconKind
+    pub icon_uri: str = ""
+    pub has_settings: bool
+    pub expanded: bool
+    pub actions: Vec<CatalogActionVM>
+}
+
+pub struct PluginRowVM {
+    pub uuid: str
+    pub name: str
+    pub kind_label: str
+    pub description: str
+    pub action_count: u64
+    pub enabled: bool
+    pub required: bool
+    pub allowed_hosts: str
+    pub is_sdplugin: bool
+    pub pi_url: str
+    pub status_label: str
+    pub icon_uri: str = ""
+    pub has_settings: bool = false
+}
+
+pub struct PluginConfigFieldVM {
+    pub key: str
+    pub label: str
+    pub field_type: pc_plugin.FieldType
+    pub section: str
+    pub value: str
+    pub default_value: str
+    pub placeholder: str
+    pub help: str
+    pub options: Vec<pc_plugin.SelectOption>
+    pub options_key: str
+    pub has_saved_secret: bool
+    pub revealed: bool
+    pub clear_secret: bool
+    pub required: bool
+}
+
+pub struct PluginConfigVM {
+    pub uuid: str
+    pub name: str
+    pub version: str
+    pub author: str
+    pub description: str
+    pub kind_label: str
+    pub icon_uri: str = ""
+    pub fields: Vec<PluginConfigFieldVM>
+    pub dirty: bool = false
+}
+
+pub struct CuratedPluginVM {
+    pub id: str
+    pub name: str
+    pub author: str
+    pub category: str
+    pub kind_label: str
+    pub description: str
+    pub version: str
+    pub installed_version: str
+    pub allowed_hosts: str
+    pub featured: bool
+    pub verified_ed25519: bool
+    pub installed: bool
+    pub has_update: bool
+    pub icon: pc_kit.IconKind
+    pub accent_hex: str
+}
+
+pub struct MultiActionStepVM {
+    pub id: str
+    pub title: str
+    pub plugin_name: str
+    pub detail: str
+    pub is_delay: bool
+    pub delay_ms: i64
+    pub muted: bool
+    pub icon: pc_kit.IconKind
+    pub accent_hex: str
+}
+
+pub struct DeviceRowVM {
+    pub id: str
+    pub name: str
+    pub fingerprint: str
+    pub connected: bool
+    pub last_seen: str
+    pub profile_label: str
+    pub viewport_label: str
+    pub follow_host: bool
+}
+
+pub struct IconItemVM {
+    pub id: str
+    pub name: str
+    pub pack_name: str
+    pub category: str
+    pub tags: str
+    pub icon: pc_kit.IconKind
+    pub accent_hex: str
+}
+
+pub struct IconPackVM {
+    pub id: str
+    pub name: str
+    pub version: str
+    pub author: str
+    pub license: str
+    pub icon_count: u64
+    pub description: str
+    pub verified: bool
+}
+
+pub struct LogRowVM {
+    pub seq: u64
+    pub timestamp: str
+    pub level: str
+    pub source: str
+    pub message: str
+}
+
+pub struct InspectorFieldVM {
+    pub key: str
+    pub label: str
+    pub field_type: str
+    pub value: str
+    pub help: str
+    pub visible: bool
+}
+
+pub struct DesktopState {
+    // Navigation & Chrome
+    pub version_str: str
+    pub active_tab: PrimaryTab
+    pub settings_tab: SettingsTab
+    pub active_modal: ModalKind
+    pub open_dropdown: OpenDropdown
+    pub popout_mode: bool
+    pub popout_window_open: bool = false
+    pub run_mode: bool
+    pub compact_window: bool
+    pub want_quit: bool
+
+    // Status Pills & Bar
+    pub obs_connected: bool
+    pub obs_version: str
+    pub obs_host: str
+    pub obs_port: str
+    pub obs_password: str
+    pub obs_password_revealed: bool
+    pub obs_auto_reconnect: bool
+    pub obs_tls_insecure: bool
+    pub obs_status_text: str
+    pub obs_scenes: Vec<str>
+    pub obs_input_count: u64
+
+    pub webdeck_running: bool
+    pub webdeck_enabled: bool
+    pub webdeck_port: str
+    pub webdeck_bind_idx: u64
+    pub webdeck_iface_idx: u64
+    pub webdeck_ifaces: Vec<str>
+    pub webdeck_access_url: str
+    pub webdeck_fingerprint: str
+    pub webdeck_pairing_open: bool
+    pub webdeck_pin: str
+    pub webdeck_pin_expires: str
+    pub webdeck_pair_url: str
+    pub webdeck_qr_payload: str = ""
+    pub webdeck_qr_matrix: pc_kit.QrMatrix = pc_kit.QrMatrix.empty()
+    pub webdeck_pending_attempt_id: str
+    pub webdeck_pending_device: str
+    pub webdeck_pending_sas: str
+    pub webdeck_pending_fp: str
+    pub webdeck_connected: u64
+    pub webdeck_devices: Vec<DeviceRowVM>
+
+    pub node_ready: bool
+    pub node_label: str
+    pub status_message: str
+    pub toast_msg: str
+    pub toast_is_err: bool
+
+    // Profiles, Pages, Folders, Grid
+    pub profiles: Vec<str>
+    pub selected_profile_idx: u64
+    pub grid_cols: i64
+    pub grid_rows: i64
+    pub page_names: Vec<str>
+    pub active_page_idx: u64
+    pub folder_path: Vec<str>
+    pub in_folder: bool
+    pub can_undo: bool
+    pub can_redo: bool
+    pub screen_locked: bool
+    pub allow_while_locked: bool
+    pub keep_in_tray_on_close: bool = true
+    pub start_minimized_to_tray: bool = false
+    pub config_path: str
+    pub active_hotkeys_count: u64
+    pub check_updates_startup: bool
+    pub check_plugin_updates_startup: bool = true
+    pub update_available: bool
+    pub update_latest_version: str
+    pub update_notes: str
+    pub color_palette: Vec<pc_deck.ColorSwatch> = []
+
+    // Deck Slots & Rotary Dials
+    pub slots: Vec<SlotCardVM>
+    pub dials: Vec<DialCardVM>
+    pub selection: SelectionTarget
+    pub pressed_slot_key: str
+
+    // Catalog & Inspector
+    pub catalog_query: str
+    pub catalog_groups: Vec<CatalogGroupVM>
+    pub inspector_title: str
+    pub inspector_subtitle: str
+    pub inspector_scene_query: str
+    pub inspector_target_idx: u64
+    pub inspector_icon_uri: str
+    pub inspector_override_icon: bool
+    pub inspector_accent_hex: str
+    pub inspector_hotkey: str
+    pub inspector_fields: Vec<InspectorFieldVM>
+    pub inspector_general_open: bool
+    pub inspector_appearance_open: bool
+
+    // Plugins & Curated
+    pub plugins: Vec<PluginRowVM>
+    pub selected_plugin_cfg_idx: u64
+    pub selected_plugin_cfg_uuid: str = ""
+    pub plugin_configs: Vec<PluginConfigVM> = []
+    pub open_plugin_select_key: str = ""
+    pub curated_query: str
+    pub curated_plugins: Vec<CuratedPluginVM>
+    pub wasm_allowed_hosts: str
+    pub wasm_extra_paths: str
+    pub audio_devices: Vec<str>
+    pub selected_audio_device_idx: u64
+    pub soundboard_master_vol: f32
+    pub apps_default_shell: str
+
+    // Multi-Action Sequence Editor
+    pub multi_title: str
+    pub multi_continue_on_error: bool
+    pub multi_steps: Vec<MultiActionStepVM>
+    pub multi_selected_idx: u64
+
+    // Icon Picker & Create Icon Pack
+    pub icon_query: str
+    pub icon_pack_filter_idx: u64
+    pub icon_tint_idx: u64
+    pub icon_items: Vec<IconItemVM>
+    pub icon_selected_idx: u64
+    pub icon_packs: Vec<IconPackVM>
+    pub icon_packs_query: str
+    pub new_pack_name: str
+    pub new_pack_id: str
+    pub new_pack_author: str
+    pub new_pack_license: str
+    pub new_pack_desc: str
+
+    // Hotkey Capture Modal
+    pub hk_ctrl: bool
+    pub hk_shift: bool
+    pub hk_alt: bool
+    pub hk_win: bool
+    pub hk_key: str
+
+    // Logs Modal
+    pub log_level_idx: u64
+    pub log_query: str
+    pub logs: Vec<LogRowVM>
+
+    // New Profile / Grid Size drafts
+    pub new_profile_name: str
+    pub draft_cols: str
+    pub draft_rows: str
+
+    // Cached GPU textures for custom plugin, catalog, action, and tile icons
+    pub icon_textures: Map<str, ui.ImageId>
+    pub icon_failed: Set<str>
+
+    // Pending side-effect queue consumed by live runtime loop
+    pub pending_cmds: Vec<PendingCmd>
+}
+
+pub enum DesktopMsg {
+    Noop
+    HandleEscape
+    CloseDropdowns
+    Tick
+    QuitApp
+    DismissToast
+    SetPrimaryTab { tab: PrimaryTab }
+    SetSettingsTab { tab: SettingsTab }
+    OpenModal { modal: ModalKind }
+    CloseModal
+    TogglePopoutMode
+    ToggleRunMode
+    Undo
+    Redo
+    SaveConfig
+    ToggleDropdown { dd: OpenDropdown }
+    PickProfile { index: u64 }
+    CreateProfileConfirm
+    SetNewProfileName { text: str }
+    SetDraftCols { text: str }
+    SetDraftRows { text: str }
+    ApplyGridSize
+    PickGridPreset { cols: i64, rows: i64 }
+    PrevPage
+    NextPage
+    SelectPage { index: u64 }
+    AddPage
+    BackFolder
+    SelectSlot { row: i64, col: i64 }
+    SelectDial { index: i64 }
+    DialRotate { index: i64, ticks: i64 }
+    DialPush { index: i64 }
+    SetCatalogQuery { text: str }
+    ClearCatalogQuery
+    ToggleCatalogGroup { index: u64 }
+    OpenPluginSettings { plugin_uuid: str }
+    PickCatalogAction { action_uuid: str }
+    SetInspectorTitle { text: str }
+    SetInspectorSubtitle { text: str }
+    SetInspectorSceneQuery { text: str }
+    PickSceneOption { index: u64 }
+    PickTargetOutput { index: u64 }
+    SetInspectorAccent { text: str }
+    ClearInspectorAccent
+    ToggleInspectorOverrideIcon
+    ToggleInspectorGeneral
+    ToggleInspectorAppearance
+    SaveInspector
+    TriggerSelected
+    ClearSelected
+    OpenActionPI
+    TogglePluginEnabled { index: u64 }
+    ReloadPlugins
+    SelectPluginConfig { index: u64 }
+    SetWasmAllowedHosts { text: str }
+    SetWasmExtraPaths { text: str }
+    PickAudioDevice { index: u64 }
+    SetSoundboardVol { vol: f32 }
+    SetObsHost { text: str }
+    SetObsPort { text: str }
+    SetObsPassword { text: str }
+    ToggleObsPasswordReveal
+    ToggleObsAutoReconnect
+    ToggleObsTlsInsecure
+    ObsConnectToggle
+    ToggleWebDeckEnabled
+    SetWebDeckPort { text: str }
+    PickWebDeckBindMode { index: u64 }
+    PickWebDeckInterface { index: u64 }
+    WebDeckSaveApply
+    WebDeckNewPin
+    WebDeckClosePairing
+    WebDeckApprovePair { attempt_id: str }
+    WebDeckDenyPair { attempt_id: str }
+    WebDeckRevokeDevice { device_id: str }
+    CopyWebDeckUrl
+    CopyPairLink
+    CopyConfigPath
+    ToggleAllowWhileLocked
+    ToggleKeepInTray
+    ToggleStartMinimized
+    ToggleCheckUpdatesStartup
+    ToggleCheckPluginUpdatesStartup
+    SelectPluginConfigByUuid { plugin_uuid: str }
+    SetPluginFieldValue { plugin_uuid: str, key: str, text: str }
+    TogglePluginFieldBool { plugin_uuid: str, key: str }
+    TogglePluginFieldReveal { plugin_uuid: str, key: str }
+    TogglePluginFieldClearSecret { plugin_uuid: str, key: str }
+    TogglePluginFieldDropdown { key: str }
+    PickPluginFieldOption { plugin_uuid: str, key: str, value: str }
+    InvokePluginConfigButton { plugin_uuid: str, action_key: str }
+    OpenPluginConfigLink { url: str }
+    SavePluginConfig { plugin_uuid: str }
+    ResetPluginConfigDefaults { plugin_uuid: str }
+    CheckUpdates
+    SetCuratedQuery { text: str }
+    CuratedAction { index: u64 }
+    ToggleMultiContinue
+    AddMultiWait
+    SelectMultiStep { index: u64 }
+    MoveMultiStepUp { index: u64 }
+    MoveMultiStepDown { index: u64 }
+    ToggleMultiStepMute { index: u64 }
+    DeleteMultiStep { index: u64 }
+    DuplicateMultiStep { index: u64 }
+    SetMultiStepDelay { index: u64, ms: i64 }
+    TestRunMulti
+    SetIconQuery { text: str }
+    PickIconPackFilter { index: u64 }
+    PickIconTint { index: u64 }
+    SelectIconItem { index: u64 }
+    UseSelectedIcon
+    SetIconPacksQuery { text: str }
+    ReloadIconPacks
+    SetNewPackName { text: str }
+    SetNewPackId { text: str }
+    SetNewPackAuthor { text: str }
+    SetNewPackLicense { text: str }
+    SetNewPackDesc { text: str }
+    CreateIconPackConfirm
+    ToggleHkCtrl
+    ToggleHkShift
+    ToggleHkAlt
+    ToggleHkWin
+    SetHkKey { text: str }
+    ApplyHotkey
+    ClearHotkey
+    PickLogLevel { index: u64 }
+    SetLogQuery { text: str }
+    ClearLogs
+}
+
+priv fn format_hotkey_chord(ctrl: bool, shift: bool, alt: bool, win: bool, key: str) -> str {
+    let parts: Vec<str> = []
+    if (ctrl) { parts.push("Ctrl") }
+    if (shift) { parts.push("Shift") }
+    if (alt) { parts.push("Alt") }
+    if (win) { parts.push("Win") }
+    let k = key.trim()
+    if (!k.is_empty()) { parts.push(k) }
+    std.text.join(parts, "+")
+}
+
+pub fn webdeck_bind_options() -> Vec<str> {
+    ["LAN (All Interfaces)", "Localhost Only (127.0.0.1)", "Specific Interface"]
+}
+
+pub fn target_output_options() -> Vec<str> {
+    ["Program (Live)", "Preview (Studio)"]
+}
+
+pub fn icon_tint_options() -> Vec<str> {
+    ["White (#FFFFFF)", "Electric Sky (#38BDF8)", "Original / Brand Color"]
+}
+
+pub fn log_level_options() -> Vec<str> {
+    ["DEBUG", "INFO", "WARN", "ERROR"]
+}
+
+pub fn slot_index_for(slots: [SlotCardVM], row: i64, col: i64) -> Option<u64> {
+    for i in 0..slots.len() {
+        if (slots[i].row == row && slots[i].col == col) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn sync_inspector_from_selection(mut s: DesktopState) {
+    match (s.selection) {
+        .Keypad { row, col } => {
+            if (slot_index_for(s.slots.view_of(), row, col) is .Some(idx)) {
+                let sl = s.slots[idx]
+                s.inspector_title = sl.title.clone()
+                s.inspector_subtitle = sl.subtitle.clone()
+                s.inspector_accent_hex = sl.accent_hex.clone()
+                s.inspector_icon_uri = sl.icon_uri.clone()
+                s.inspector_override_icon = sl.override_live_icon
+                s.inspector_hotkey = sl.hotkey.clone()
+                s.inspector_target_idx = if (sl.target_output == "Preview (Studio)") { 1u64 } else { 0u64 }
+                let fields: Vec<InspectorFieldVM> = []
+                if (!sl.action_uuid.is_empty()) {
+                    if (sl.action_uuid.contains("obs.scene.switch")) {
+                        fields.push(InspectorFieldVM {
+                            key: "sceneName"
+                            label: "Scene Name"
+                            field_type: "dynamicSelect"
+                            value: if (sl.scene_name.is_empty()) { "Gaming" } else { sl.scene_name.clone() }
+                            help: ""
+                            visible: true
+                        })
+                        fields.push(InspectorFieldVM {
+                            key: "targetOutput"
+                            label: "Target Output"
+                            field_type: "select"
+                            value: if (sl.target_output.is_empty()) { "Program (Live)" } else { sl.target_output.clone() }
+                            help: ""
+                            visible: true
+                        })
+                    } else if (sl.action_uuid.contains("obs.audio.volume")) {
+                        fields.push(InspectorFieldVM {
+                            key: "mode"
+                            label: "Mode"
+                            field_type: "select"
+                            value: "Adjust (%)"
+                            help: ""
+                            visible: true
+                        })
+                        fields.push(InspectorFieldVM {
+                            key: "stepPct"
+                            label: "Step (%)"
+                            field_type: "number"
+                            value: "5"
+                            help: "visibleWhen: mode == adjust"
+                            visible: true
+                        })
+                    } else if (sl.action_uuid.contains("soundboard.play")) {
+                        fields.push(InspectorFieldVM {
+                            key: "filePath"
+                            label: "Audio File"
+                            field_type: "text"
+                            value: "sounds/airhorn.wav"
+                            help: "WAV, FLAC, MP3, or Ogg Opus"
+                            visible: true
+                        })
+                        fields.push(InspectorFieldVM {
+                            key: "mode"
+                            label: "Play Mode"
+                            field_type: "select"
+                            value: "Overlap"
+                            help: ""
+                            visible: true
+                        })
+                    } else if (sl.action_uuid.contains("apps.hotkey")) {
+                        fields.push(InspectorFieldVM {
+                            key: "chord"
+                            label: "Key Chord"
+                            field_type: "hotkey"
+                            value: if (sl.hotkey.is_empty()) { "Ctrl+Shift+M" } else { sl.hotkey.clone() }
+                            help: ""
+                            visible: true
+                        })
+                    } else {
+                        fields.push(InspectorFieldVM {
+                            key: "info"
+                            label: "Summary"
+                            field_type: "info"
+                            value: if (sl.settings_summary.is_empty()) { "Ready (no extra config required)" } else { sl.settings_summary.clone() }
+                            help: ""
+                            visible: true
+                        })
+                    }
+                }
+                s.inspector_fields = fields
+            }
+        }
+        .Dial { index } => {
+            for i in 0..s.dials.len() {
+                if (s.dials[i].index == index) {
+                    let dl = s.dials[i]
+                    s.inspector_title = dl.title.clone()
+                    s.inspector_subtitle = dl.feedback_label.clone()
+                    s.inspector_accent_hex = dl.accent_hex.clone()
+                    s.inspector_hotkey = ""
+                    s.inspector_fields = [
+                        InspectorFieldVM {
+                            key: "mode"
+                            label: "Dial Mode"
+                            field_type: "select"
+                            value: "Cubic Volume (0–100%)"
+                            help: "Matches Wear OS & Web Deck curve"
+                            visible: true
+                        }
+                        InspectorFieldVM {
+                            key: "pushAction"
+                            label: "Push Action"
+                            field_type: "select"
+                            value: dl.push_label.clone()
+                            help: ""
+                            visible: true
+                        }
+                    ]
+                    break
+                }
+            }
+        }
+    }
+}
+
+pub fn refresh_webdeck_qr_cache(mut s: DesktopState) {
+    let qr_payload = if (s.webdeck_pair_url.is_empty()) {
+        s.webdeck_access_url.clone()
+    } else {
+        s.webdeck_pair_url.clone()
+    }
+    if (qr_payload != s.webdeck_qr_payload || s.webdeck_qr_matrix.size == 0u64) {
+        s.webdeck_qr_payload = qr_payload.clone()
+        s.webdeck_qr_matrix = pc_kit.encode_qr(qr_payload)
+    }
+}
+
+pub fn set_toast(mut s: DesktopState, msg: str, is_err: bool) {
+    s.toast_msg = msg.clone()
+    s.toast_is_err = is_err
+    s.status_message = msg.clone()
+}
+
+pub fn apply_msg(mut s: DesktopState, move msg: DesktopMsg) {
+    match (move msg) {
+        .Noop => ()
+        .HandleEscape => {
+            if (!(s.open_dropdown is .None) || !s.open_plugin_select_key.is_empty()) {
+                s.open_dropdown = .None
+                s.open_plugin_select_key = ""
+            } else if (!(s.active_modal is .None)) {
+                s.active_modal = .None
+            } else if (s.popout_mode) {
+                s.popout_mode = false
+            }
+        }
+        .CloseDropdowns => {
+            s.open_dropdown = .None
+            s.open_plugin_select_key = ""
+        }
+        .Tick => ()
+        .QuitApp => {
+            s.want_quit = true
+            s.pending_cmds.push(.Quit)
+        }
+        .DismissToast => { s.toast_msg = "" }
+        .SetPrimaryTab { tab } => {
+            s.active_tab = tab
+            s.open_dropdown = .None
+            s.open_plugin_select_key = ""
+        }
+        .SetSettingsTab { tab } => {
+            s.active_tab = .Settings
+            s.settings_tab = tab
+            s.open_dropdown = .None
+            s.open_plugin_select_key = ""
+        }
+        .OpenModal { modal } => {
+            s.active_modal = modal
+            s.open_dropdown = .None
+        }
+        .CloseModal => {
+            s.active_modal = .None
+            s.open_dropdown = .None
+        }
+        .TogglePopoutMode => {
+            if (s.popout_mode) {
+                s.popout_mode = false
+            } else {
+                s.pending_cmds.push(.TogglePopoutWindow)
+            }
+            s.open_dropdown = .None
+        }
+        .ToggleRunMode => {
+            s.run_mode = !s.run_mode
+            set_toast(mut s, if (s.run_mode) { "Run Mode enabled — clicks trigger actions" } else { "Edit Mode enabled" }, false)
+        }
+        .Undo => { s.pending_cmds.push(.Undo) }
+        .Redo => { s.pending_cmds.push(.Redo) }
+        .SaveConfig => {
+            s.pending_cmds.push(.SaveConfig)
+            set_toast(mut s, "Configuration saved", false)
+        }
+        .ToggleDropdown { dd } => {
+            s.open_dropdown = if (s.open_dropdown == dd) { .None } else { dd }
+        }
+        .PickProfile { index } => {
+            s.selected_profile_idx = index
+            s.open_dropdown = .None
+            s.pending_cmds.push(.SelectProfile { index })
+        }
+        .SetNewProfileName { text } => { s.new_profile_name = text }
+        .CreateProfileConfirm => {
+            let nm = s.new_profile_name.trim()
+            if (!nm.is_empty()) {
+                s.profiles.push(nm.clone())
+                s.selected_profile_idx = s.profiles.len() - 1u64
+                s.pending_cmds.push(.CreateProfile { name: nm.clone() })
+                s.new_profile_name = ""
+                s.active_modal = .None
+                set_toast(mut s, "Created profile '$nm'", false)
+            }
+        }
+        .SetDraftCols { text } => { s.draft_cols = text }
+        .SetDraftRows { text } => { s.draft_rows = text }
+        .PickGridPreset { cols, rows } => {
+            s.grid_cols = cols
+            s.grid_rows = rows
+            s.draft_cols = "$cols"
+            s.draft_rows = "$rows"
+            s.active_modal = .None
+            s.open_dropdown = .None
+            s.pending_cmds.push(.ResizeGrid { cols, rows })
+            set_toast(mut s, "Grid resized to ${cols}x${rows}", false)
+        }
+        .ApplyGridSize => {
+            let c = std.num.parse_i64(s.draft_cols.trim()) catch { std.Malformed { .. } => s.grid_cols, std.Overflow { .. } => s.grid_cols }
+            let r = std.num.parse_i64(s.draft_rows.trim()) catch { std.Malformed { .. } => s.grid_rows, std.Overflow { .. } => s.grid_rows }
+            let cc = std.num.clamp<i64>(c, 1, 16)
+            let rr = std.num.clamp<i64>(r, 1, 16)
+            s.grid_cols = cc
+            s.grid_rows = rr
+            s.active_modal = .None
+            s.pending_cmds.push(.ResizeGrid { cols: cc, rows: rr })
+            set_toast(mut s, "Grid resized to ${cc}x${rr}", false)
+        }
+        .PrevPage => {
+            if (s.active_page_idx > 0u64) { s.active_page_idx -= 1u64 }
+            s.pending_cmds.push(.PrevPage)
+        }
+        .NextPage => {
+            if (s.active_page_idx + 1u64 < s.page_names.len()) { s.active_page_idx += 1u64 }
+            s.pending_cmds.push(.NextPage)
+        }
+        .SelectPage { index } => {
+            if (index < s.page_names.len()) {
+                s.active_page_idx = index
+                s.pending_cmds.push(.GoPage { index })
+            }
+        }
+        .AddPage => {
+            let n = s.page_names.len() + 1u64
+            s.page_names.push("Page $n")
+            s.active_page_idx = s.page_names.len() - 1u64
+            s.pending_cmds.push(.AddPage)
+        }
+        .BackFolder => {
+            s.pending_cmds.push(.BackFolder)
+            if (s.folder_path.len() > 0u64) {
+                let popped = s.folder_path.pop() catch { NotFound { .. } => "folder" }
+                s.status_message = "Exited $popped"
+            }
+            s.in_folder = !s.folder_path.is_empty()
+        }
+        .SelectSlot { row, col } => {
+            s.selection = .Keypad { row, col }
+            s.open_dropdown = .None
+            sync_inspector_from_selection(mut s)
+            if (s.run_mode || s.popout_mode) {
+                s.pressed_slot_key = "${row},${col}"
+                s.pending_cmds.push(.TriggerSlot { row, col })
+            }
+        }
+        .SelectDial { index } => {
+            s.selection = .Dial { index }
+            s.open_dropdown = .None
+            sync_inspector_from_selection(mut s)
+        }
+        .DialRotate { index, ticks } => {
+            for i in 0..s.dials.len() {
+                if (s.dials[i].index == index) {
+                    let delta = ticks.to_f32() * 0.05
+                    let next = std.num.clamp<f32>(s.dials[i].value_norm + delta, 0.0, 1.0)
+                    s.dials[i].value_norm = next
+                    let pct = std.f64.round((next * 100.0).to_f64()).to_i64()
+                    s.dials[i].feedback_label = if (s.dials[i].muted) { "Muted" } else { "${pct}%" }
+                    break
+                }
+            }
+            s.pending_cmds.push(.RotateDial { index, ticks })
+        }
+        .DialPush { index } => {
+            for i in 0..s.dials.len() {
+                if (s.dials[i].index == index) {
+                    s.dials[i].muted = !s.dials[i].muted
+                    let pct = std.f64.round((s.dials[i].value_norm * 100.0).to_f64()).to_i64()
+                    s.dials[i].feedback_label = if (s.dials[i].muted) { "Muted" } else { "${pct}%" }
+                    break
+                }
+            }
+            s.pending_cmds.push(.PushDial { index })
+        }
+        .SetCatalogQuery { text } => { s.catalog_query = text }
+        .ClearCatalogQuery => { s.catalog_query = "" }
+        .ToggleCatalogGroup { index } => {
+            if (index < s.catalog_groups.len()) {
+                s.catalog_groups[index].expanded = !s.catalog_groups[index].expanded
+            }
+        }
+        .OpenPluginSettings { plugin_uuid } => {
+            s.active_tab = .Settings
+            s.open_dropdown = .None
+            s.open_plugin_select_key = ""
+            if (plugin_uuid.contains("obs")) {
+                s.settings_tab = .Obs
+            } else {
+                s.settings_tab = .PluginConfig
+                s.selected_plugin_cfg_uuid = plugin_uuid.clone()
+                for i in 0..s.plugins.len() {
+                    if (s.plugins[i].uuid == plugin_uuid) {
+                        s.selected_plugin_cfg_idx = i
+                        break
+                    }
+                }
+            }
+        }
+        .PickCatalogAction { action_uuid } => {
+            s.pending_cmds.push(.AssignAction { action_uuid: action_uuid.clone() })
+            set_toast(mut s, "Assigned action to selected slot", false)
+        }
+        .SetInspectorTitle { text } => { s.inspector_title = text }
+        .SetInspectorSubtitle { text } => { s.inspector_subtitle = text }
+        .SetInspectorSceneQuery { text } => { s.inspector_scene_query = text }
+        .PickSceneOption { index } => {
+            if (index < s.obs_scenes.len() && s.inspector_fields.len() > 0u64) {
+                s.inspector_fields[0u64].value = s.obs_scenes[index].clone()
+            }
+            s.open_dropdown = .None
+        }
+        .PickTargetOutput { index } => {
+            s.inspector_target_idx = index
+            s.open_dropdown = .None
+        }
+        .SetInspectorAccent { text } => { s.inspector_accent_hex = text }
+        .ClearInspectorAccent => { s.inspector_accent_hex = "" }
+        .ToggleInspectorOverrideIcon => { s.inspector_override_icon = !s.inspector_override_icon }
+        .ToggleInspectorGeneral => { s.inspector_general_open = !s.inspector_general_open }
+        .ToggleInspectorAppearance => { s.inspector_appearance_open = !s.inspector_appearance_open }
+        .SaveInspector => {
+            if (s.selection is .Keypad { row, col }) {
+                if (slot_index_for(s.slots.view_of(), row, col) is .Some(idx)) {
+                    s.slots[idx].title = s.inspector_title.clone()
+                    s.slots[idx].subtitle = s.inspector_subtitle.clone()
+                    s.slots[idx].accent_hex = s.inspector_accent_hex.clone()
+                    s.slots[idx].override_live_icon = s.inspector_override_icon
+                    s.slots[idx].hotkey = s.inspector_hotkey.clone()
+                }
+            }
+            s.pending_cmds.push(.SaveInspector)
+            set_toast(mut s, "Slot settings saved", false)
+        }
+        .TriggerSelected => {
+            if (s.selection is .Keypad { row, col }) {
+                s.pending_cmds.push(.TriggerSlot { row, col })
+                set_toast(mut s, "Triggered (${row}, ${col})", false)
+            } else if (s.selection is .Dial { index }) {
+                s.pending_cmds.push(.PushDial { index })
+                set_toast(mut s, "Pushed Dial ${index + 1}", false)
+            }
+        }
+        .ClearSelected => {
+            if (s.selection is .Keypad { row, col }) {
+                if (slot_index_for(s.slots.view_of(), row, col) is .Some(idx)) {
+                    s.slots[idx].assigned = false
+                    s.slots[idx].title = ""
+                    s.slots[idx].subtitle = ""
+                    s.slots[idx].action_uuid = ""
+                    s.slots[idx].badge_text = ""
+                }
+                s.pending_cmds.push(.ClearSlot { row, col })
+                set_toast(mut s, "Cleared (${row}, ${col})", false)
+            }
+        }
+        .OpenActionPI => {
+            if (s.selection is .Keypad { row, col }) {
+                if (slot_index_for(s.slots.view_of(), row, col) is .Some(idx)) {
+                    let sl = s.slots[idx]
+                    s.pending_cmds.push(.OpenActionPI { plugin_uuid: sl.plugin_uuid.clone(), action_uuid: sl.action_uuid.clone() })
+                    set_toast(mut s, "Launching Property Inspector (WebView2)...", false)
+                }
+            }
+        }
+        .TogglePluginEnabled { index } => {
+            if (index < s.plugins.len() && !s.plugins[index].required) {
+                let next = !s.plugins[index].enabled
+                s.plugins[index].enabled = next
+                s.pending_cmds.push(.TogglePlugin { uuid: s.plugins[index].uuid.clone(), enabled: next })
+            }
+        }
+        .ReloadPlugins => {
+            s.pending_cmds.push(.ReloadPlugins)
+            set_toast(mut s, "Reloading WASM & .sdPlugin catalogs...", false)
+        }
+        .SelectPluginConfig { index } => {
+            s.active_tab = .Settings
+            s.open_dropdown = .None
+            s.open_plugin_select_key = ""
+            if (index < s.plugins.len()) {
+                let uid = s.plugins[index].uuid.clone()
+                s.selected_plugin_cfg_idx = index
+                if (uid.contains("obs")) {
+                    s.settings_tab = .Obs
+                } else {
+                    s.selected_plugin_cfg_uuid = uid
+                    s.settings_tab = .PluginConfig
+                }
+            } else {
+                s.settings_tab = .PluginConfig
+            }
+        }
+        .SelectPluginConfigByUuid { plugin_uuid } => {
+            s.active_tab = .Settings
+            s.open_dropdown = .None
+            s.open_plugin_select_key = ""
+            if (plugin_uuid.contains("obs")) {
+                s.settings_tab = .Obs
+            } else {
+                s.selected_plugin_cfg_uuid = plugin_uuid.clone()
+                s.settings_tab = .PluginConfig
+            }
+        }
+        .SetPluginFieldValue { plugin_uuid, key, text } => {
+            for pi in 0..s.plugin_configs.len() {
+                if (s.plugin_configs[pi].uuid == plugin_uuid) {
+                    for fi in 0..s.plugin_configs[pi].fields.len() {
+                        if (s.plugin_configs[pi].fields[fi].key == key) {
+                            s.plugin_configs[pi].fields[fi].value = text.clone()
+                            if (s.plugin_configs[pi].fields[fi].field_type == .Password && !text.is_empty()) {
+                                s.plugin_configs[pi].fields[fi].clear_secret = false
+                            }
+                            s.plugin_configs[pi].dirty = true
+                            break
+                        }
+                    }
+                    break
+                }
+            }
+        }
+        .TogglePluginFieldBool { plugin_uuid, key } => {
+            for pi in 0..s.plugin_configs.len() {
+                if (s.plugin_configs[pi].uuid == plugin_uuid) {
+                    for fi in 0..s.plugin_configs[pi].fields.len() {
+                        if (s.plugin_configs[pi].fields[fi].key == key) {
+                            let cur = s.plugin_configs[pi].fields[fi].value == "true"
+                            s.plugin_configs[pi].fields[fi].value = if (cur) { "false" } else { "true" }
+                            s.plugin_configs[pi].dirty = true
+                            break
+                        }
+                    }
+                    break
+                }
+            }
+        }
+        .TogglePluginFieldReveal { plugin_uuid, key } => {
+            for pi in 0..s.plugin_configs.len() {
+                if (s.plugin_configs[pi].uuid == plugin_uuid) {
+                    for fi in 0..s.plugin_configs[pi].fields.len() {
+                        if (s.plugin_configs[pi].fields[fi].key == key) {
+                            s.plugin_configs[pi].fields[fi].revealed = !s.plugin_configs[pi].fields[fi].revealed
+                            break
+                        }
+                    }
+                    break
+                }
+            }
+        }
+        .TogglePluginFieldClearSecret { plugin_uuid, key } => {
+            for pi in 0..s.plugin_configs.len() {
+                if (s.plugin_configs[pi].uuid == plugin_uuid) {
+                    for fi in 0..s.plugin_configs[pi].fields.len() {
+                        if (s.plugin_configs[pi].fields[fi].key == key) {
+                            let next = !s.plugin_configs[pi].fields[fi].clear_secret
+                            s.plugin_configs[pi].fields[fi].clear_secret = next
+                            if (next) {
+                                s.plugin_configs[pi].fields[fi].value = ""
+                            }
+                            s.plugin_configs[pi].dirty = true
+                            break
+                        }
+                    }
+                    break
+                }
+            }
+        }
+        .TogglePluginFieldDropdown { key } => {
+            s.open_dropdown = .None
+            s.open_plugin_select_key = if (s.open_plugin_select_key == key) { "" } else { key }
+        }
+        .PickPluginFieldOption { plugin_uuid, key, value } => {
+            s.open_plugin_select_key = ""
+            for pi in 0..s.plugin_configs.len() {
+                if (s.plugin_configs[pi].uuid == plugin_uuid) {
+                    for fi in 0..s.plugin_configs[pi].fields.len() {
+                        if (s.plugin_configs[pi].fields[fi].key == key) {
+                            s.plugin_configs[pi].fields[fi].value = value.clone()
+                            s.plugin_configs[pi].dirty = true
+                            break
+                        }
+                    }
+                    break
+                }
+            }
+        }
+        .InvokePluginConfigButton { plugin_uuid, action_key } => {
+            s.pending_cmds.push(.InvokePluginConfigButton { plugin_uuid, action_key })
+            set_toast(mut s, "Running plugin action...", false)
+        }
+        .OpenPluginConfigLink { url } => {
+            s.pending_cmds.push(.OpenUrl { url })
+        }
+        .SavePluginConfig { plugin_uuid } => {
+            s.pending_cmds.push(.SavePluginConfig { plugin_uuid })
+            set_toast(mut s, "Saved plugin settings", false)
+        }
+        .ResetPluginConfigDefaults { plugin_uuid } => {
+            s.pending_cmds.push(.ResetPluginConfigDefaults { plugin_uuid })
+            set_toast(mut s, "Reset plugin settings to defaults", false)
+        }
+        .SetWasmAllowedHosts { text } => { s.wasm_allowed_hosts = text }
+        .SetWasmExtraPaths { text } => { s.wasm_extra_paths = text }
+        .PickAudioDevice { index } => {
+            s.selected_audio_device_idx = index
+            s.open_dropdown = .None
+        }
+        .SetSoundboardVol { vol } => { s.soundboard_master_vol = ui.clamp01(vol) }
+        .SetObsHost { text } => { s.obs_host = text }
+        .SetObsPort { text } => { s.obs_port = text }
+        .SetObsPassword { text } => { s.obs_password = text }
+        .ToggleObsPasswordReveal => { s.obs_password_revealed = !s.obs_password_revealed }
+        .ToggleObsAutoReconnect => { s.obs_auto_reconnect = !s.obs_auto_reconnect }
+        .ToggleObsTlsInsecure => { s.obs_tls_insecure = !s.obs_tls_insecure }
+        .ObsConnectToggle => {
+            if (s.obs_connected) {
+                s.obs_connected = false
+                s.obs_status_text = "Disconnected"
+                s.pending_cmds.push(.ObsDisconnect)
+            } else {
+                s.pending_cmds.push(.ObsConnect)
+                s.obs_status_text = "Connecting to ${s.obs_host}:${s.obs_port}..."
+            }
+        }
+        .ToggleWebDeckEnabled => { s.webdeck_enabled = !s.webdeck_enabled }
+        .SetWebDeckPort { text } => { s.webdeck_port = text }
+        .PickWebDeckBindMode { index } => {
+            s.webdeck_bind_idx = index
+            s.open_dropdown = .None
+        }
+        .PickWebDeckInterface { index } => {
+            s.webdeck_iface_idx = index
+            s.open_dropdown = .None
+        }
+        .WebDeckSaveApply => {
+            s.pending_cmds.push(.WebDeckSaveApply)
+            set_toast(mut s, "Web Deck settings applied", false)
+        }
+        .WebDeckNewPin => {
+            s.webdeck_pairing_open = true
+            s.pending_cmds.push(.WebDeckNewPin)
+            set_toast(mut s, "Generated new pairing PIN & QR", false)
+        }
+        .WebDeckClosePairing => {
+            s.webdeck_pairing_open = false
+            s.pending_cmds.push(.WebDeckClosePairing)
+        }
+        .WebDeckApprovePair { attempt_id } => {
+            s.webdeck_pending_attempt_id = ""
+            s.pending_cmds.push(.WebDeckApprovePair { attempt_id })
+        }
+        .WebDeckDenyPair { attempt_id } => {
+            s.webdeck_pending_attempt_id = ""
+            s.pending_cmds.push(.WebDeckDenyPair { attempt_id })
+        }
+        .WebDeckRevokeDevice { device_id } => {
+            let next: Vec<DeviceRowVM> = []
+            for i in 0..s.webdeck_devices.len() {
+                if (s.webdeck_devices[i].id != device_id) {
+                    next.push(s.webdeck_devices[i].clone())
+                }
+            }
+            s.webdeck_devices = next
+            s.pending_cmds.push(.WebDeckRevokeDevice { device_id })
+            set_toast(mut s, "Revoked paired device", false)
+        }
+        .CopyWebDeckUrl => {
+            s.pending_cmds.push(.CopyText { text: s.webdeck_access_url.clone() })
+            set_toast(mut s, "Copied Deck URL", false)
+        }
+        .CopyPairLink => {
+            let link = if (s.webdeck_pair_url.is_empty()) { s.webdeck_access_url.clone() } else { s.webdeck_pair_url.clone() }
+            s.pending_cmds.push(.CopyText { text: link })
+            set_toast(mut s, "Copied pairing link", false)
+        }
+        .CopyConfigPath => {
+            s.pending_cmds.push(.CopyText { text: s.config_path.clone() })
+            set_toast(mut s, "Copied config path", false)
+        }
+        .ToggleAllowWhileLocked => {
+            s.allow_while_locked = !s.allow_while_locked
+            s.pending_cmds.push(.SaveDesktopPrefs)
+        }
+        .ToggleKeepInTray => {
+            s.keep_in_tray_on_close = !s.keep_in_tray_on_close
+            s.pending_cmds.push(.SaveDesktopPrefs)
+        }
+        .ToggleStartMinimized => {
+            s.start_minimized_to_tray = !s.start_minimized_to_tray
+            s.pending_cmds.push(.SaveDesktopPrefs)
+        }
+        .ToggleCheckUpdatesStartup => { s.check_updates_startup = !s.check_updates_startup }
+        .ToggleCheckPluginUpdatesStartup => { s.check_plugin_updates_startup = !s.check_plugin_updates_startup }
+        .CheckUpdates => {
+            s.pending_cmds.push(.CheckUpdates)
+            set_toast(mut s, "Checking GitHub Releases...", false)
+        }
+        .SetCuratedQuery { text } => { s.curated_query = text }
+        .CuratedAction { index } => {
+            if (index < s.curated_plugins.len()) {
+                let p = s.curated_plugins[index].clone()
+                s.curated_plugins[index].installed = !p.installed
+                if (!p.installed) {
+                    s.curated_plugins[index].installed_version = p.version.clone()
+                    s.curated_plugins[index].has_update = false
+                    set_toast(mut s, "Installed ${p.name} (Ed25519 verified)", false)
+                } else {
+                    set_toast(mut s, "Uninstalled ${p.name}", false)
+                }
+            }
+        }
+        .ToggleMultiContinue => { s.multi_continue_on_error = !s.multi_continue_on_error }
+        .AddMultiWait => {
+            let n = s.multi_steps.len() + 1u64
+            s.multi_steps.push(MultiActionStepVM {
+                id: "wait-${n}"
+                title: "Wait"
+                plugin_name: "Core"
+                detail: "250 ms"
+                is_delay: true
+                delay_ms: 250
+                muted: false
+                icon: .Logs
+                accent_hex: "#94A3B8"
+            })
+        }
+        .SelectMultiStep { index } => { s.multi_selected_idx = index }
+        .MoveMultiStepUp { index } => {
+            if (index > 0u64 && index < s.multi_steps.len()) {
+                let a = s.multi_steps[index - 1u64].clone()
+                let b = s.multi_steps[index].clone()
+                s.multi_steps[index - 1u64] = b
+                s.multi_steps[index] = a
+                s.multi_selected_idx = index - 1u64
+            }
+        }
+        .MoveMultiStepDown { index } => {
+            if (index + 1u64 < s.multi_steps.len()) {
+                let a = s.multi_steps[index + 1u64].clone()
+                let b = s.multi_steps[index].clone()
+                s.multi_steps[index + 1u64] = b
+                s.multi_steps[index] = a
+                s.multi_selected_idx = index + 1u64
+            }
+        }
+        .ToggleMultiStepMute { index } => {
+            if (index < s.multi_steps.len()) {
+                s.multi_steps[index].muted = !s.multi_steps[index].muted
+            }
+        }
+        .DeleteMultiStep { index } => {
+            if (index < s.multi_steps.len()) {
+                let next: Vec<MultiActionStepVM> = []
+                for i in 0..s.multi_steps.len() {
+                    if (i != index) { next.push(s.multi_steps[i].clone()) }
+                }
+                s.multi_steps = next
+                if (s.multi_selected_idx >= s.multi_steps.len() && !s.multi_steps.is_empty()) {
+                    s.multi_selected_idx = s.multi_steps.len() - 1u64
+                }
+            }
+        }
+        .DuplicateMultiStep { index } => {
+            if (index < s.multi_steps.len()) {
+                let src = s.multi_steps[index]
+                s.multi_steps.push(MultiActionStepVM {
+                    id: "${src.id}-copy"
+                    title: src.title.clone()
+                    plugin_name: src.plugin_name.clone()
+                    detail: src.detail.clone()
+                    is_delay: src.is_delay
+                    delay_ms: src.delay_ms
+                    muted: src.muted
+                    icon: src.icon
+                    accent_hex: src.accent_hex.clone()
+                })
+            }
+        }
+        .SetMultiStepDelay { index, ms } => {
+            if (index < s.multi_steps.len()) {
+                s.multi_steps[index].delay_ms = ms
+                s.multi_steps[index].detail = "${ms} ms"
+            }
+        }
+        .TestRunMulti => { set_toast(mut s, "Running sequence preview (${s.multi_steps.len()} steps)...", false) }
+        .SetIconQuery { text } => { s.icon_query = text }
+        .PickIconPackFilter { index } => {
+            s.icon_pack_filter_idx = index
+            s.open_dropdown = .None
+        }
+        .PickIconTint { index } => {
+            s.icon_tint_idx = index
+            s.open_dropdown = .None
+        }
+        .SelectIconItem { index } => { s.icon_selected_idx = index }
+        .UseSelectedIcon => {
+            if (s.icon_selected_idx < s.icon_items.len()) {
+                let it = s.icon_items[s.icon_selected_idx]
+                s.inspector_icon_uri = "iconpack://${it.pack_name}/${it.id}"
+                s.active_modal = .None
+                set_toast(mut s, "Applied icon '${it.name}'", false)
+            }
+        }
+        .SetIconPacksQuery { text } => { s.icon_packs_query = text }
+        .ReloadIconPacks => {
+            s.pending_cmds.push(.ReloadIconPacks)
+            set_toast(mut s, "Reloaded icon packs", false)
+        }
+        .SetNewPackName { text } => { s.new_pack_name = text }
+        .SetNewPackId { text } => { s.new_pack_id = text }
+        .SetNewPackAuthor { text } => { s.new_pack_author = text }
+        .SetNewPackLicense { text } => { s.new_pack_license = text }
+        .SetNewPackDesc { text } => { s.new_pack_desc = text }
+        .CreateIconPackConfirm => {
+            let nm = s.new_pack_name.trim()
+            if (!nm.is_empty()) {
+                s.icon_packs.push(IconPackVM {
+                    id: if (s.new_pack_id.trim().is_empty()) { "local.custom" } else { s.new_pack_id.trim() }
+                    name: nm.clone()
+                    version: "1.0.0"
+                    author: if (s.new_pack_author.trim().is_empty()) { "Local User" } else { s.new_pack_author.trim() }
+                    license: if (s.new_pack_license.trim().is_empty()) { "CC-BY-4.0" } else { s.new_pack_license.trim() }
+                    icon_count: 1u64
+                    description: s.new_pack_desc.clone()
+                    verified: false
+                })
+                s.new_pack_name = ""
+                s.new_pack_id = ""
+                s.new_pack_desc = ""
+                s.active_modal = .None
+                set_toast(mut s, "Created icon pack '$nm'", false)
+            }
+        }
+        .ToggleHkCtrl => { s.hk_ctrl = !s.hk_ctrl }
+        .ToggleHkShift => { s.hk_shift = !s.hk_shift }
+        .ToggleHkAlt => { s.hk_alt = !s.hk_alt }
+        .ToggleHkWin => { s.hk_win = !s.hk_win }
+        .SetHkKey { text } => { s.hk_key = text }
+        .ApplyHotkey => {
+            s.inspector_hotkey = format_hotkey_chord(s.hk_ctrl, s.hk_shift, s.hk_alt, s.hk_win, s.hk_key)
+            s.active_modal = .None
+            set_toast(mut s, "Hotkey bound: ${s.inspector_hotkey}", false)
+        }
+        .ClearHotkey => {
+            s.hk_ctrl = false
+            s.hk_shift = false
+            s.hk_alt = false
+            s.hk_win = false
+            s.hk_key = ""
+            s.inspector_hotkey = ""
+            s.active_modal = .None
+        }
+        .PickLogLevel { index } => {
+            s.log_level_idx = index
+            s.open_dropdown = .None
+        }
+        .SetLogQuery { text } => { s.log_query = text }
+        .ClearLogs => {
+            s.logs.clear()
+            s.pending_cmds.push(.ClearLogs)
+        }
+    }
+}
+
+/// Deterministic fixture matching PoundControl Go `docs/screenshots/*.png` for offline docshots.
+pub fn docshots_fixture() -> DesktopState {
+    let slots: Vec<SlotCardVM> = [
+        SlotCardVM { row: 0, col: 0, title: "Gaming", subtitle: "ACTIVE", hotkey: "C+S+1", badge_text: "", accent_hex: "#38BDF8", bg_hex: "", icon: .Some(.Grid), action_uuid: "com.github.mrpoundsign.poundcontrol.obs.scene.switch", plugin_uuid: "com.github.mrpoundsign.poundcontrol.obs", plugin_name: "OBS Studio", action_name: "Switch Scene", action_desc: "Switch the OBS program or preview scene", target_output: "Program (Live)", scene_name: "Gaming", assigned: true, active: true, full_bleed_art: false, is_sdplugin: false, is_multi_action: false, is_folder: false, icon_uri: "builtin://gamepad", override_live_icon: false, settings_summary: "Scene: Gaming" }
+        SlotCardVM { row: 0, col: 1, title: "Just Chatting", subtitle: "Ready", hotkey: "C+S+2", badge_text: "", accent_hex: "#38BDF8", bg_hex: "", icon: .Some(.Broadcast), action_uuid: "com.github.mrpoundsign.poundcontrol.obs.scene.switch", plugin_uuid: "com.github.mrpoundsign.poundcontrol.obs", plugin_name: "OBS Studio", action_name: "Switch Scene", action_desc: "Switch the OBS program or preview scene", target_output: "Program (Live)", scene_name: "Just Chatting", assigned: true, active: false, full_bleed_art: false, is_sdplugin: false, is_multi_action: false, is_folder: false, icon_uri: "", override_live_icon: false, settings_summary: "Scene: Just Chatting" }
+        SlotCardVM { row: 0, col: 2, title: "Be Right Back", subtitle: "Ready", hotkey: "C+S+3", badge_text: "", accent_hex: "#38BDF8", bg_hex: "", icon: .Some(.Info), action_uuid: "com.github.mrpoundsign.poundcontrol.obs.scene.switch", plugin_uuid: "com.github.mrpoundsign.poundcontrol.obs", plugin_name: "OBS Studio", action_name: "Switch Scene", action_desc: "Switch the OBS program or preview scene", target_output: "Program (Live)", scene_name: "BRB", assigned: true, active: false, full_bleed_art: false, is_sdplugin: false, is_multi_action: false, is_folder: false, icon_uri: "", override_live_icon: false, settings_summary: "Scene: BRB" }
+        SlotCardVM { row: 0, col: 3, title: "Mic Mute", subtitle: "LIVE", hotkey: "C+S+M", badge_text: "", accent_hex: "#22C55E", bg_hex: "", icon: .Some(.MicOff), action_uuid: "com.github.mrpoundsign.poundcontrol.obs.audio.mute", plugin_uuid: "com.github.mrpoundsign.poundcontrol.obs", plugin_name: "OBS Studio", action_name: "Audio Mute", action_desc: "Toggle or set OBS audio input mute", target_output: "", scene_name: "", assigned: true, active: true, full_bleed_art: false, is_sdplugin: false, is_multi_action: false, is_folder: false, icon_uri: "", override_live_icon: false, settings_summary: "Input: Mic/Aux" }
+        SlotCardVM { row: 0, col: 4, title: "LIVE", subtitle: "ON AIR", hotkey: "", badge_text: "LIVE", accent_hex: "#EF4444", bg_hex: "", icon: .Some(.Broadcast), action_uuid: "com.github.mrpoundsign.poundcontrol.obs.stream.toggle", plugin_uuid: "com.github.mrpoundsign.poundcontrol.obs", plugin_name: "OBS Studio", action_name: "Stream Toggle", action_desc: "Start or stop OBS streaming", target_output: "", scene_name: "", assigned: true, active: true, full_bleed_art: false, is_sdplugin: false, is_multi_action: false, is_folder: false, icon_uri: "", override_live_icon: false, settings_summary: "Toggle stream" }
+        SlotCardVM { row: 1, col: 0, title: "Go Live", subtitle: "5 steps", hotkey: "C+S+G", badge_text: "SEQ", accent_hex: "#22C55E", bg_hex: "", icon: .Some(.Play), action_uuid: "com.github.mrpoundsign.poundcontrol.core.multiaction", plugin_uuid: "com.github.mrpoundsign.poundcontrol.core", plugin_name: "Core", action_name: "Multi-Action", action_desc: "Run an ordered sequence of actions", target_output: "", scene_name: "", assigned: true, active: false, full_bleed_art: false, is_sdplugin: false, is_multi_action: true, is_folder: false, icon_uri: "", override_live_icon: false, settings_summary: "5 steps • 1.5s" }
+        SlotCardVM { row: 1, col: 1, title: "Webcam", subtitle: "SHOWN", hotkey: "", badge_text: "", accent_hex: "#22C55E", bg_hex: "", icon: .Some(.Eye), action_uuid: "com.github.mrpoundsign.poundcontrol.obs.source.visibility", plugin_uuid: "com.github.mrpoundsign.poundcontrol.obs", plugin_name: "OBS Studio", action_name: "Source Visibility", action_desc: "Toggle a scene item on or off", target_output: "", scene_name: "", assigned: true, active: true, full_bleed_art: false, is_sdplugin: false, is_multi_action: false, is_folder: false, icon_uri: "", override_live_icon: false, settings_summary: "Source: Facecam" }
+        SlotCardVM { row: 1, col: 2, title: "Save Clip", subtitle: "ACTIVE", hotkey: "C+S+R", badge_text: "", accent_hex: "#22C55E", bg_hex: "", icon: .Some(.Refresh), action_uuid: "com.github.mrpoundsign.poundcontrol.obs.replay.save", plugin_uuid: "com.github.mrpoundsign.poundcontrol.obs", plugin_name: "OBS Studio", action_name: "Save Replay", action_desc: "Save OBS replay buffer clip", target_output: "", scene_name: "", assigned: true, active: true, full_bleed_art: false, is_sdplugin: false, is_multi_action: false, is_folder: false, icon_uri: "", override_live_icon: false, settings_summary: "Replay Buffer" }
+        SlotCardVM { row: 1, col: 3, title: "Sound FX", subtitle: "Folder", hotkey: "", badge_text: "", accent_hex: "#A855F7", bg_hex: "", icon: .Some(.Folder), action_uuid: "com.github.mrpoundsign.poundcontrol.core.folder.open", plugin_uuid: "com.github.mrpoundsign.poundcontrol.core", plugin_name: "Core", action_name: "Open Folder", action_desc: "Open a nested sub-page folder", target_output: "", scene_name: "", assigned: true, active: false, full_bleed_art: false, is_sdplugin: false, is_multi_action: false, is_folder: true, icon_uri: "", override_live_icon: false, settings_summary: "Folder: Sound FX" }
+        SlotCardVM { row: 1, col: 4, title: "Deaths", subtitle: "7", hotkey: "", badge_text: "", accent_hex: "#EC4899", bg_hex: "", icon: .Some(.Plus), action_uuid: "com.github.mrpoundsign.poundcontrol.core.counter", plugin_uuid: "com.github.mrpoundsign.poundcontrol.core", plugin_name: "Core", action_name: "Counter", action_desc: "Increment, decrement, or reset counter", target_output: "", scene_name: "", assigned: true, active: false, full_bleed_art: false, is_sdplugin: false, is_multi_action: false, is_folder: false, icon_uri: "", override_live_icon: false, settings_summary: "Value: 7 (+1)" }
+        SlotCardVM { row: 2, col: 0, title: "Airhorn", subtitle: "SFX", hotkey: "", badge_text: "", accent_hex: "#F97316", bg_hex: "", icon: .Some(.Volume), action_uuid: "com.github.mrpoundsign.poundcontrol.soundboard.play", plugin_uuid: "com.github.mrpoundsign.poundcontrol.soundboard", plugin_name: "Soundboard", action_name: "Play Sound", action_desc: "Play an audio clip via the polyphonic mixer", target_output: "", scene_name: "", assigned: true, active: false, full_bleed_art: false, is_sdplugin: false, is_multi_action: false, is_folder: false, icon_uri: "", override_live_icon: false, settings_summary: "airhorn.wav" }
+        SlotCardVM { row: 2, col: 1, title: "Panic Mute", subtitle: "TownCrier", hotkey: "C+S+P", badge_text: "", accent_hex: "#EF4444", bg_hex: "", icon: .Some(.MicOff), action_uuid: "com.github.mrpoundsign.towncrier.wasm.panic", plugin_uuid: "com.github.mrpoundsign.towncrier.wasm", plugin_name: "TownCrier", action_name: "Panic Mute", action_desc: "Immediately silence TownCrier neural TTS", target_output: "", scene_name: "", assigned: true, active: false, full_bleed_art: false, is_sdplugin: false, is_multi_action: false, is_folder: false, icon_uri: "", override_live_icon: false, settings_summary: "Stop TTS" }
+        SlotCardVM { row: 2, col: 2, title: "Stop SFX", subtitle: "", hotkey: "", badge_text: "", accent_hex: "#64748B", bg_hex: "", icon: .Some(.Stop), action_uuid: "com.github.mrpoundsign.poundcontrol.soundboard.stopAll", plugin_uuid: "com.github.mrpoundsign.poundcontrol.soundboard", plugin_name: "Soundboard", action_name: "Stop All Sounds", action_desc: "Fade out and stop all active SFX", target_output: "", scene_name: "", assigned: true, active: false, full_bleed_art: false, is_sdplugin: false, is_multi_action: false, is_folder: false, icon_uri: "", override_live_icon: false, settings_summary: "Fade: 150ms" }
+        SlotCardVM { row: 2, col: 3, title: "Media", subtitle: "Play / Pause", hotkey: "", badge_text: "", accent_hex: "#14B8A6", bg_hex: "", icon: .Some(.Play), action_uuid: "com.github.mrpoundsign.poundcontrol.apps.media", plugin_uuid: "com.github.mrpoundsign.poundcontrol.apps", plugin_name: "App & System Control", action_name: "Media Key", action_desc: "Send OS media transport key", target_output: "", scene_name: "", assigned: true, active: false, full_bleed_art: false, is_sdplugin: false, is_multi_action: false, is_folder: false, icon_uri: "", override_live_icon: false, settings_summary: "Play / Pause" }
+        SlotCardVM { row: 2, col: 4, title: "Page 2", subtitle: "", hotkey: "", badge_text: "", accent_hex: "#64748B", bg_hex: "", icon: .Some(.ChevronRight), action_uuid: "com.github.mrpoundsign.poundcontrol.core.page.next", plugin_uuid: "com.github.mrpoundsign.poundcontrol.core", plugin_name: "Core", action_name: "Next Page", action_desc: "Navigate to the next deck page", target_output: "", scene_name: "", assigned: true, active: false, full_bleed_art: false, is_sdplugin: false, is_multi_action: false, is_folder: false, icon_uri: "", override_live_icon: false, settings_summary: "Page 2" }
+    ]
+
+    let dials: Vec<DialCardVM> = [
+        DialCardVM { index: 0, title: "Mic Gain", feedback_label: "90%", feedback_sublabel: "OBS Audio", push_label: "Mute", value_norm: 0.90, accent_hex: "#38BDF8", action_uuid: "com.github.mrpoundsign.poundcontrol.obs.audio.volume", plugin_name: "OBS Studio", muted: false }
+        DialCardVM { index: 1, title: "Game Audio", feedback_label: "65%", feedback_sublabel: "OBS Audio", push_label: "100%", value_norm: 0.65, accent_hex: "#38BDF8", action_uuid: "com.github.mrpoundsign.poundcontrol.obs.audio.volume", plugin_name: "OBS Studio", muted: false }
+        DialCardVM { index: 2, title: "Soundboard", feedback_label: "80%", feedback_sublabel: "Master Vol", push_label: "Mute", value_norm: 0.80, accent_hex: "#A855F7", action_uuid: "com.github.mrpoundsign.poundcontrol.soundboard.volume", plugin_name: "Soundboard", muted: false }
+        DialCardVM { index: 3, title: "System Vol", feedback_label: "Push: Mute", feedback_sublabel: "OS Mixer", push_label: "Mute", value_norm: 0.55, accent_hex: "#14B8A6", action_uuid: "com.github.mrpoundsign.poundcontrol.apps.media", plugin_name: "App & System", muted: false }
+    ]
+
+    let groups: Vec<CatalogGroupVM> = [
+        CatalogGroupVM {
+            plugin_uuid: "com.github.mrpoundsign.poundcontrol.apps"
+            name: "App & System Control"
+            provider_kind: "builtin"
+            icon: .Terminal
+            has_settings: true
+            expanded: false
+            actions: [
+                CatalogActionVM { uuid: "com.github.mrpoundsign.poundcontrol.apps.exec", plugin_uuid: "com.github.mrpoundsign.poundcontrol.apps", name: "Launch App / Script", tooltip: "Spawn process or script", icon: .Some(.Terminal), hidden: false }
+                CatalogActionVM { uuid: "com.github.mrpoundsign.poundcontrol.apps.open_url", plugin_uuid: "com.github.mrpoundsign.poundcontrol.apps", name: "Open URL", tooltip: "Open in default browser", icon: .Some(.ExternalLink), hidden: false }
+                CatalogActionVM { uuid: "com.github.mrpoundsign.poundcontrol.apps.http", plugin_uuid: "com.github.mrpoundsign.poundcontrol.apps", name: "HTTP Webhook", tooltip: "Send HTTP/HTTPS request", icon: .Some(.Link), hidden: false }
+                CatalogActionVM { uuid: "com.github.mrpoundsign.poundcontrol.apps.hotkey", plugin_uuid: "com.github.mrpoundsign.poundcontrol.apps", name: "Send Hotkey", tooltip: "Emit key chord", icon: .Some(.Edit), hidden: false }
+                CatalogActionVM { uuid: "com.github.mrpoundsign.poundcontrol.apps.media", plugin_uuid: "com.github.mrpoundsign.poundcontrol.apps", name: "Media Key", tooltip: "Play/Pause/Volume", icon: .Some(.Play), hidden: false }
+            ]
+        }
+        CatalogGroupVM {
+            plugin_uuid: "com.github.mrpoundsign.poundcontrol.core"
+            name: "Core Actions"
+            provider_kind: "builtin"
+            icon: .Plus
+            has_settings: false
+            expanded: false
+            actions: [
+                CatalogActionVM { uuid: "com.github.mrpoundsign.poundcontrol.core.multiaction", plugin_uuid: "com.github.mrpoundsign.poundcontrol.core", name: "Multi-Action Sequence", tooltip: "Ordered step sequence", icon: .Some(.Play), hidden: false }
+                CatalogActionVM { uuid: "com.github.mrpoundsign.poundcontrol.core.delay", plugin_uuid: "com.github.mrpoundsign.poundcontrol.core", name: "Delay", tooltip: "Wait milliseconds", icon: .Some(.Logs), hidden: false }
+                CatalogActionVM { uuid: "com.github.mrpoundsign.poundcontrol.core.counter", plugin_uuid: "com.github.mrpoundsign.poundcontrol.core", name: "Counter", tooltip: "Track integer count", icon: .Some(.Plus), hidden: false }
+            ]
+        }
+        CatalogGroupVM {
+            plugin_uuid: "com.github.mrpoundsign.poundcontrol.core.nav"
+            name: "Core Navigation"
+            provider_kind: "builtin"
+            icon: .Back
+            has_settings: false
+            expanded: false
+            actions: [
+                CatalogActionVM { uuid: "com.github.mrpoundsign.poundcontrol.core.page.next", plugin_uuid: "com.github.mrpoundsign.poundcontrol.core", name: "Next Page", tooltip: "Advance deck page", icon: .Some(.ChevronRight), hidden: false }
+                CatalogActionVM { uuid: "com.github.mrpoundsign.poundcontrol.core.page.prev", plugin_uuid: "com.github.mrpoundsign.poundcontrol.core", name: "Previous Page", tooltip: "Go to previous page", icon: .Some(.ChevronLeft), hidden: false }
+                CatalogActionVM { uuid: "com.github.mrpoundsign.poundcontrol.core.folder.open", plugin_uuid: "com.github.mrpoundsign.poundcontrol.core", name: "Open Folder", tooltip: "Enter nested folder", icon: .Some(.Folder), hidden: false }
+                CatalogActionVM { uuid: "com.github.mrpoundsign.poundcontrol.core.profile.switch", plugin_uuid: "com.github.mrpoundsign.poundcontrol.core", name: "Switch Profile", tooltip: "Jump to deck profile", icon: .Some(.Grid), hidden: false }
+            ]
+        }
+        CatalogGroupVM {
+            plugin_uuid: "com.github.mrpoundsign.poundcontrol.obs"
+            name: "OBS Studio"
+            provider_kind: "builtin"
+            icon: .Broadcast
+            has_settings: true
+            expanded: true
+            actions: [
+                CatalogActionVM { uuid: "com.github.mrpoundsign.poundcontrol.obs.scene.switch", plugin_uuid: "com.github.mrpoundsign.poundcontrol.obs", name: "Switch Scene", tooltip: "Program or preview scene", icon: .Some(.Broadcast), hidden: false }
+                CatalogActionVM { uuid: "com.github.mrpoundsign.poundcontrol.obs.audio.mute", plugin_uuid: "com.github.mrpoundsign.poundcontrol.obs", name: "Audio Mute", tooltip: "Mute/unmute input", icon: .Some(.MicOff), hidden: false }
+                CatalogActionVM { uuid: "com.github.mrpoundsign.poundcontrol.obs.audio.volume", plugin_uuid: "com.github.mrpoundsign.poundcontrol.obs", name: "Audio Volume", tooltip: "Cubic 0-100% dial/key", icon: .Some(.Volume), hidden: false }
+                CatalogActionVM { uuid: "com.github.mrpoundsign.poundcontrol.obs.stream.toggle", plugin_uuid: "com.github.mrpoundsign.poundcontrol.obs", name: "Stream Toggle", tooltip: "Start/stop stream", icon: .Some(.Broadcast), hidden: false }
+                CatalogActionVM { uuid: "com.github.mrpoundsign.poundcontrol.obs.replay.save", plugin_uuid: "com.github.mrpoundsign.poundcontrol.obs", name: "Save Replay", tooltip: "Save replay buffer clip", icon: .Some(.Refresh), hidden: false }
+                CatalogActionVM { uuid: "com.github.mrpoundsign.poundcontrol.obs.legacy.hidden", plugin_uuid: "com.github.mrpoundsign.poundcontrol.obs", name: "Legacy dB Gain", tooltip: "Hidden compatibility action", icon: .Some(.Sliders), hidden: true }
+            ]
+        }
+        CatalogGroupVM {
+            plugin_uuid: "com.github.mrpoundsign.poundcontrol.soundboard"
+            name: "Soundboard"
+            provider_kind: "builtin"
+            icon: .Volume
+            has_settings: true
+            expanded: false
+            actions: [
+                CatalogActionVM { uuid: "com.github.mrpoundsign.poundcontrol.soundboard.play", plugin_uuid: "com.github.mrpoundsign.poundcontrol.soundboard", name: "Play Sound", tooltip: "Overlap/Restart/Toggle/Hold", icon: .Some(.Volume), hidden: false }
+                CatalogActionVM { uuid: "com.github.mrpoundsign.poundcontrol.soundboard.stopAll", plugin_uuid: "com.github.mrpoundsign.poundcontrol.soundboard", name: "Stop All Sounds", tooltip: "Fade out active voices", icon: .Some(.Stop), hidden: false }
+                CatalogActionVM { uuid: "com.github.mrpoundsign.poundcontrol.soundboard.volume", plugin_uuid: "com.github.mrpoundsign.poundcontrol.soundboard", name: "Master Volume", tooltip: "Adjust or mute mixer", icon: .Some(.Sliders), hidden: false }
+            ]
+        }
+        CatalogGroupVM {
+            plugin_uuid: "com.github.mrpoundsign.towncrier.wasm"
+            name: "TownCrier"
+            provider_kind: "wasm"
+            icon: .Mic
+            has_settings: true
+            expanded: false
+            actions: [
+                CatalogActionVM { uuid: "com.github.mrpoundsign.towncrier.wasm.panic", plugin_uuid: "com.github.mrpoundsign.towncrier.wasm", name: "Panic Mute", tooltip: "Silence neural TTS", icon: .Some(.MicOff), hidden: false }
+                CatalogActionVM { uuid: "com.github.mrpoundsign.towncrier.wasm.bot", plugin_uuid: "com.github.mrpoundsign.towncrier.wasm", name: "Bot Action", tooltip: "Dynamic WASM action", icon: .Some(.Terminal), hidden: false }
+            ]
+        }
+        CatalogGroupVM {
+            plugin_uuid: "com.github.mrpoundsign.poundcontrol.twitch"
+            name: "Twitch"
+            provider_kind: "wasm"
+            icon: .Wifi
+            has_settings: true
+            expanded: false
+            actions: [
+                CatalogActionVM { uuid: "com.github.mrpoundsign.poundcontrol.twitch.clip", plugin_uuid: "com.github.mrpoundsign.poundcontrol.twitch", name: "Create Clip", tooltip: "Clip current broadcast", icon: .Some(.Image), hidden: false }
+                CatalogActionVM { uuid: "com.github.mrpoundsign.poundcontrol.twitch.shield", plugin_uuid: "com.github.mrpoundsign.poundcontrol.twitch", name: "Shield Mode", tooltip: "Toggle Twitch Shield Mode", icon: .Some(.Shield), hidden: false }
+            ]
+        }
+    ]
+
+    let plugins: Vec<PluginRowVM> = [
+        PluginRowVM { uuid: "com.github.mrpoundsign.poundcontrol.apps", name: "App & System Control", kind_label: "Built-in", description: "Launch apps/scripts, open URLs, call HTTP/WebSocket webhooks, send hotkeys/text, and control media.", action_count: 8u64, enabled: true, required: false, allowed_hosts: "", is_sdplugin: false, pi_url: "", status_label: "Active", has_settings: true }
+        PluginRowVM { uuid: "com.github.mrpoundsign.poundcontrol.core", name: "Core Navigation & Actions", kind_label: "Built-in", description: "Built-in page, profile, folder, multi-action, delay, and counter actions.", action_count: 9u64, enabled: true, required: true, allowed_hosts: "", is_sdplugin: false, pi_url: "", status_label: "Required", has_settings: false }
+        PluginRowVM { uuid: "com.github.mrpoundsign.poundcontrol.obs", name: "OBS Studio (WebSocket v5)", kind_label: "Built-in", description: "Control OBS Studio scenes, sources, audio, stream/record, and replay buffer via WebSocket v5.", action_count: 12u64, enabled: true, required: false, allowed_hosts: "127.0.0.1:4455", is_sdplugin: false, pi_url: "", status_label: "Connected", has_settings: true }
+        PluginRowVM { uuid: "com.github.mrpoundsign.poundcontrol.soundboard", name: "Soundboard", kind_label: "Built-in", description: "Play WAV, FLAC, MP3, and Ogg Opus clips with polyphonic mixing and output device routing.", action_count: 4u64, enabled: true, required: false, allowed_hosts: "", is_sdplugin: false, pi_url: "", status_label: "Active", has_settings: true }
+        PluginRowVM { uuid: "com.github.mrpoundsign.towncrier.wasm", name: "TownCrier & Plugins", kind_label: "WASM", description: "Control TownCrier neural TTS, Panic Mute, Bot Actions, and installed plugins.", action_count: 3u64, enabled: true, required: false, allowed_hosts: "127.0.0.1:8765, localhost:8765", is_sdplugin: false, pi_url: "", status_label: "Running", has_settings: true }
+        PluginRowVM { uuid: "com.github.mrpoundsign.poundcontrol.twitch", name: "Twitch", kind_label: "WASM", description: "Twitch broadcast, chat, shield mode, clip, and viewer count controls via OAuth2 Device Code.", action_count: 2u64, enabled: true, required: false, allowed_hosts: "id.twitch.tv, api.twitch.tv", is_sdplugin: false, pi_url: "", status_label: "Running", has_settings: true }
+        PluginRowVM { uuid: "com.example.obs.scenenotes", name: "OBS Scene Notes", kind_label: ".sdPlugin", description: "Live broadcaster cue reminders and scene checklists via Stream Deck SDK v2 (WebView2 PI).", action_count: 1u64, enabled: true, required: false, allowed_hosts: "", is_sdplugin: true, pi_url: "http://127.0.0.1:8443/api/pi/index.html", status_label: "Ready", has_settings: false }
+    ]
+
+    let fixture_plugin_configs: Vec<PluginConfigVM> = [
+        PluginConfigVM {
+            uuid: "com.github.mrpoundsign.poundcontrol.apps"
+            name: "App & System Control"
+            version: "0.2.1"
+            author: "PoundControl"
+            description: "Default execution shell and URL safety options for app launchers and scripts."
+            kind_label: "Built-in"
+            fields: [
+                PluginConfigFieldVM { key: "defaultShell", label: "Default Shell", field_type: .Select, section: "General", value: "powershell", default_value: "powershell", placeholder: "", help: "Shell used for command actions when unspecified.", options: [pc_plugin.SelectOption { label: "PowerShell", value: "powershell" }, pc_plugin.SelectOption { label: "CMD", value: "cmd" }, pc_plugin.SelectOption { label: "Bash", value: "bash" }], options_key: "", has_saved_secret: false, revealed: false, clear_secret: false, required: false }
+                PluginConfigFieldVM { key: "httpTimeoutSec", label: "Webhook Timeout (s)", field_type: .Number, section: "General", value: "10", default_value: "10", placeholder: "10", help: "Maximum timeout for HTTP webhook requests.", options: [], options_key: "", has_saved_secret: false, revealed: false, clear_secret: false, required: false }
+            ]
+        }
+        PluginConfigVM {
+            uuid: "com.github.mrpoundsign.poundcontrol.soundboard"
+            name: "Soundboard"
+            version: "0.2.1"
+            author: "PoundControl"
+            description: "Audio output device routing and master mixer volume for polyphonic playback."
+            kind_label: "Built-in"
+            fields: [
+                PluginConfigFieldVM { key: "outputDevice", label: "Output Device", field_type: .DynamicSelect, section: "General", value: "System Default", default_value: "System Default", placeholder: "", help: "Audio output target for sound clips.", options: [pc_plugin.SelectOption { label: "System Default", value: "System Default" }, pc_plugin.SelectOption { label: "VB-Cable Input", value: "VB-Cable Input" }], options_key: "audio.outputDevices", has_saved_secret: false, revealed: false, clear_secret: false, required: false }
+                PluginConfigFieldVM { key: "masterVolume", label: "Master Volume (%)", field_type: .Number, section: "General", value: "80", default_value: "80", placeholder: "100", help: "Overall mixer gain applied to soundboard clips.", options: [], options_key: "", has_saved_secret: false, revealed: false, clear_secret: false, required: false }
+            ]
+        }
+        PluginConfigVM {
+            uuid: "com.github.mrpoundsign.towncrier.wasm"
+            name: "TownCrier & Plugins"
+            version: "0.9.4"
+            author: "mrpoundsign"
+            description: "Control TownCrier neural TTS, Panic Mute, Bot Actions, and installed Plugins."
+            kind_label: "WASM"
+            fields: [
+                PluginConfigFieldVM { key: "status_info", label: "TownCrier Control API", field_type: .Info, section: "General", value: "Connected to TownCrier v0.18.0 on 127.0.0.1:8765 • Discovered 14 Bot Actions and CrowdDJ controls.", default_value: "", placeholder: "", help: "", options: [], options_key: "", has_saved_secret: false, revealed: false, clear_secret: false, required: false }
+                PluginConfigFieldVM { key: "host", label: "Control API Host", field_type: .Text, section: "General", value: "127.0.0.1", default_value: "127.0.0.1", placeholder: "127.0.0.1", help: "", options: [], options_key: "", has_saved_secret: false, revealed: false, clear_secret: false, required: true }
+                PluginConfigFieldVM { key: "port", label: "Control API Port", field_type: .Number, section: "General", value: "8765", default_value: "8765", placeholder: "8765", help: "", options: [], options_key: "", has_saved_secret: false, revealed: false, clear_secret: false, required: true }
+                PluginConfigFieldVM { key: "token", label: "Auth Token", field_type: .Password, section: "General", value: "", default_value: "", placeholder: "Optional bearer token", help: "Stored securely in your OS keyring rather than config.json.", options: [], options_key: "", has_saved_secret: true, revealed: false, clear_secret: false, required: false }
+                PluginConfigFieldVM { key: "refresh", label: "Refresh TownCrier Actions", field_type: .Button, section: "General", value: "", default_value: "", placeholder: "", help: "Fetch active Bot Automation workflows and native plugins such as CrowdDJ.", options: [], options_key: "", has_saved_secret: false, revealed: false, clear_secret: false, required: false }
+                PluginConfigFieldVM { key: "guide", label: "TownCrier Setup Guide", field_type: .Link, section: "General", value: "https://github.com/mrpoundsign/TownCrier", default_value: "https://github.com/mrpoundsign/TownCrier", placeholder: "", help: "Enable Settings -> OBS & Overlays -> External Control API inside TownCrier.", options: [], options_key: "", has_saved_secret: false, revealed: false, clear_secret: false, required: false }
+            ]
+        }
+        PluginConfigVM {
+            uuid: "com.github.mrpoundsign.poundcontrol.twitch"
+            name: "Twitch"
+            version: "1.2.1"
+            author: "PoundControl"
+            description: "Twitch broadcast, chat, shield mode, clip, and viewer count controls via OAuth2 Device Code."
+            kind_label: "WASM"
+            fields: [
+                PluginConfigFieldVM { key: "channel", label: "Channel Login", field_type: .Text, section: "General", value: "mrpoundsign", default_value: "", placeholder: "channel_login", help: "", options: [], options_key: "", has_saved_secret: false, revealed: false, clear_secret: false, required: false }
+                PluginConfigFieldVM { key: "accessToken", label: "Access Token", field_type: .Password, section: "General", value: "", default_value: "", placeholder: "OAuth access token", help: "Stored securely in your OS keyring.", options: [], options_key: "", has_saved_secret: true, revealed: false, clear_secret: false, required: false }
+            ]
+        }
+    ]
+
+    let fixture_palette: Vec<pc_deck.ColorSwatch> = [
+        pc_deck.ColorSwatch { name: "Sky Blue", hex: "#38BDF8" }
+        pc_deck.ColorSwatch { name: "Emerald", hex: "#22C55E" }
+        pc_deck.ColorSwatch { name: "Amber", hex: "#FBBF24" }
+        pc_deck.ColorSwatch { name: "Rose", hex: "#EF4444" }
+        pc_deck.ColorSwatch { name: "Violet", hex: "#A855F7" }
+        pc_deck.ColorSwatch { name: "Slate", hex: "#94A3B8" }
+    ]
+
+    let curated: Vec<CuratedPluginVM> = [
+        CuratedPluginVM { id: "com.github.mrpoundsign.towncrier.wasm", name: "TownCrier & Plugins", author: "mrpoundsign", category: "Streaming", kind_label: "WASM", description: "Control TownCrier neural TTS, Panic Mute, Bot Actions, and installed plugins as first-class buttons & dials.", version: "1.4.0", installed_version: "1.4.0", allowed_hosts: "127.0.0.1:8765, localhost:8765", featured: true, verified_ed25519: true, installed: true, has_update: false, icon: .Mic, accent_hex: "#38BDF8" }
+        CuratedPluginVM { id: "com.github.mrpoundsign.poundcontrol.twitch", name: "Twitch", author: "PoundControl", category: "Streaming", kind_label: "WASM", description: "Full Twitch broadcast, chat moderation, clip, marker, shield mode, and viewer count controls.", version: "1.2.1", installed_version: "1.2.0", allowed_hosts: "id.twitch.tv, api.twitch.tv", featured: true, verified_ed25519: true, installed: true, has_update: true, icon: .Wifi, accent_hex: "#A855F7" }
+        CuratedPluginVM { id: "com.example.obs.scenenotes", name: "OBS Scene Notes", author: "StreamOps", category: "Utilities", kind_label: ".sdPlugin", description: "Display live broadcaster cue reminders and scene checklists on keypad buttons via Stream Deck SDK v2.", version: "0.9.3", installed_version: "", allowed_hosts: "", featured: false, verified_ed25519: true, installed: false, has_update: false, icon: .Logs, accent_hex: "#14B8A6" }
+    ]
+
+    let multi_steps: Vec<MultiActionStepVM> = [
+        MultiActionStepVM { id: "s1", title: "1. Switch Scene • OBS Studio", plugin_name: "OBS Studio", detail: "Scene: Intro", is_delay: false, delay_ms: 0, muted: false, icon: .Broadcast, accent_hex: "#38BDF8" }
+        MultiActionStepVM { id: "s2", title: "2. Audio Mute • OBS Studio", plugin_name: "OBS Studio", detail: "Mic/Aux (unmute)", is_delay: false, delay_ms: 0, muted: false, icon: .Mic, accent_hex: "#22C55E" }
+        MultiActionStepVM { id: "s3", title: "3. Wait", plugin_name: "Core", detail: "1500 ms", is_delay: true, delay_ms: 1500, muted: false, icon: .Logs, accent_hex: "#94A3B8" }
+        MultiActionStepVM { id: "s4", title: "4. Stream Toggle • OBS Studio", plugin_name: "OBS Studio", detail: "Mode: start", is_delay: false, delay_ms: 0, muted: false, icon: .Broadcast, accent_hex: "#EF4444" }
+        MultiActionStepVM { id: "s5", title: "5. Create Clip • Twitch", plugin_name: "Twitch", detail: "Ready", is_delay: false, delay_ms: 0, muted: true, icon: .Wifi, accent_hex: "#64748B" }
+    ]
+
+    let devices: Vec<DeviceRowVM> = [
+        DeviceRowVM { id: "dev-pixel9", name: "Pixel 9 Pro (Android)", fingerprint: "9E:14:7A:C2:0F:88", connected: true, last_seen: "Just now", profile_label: "Default", viewport_label: "Page 1 • Independent", follow_host: false }
+        DeviceRowVM { id: "dev-watch3", name: "Pixel Watch 3 (Wear OS)", fingerprint: "3C:5B:E1:77:4A:19", connected: true, last_seen: "Just now", profile_label: "Audio & Media", viewport_label: "Dials • Independent", follow_host: false }
+        DeviceRowVM { id: "dev-ipad", name: "iPad Air (Safari Web Deck)", fingerprint: "71:D4:20:A8:6E:53", connected: false, last_seen: "12m ago", profile_label: "Follow Studio", viewport_label: "Follow Host", follow_host: true }
+    ]
+
+    let icons: Vec<IconItemVM> = [
+        IconItemVM { id: "gamepad", name: "Gamepad", pack_name: "Studio Core", category: "Gaming", tags: "game controller play", icon: .Grid, accent_hex: "#38BDF8" }
+        IconItemVM { id: "mic-live", name: "Mic Live", pack_name: "Studio Core", category: "Audio", tags: "mic voice live", icon: .Mic, accent_hex: "#22C55E" }
+        IconItemVM { id: "mic-mute", name: "Mic Mute", pack_name: "Studio Core", category: "Audio", tags: "mic mute silent", icon: .MicOff, accent_hex: "#EF4444" }
+        IconItemVM { id: "broadcast", name: "Go Live", pack_name: "OBS Essentials", category: "Stream", tags: "stream live air", icon: .Broadcast, accent_hex: "#EF4444" }
+        IconItemVM { id: "volume", name: "Volume", pack_name: "Studio Core", category: "Audio", tags: "sound speaker sfx", icon: .Volume, accent_hex: "#F97316" }
+        IconItemVM { id: "play", name: "Play", pack_name: "Studio Core", category: "Media", tags: "play start media", icon: .Play, accent_hex: "#14B8A6" }
+        IconItemVM { id: "stop", name: "Stop", pack_name: "Studio Core", category: "Media", tags: "stop halt cancel", icon: .Stop, accent_hex: "#94A3B8" }
+        IconItemVM { id: "folder", name: "Folder", pack_name: "Studio Core", category: "Nav", tags: "folder group subpage", icon: .Folder, accent_hex: "#A855F7" }
+        IconItemVM { id: "shield", name: "Shield Mode", pack_name: "Creator Brand", category: "Mod", tags: "shield protect twitch", icon: .Shield, accent_hex: "#A855F7" }
+        IconItemVM { id: "wifi", name: "Network", pack_name: "Creator Brand", category: "System", tags: "wifi lan connect", icon: .Wifi, accent_hex: "#38BDF8" }
+        IconItemVM { id: "sliders", name: "Mixer", pack_name: "OBS Essentials", category: "Audio", tags: "eq fader dial", icon: .Sliders, accent_hex: "#38BDF8" }
+        IconItemVM { id: "terminal", name: "Script", pack_name: "OBS Essentials", category: "Dev", tags: "shell cli exec", icon: .Terminal, accent_hex: "#22C55E" }
+    ]
+
+    let packs: Vec<IconPackVM> = [
+        IconPackVM { id: "studio-core", name: "Studio Core (Vector)", version: "1.0.0", author: "mrpoundsign", license: "AGPL-3.0", icon_count: 45u64, description: "Built-in crisp anti-aliased vector icons for PoundControl Studio.", verified: true }
+        IconPackVM { id: "obs-essentials", name: "OBS Essentials", version: "2.1.0", author: "PoundControl", license: "CC-BY-4.0", icon_count: 120u64, description: "Broadcast, scene transition, replay buffer, and audio mixer icons.", verified: true }
+        IconPackVM { id: "creator-brand", name: "Creator Brand Marks", version: "1.3.2", author: "Community", license: "MIT", icon_count: 84u64, description: "Minimal monochrome silhouettes for streaming platforms and tools.", verified: true }
+    ]
+
+    let logs: Vec<LogRowVM> = [
+        LogRowVM { seq: 1u64, timestamp: "18:00:01", level: "INFO", source: "app", message: "PoundControl Blood Studio v0.2.1 started" }
+        LogRowVM { seq: 2u64, timestamp: "18:00:01", level: "INFO", source: "builtin", message: "Registered 4 built-in providers (33 actions)" }
+        LogRowVM { seq: 3u64, timestamp: "18:00:02", level: "INFO", source: "obs", message: "Connected to OBS WebSocket v5 (127.0.0.1:4455, v31.0.2)" }
+        LogRowVM { seq: 4u64, timestamp: "18:00:02", level: "INFO", source: "wasm", message: "Loaded TownCrier & Twitch WASM reactors (Ed25519 verified)" }
+        LogRowVM { seq: 5u64, timestamp: "18:00:03", level: "INFO", source: "webdeck", message: "Serving HTTPS/WSS touch deck on https://192.168.1.42:8443" }
+        LogRowVM { seq: 6u64, timestamp: "18:00:05", level: "WARN", source: "sdplugin", message: "Node.js v26.13.1 ready; WebView2 PI feature reduction enabled" }
+        LogRowVM { seq: 7u64, timestamp: "18:00:08", level: "DEBUG", source: "webdeck", message: "Pixel Watch 3 reconnected — restored independent viewport (Audio & Media)" }
+    ]
+
+    let st = DesktopState {
+        version_str: "v0.2.1"
+        active_tab: .Control
+        settings_tab: .General
+        active_modal: .None
+        open_dropdown: .None
+        popout_mode: false
+        run_mode: false
+        compact_window: false
+        want_quit: false
+        obs_connected: true
+        obs_version: "31.0.2"
+        obs_host: "127.0.0.1"
+        obs_port: "4455"
+        obs_password: "••••••••"
+        obs_password_revealed: false
+        obs_auto_reconnect: true
+        obs_tls_insecure: false
+        obs_status_text: "Live (31.0.2)"
+        obs_scenes: ["Gaming", "Just Chatting", "Be Right Back", "Intro", "Ending Soon"]
+        obs_input_count: 6u64
+        webdeck_running: true
+        webdeck_enabled: true
+        webdeck_port: "8443"
+        webdeck_bind_idx: 0u64
+        webdeck_iface_idx: 0u64
+        webdeck_ifaces: ["Auto (Primary LAN)", "192.168.1.42 (Ethernet)", "192.168.1.88 (Wi-Fi)"]
+        webdeck_access_url: "https://192.168.1.42:8443"
+        webdeck_fingerprint: "A4:9C:1F:8E:3B:72:D0:5A"
+        webdeck_pairing_open: true
+        webdeck_pin: "482 917"
+        webdeck_pin_expires: "Expires in 1:42"
+        webdeck_pair_url: "https://192.168.1.42:8443/#pair=482917&fp=A49C1F8E3B72"
+        webdeck_pending_attempt_id: ""
+        webdeck_pending_device: ""
+        webdeck_pending_sas: ""
+        webdeck_pending_fp: ""
+        webdeck_connected: 2u64
+        webdeck_devices: devices
+        node_ready: true
+        node_label: "Node.js v26.13.1 ready"
+        status_message: "OBS Live (31.0.2) • Ready"
+        toast_msg: ""
+        toast_is_err: false
+        profiles: ["Default", "Audio & Media", "Just Chatting"]
+        selected_profile_idx: 0u64
+        grid_cols: 5
+        grid_rows: 3
+        page_names: ["Page 1", "Alerts & Chat"]
+        active_page_idx: 0u64
+        folder_path: []
+        in_folder: false
+        can_undo: true
+        can_redo: false
+        screen_locked: false
+        allow_while_locked: false
+        keep_in_tray_on_close: true
+        start_minimized_to_tray: false
+        config_path: "%APPDATA%\\PoundControl\\config.json"
+        active_hotkeys_count: 6u64
+        check_updates_startup: true
+        check_plugin_updates_startup: true
+        update_available: false
+        update_latest_version: "0.2.1"
+        update_notes: "Blood native desktop runtime with Obsidian Slate UI, WebView2 PI feature reduction, and full Android/Wear OS compatibility."
+        color_palette: fixture_palette
+        slots
+        dials
+        selection: .Keypad { row: 0, col: 0 }
+        pressed_slot_key: ""
+        catalog_query: ""
+        catalog_groups: groups
+        inspector_title: "Gaming"
+        inspector_subtitle: "ACTIVE"
+        inspector_scene_query: ""
+        inspector_target_idx: 0u64
+        inspector_icon_uri: "builtin://gamepad"
+        inspector_override_icon: false
+        inspector_accent_hex: "#38BDF8"
+        inspector_hotkey: "Ctrl+Shift+1"
+        inspector_fields: []
+        inspector_general_open: true
+        inspector_appearance_open: true
+        plugins
+        selected_plugin_cfg_idx: 0u64
+        selected_plugin_cfg_uuid: "com.github.mrpoundsign.towncrier.wasm"
+        plugin_configs: fixture_plugin_configs
+        open_plugin_select_key: ""
+        curated_query: ""
+        curated_plugins: curated
+        wasm_allowed_hosts: "127.0.0.1:8765, localhost:8765, id.twitch.tv, api.twitch.tv"
+        wasm_extra_paths: ""
+        audio_devices: ["System Default", "VB-Cable Input (VB-Audio Virtual Cable)", "Studio Headphones (DAC)"]
+        selected_audio_device_idx: 1u64
+        soundboard_master_vol: 0.80
+        apps_default_shell: "PowerShell / Bash"
+        multi_title: "Sequence: Go Live"
+        multi_continue_on_error: false
+        multi_steps: multi_steps
+        multi_selected_idx: 0u64
+        icon_query: ""
+        icon_pack_filter_idx: 0u64
+        icon_tint_idx: 0u64
+        icon_items: icons
+        icon_selected_idx: 0u64
+        icon_packs: packs
+        icon_packs_query: ""
+        new_pack_name: ""
+        new_pack_id: ""
+        new_pack_author: ""
+        new_pack_license: "CC-BY-4.0"
+        new_pack_desc: ""
+        hk_ctrl: true
+        hk_shift: true
+        hk_alt: false
+        hk_win: false
+        hk_key: "1"
+        log_level_idx: 0u64
+        log_query: ""
+        logs
+        new_profile_name: ""
+        draft_cols: "5"
+        draft_rows: "3"
+        icon_textures: Map.new()
+        icon_failed: Set.new()
+        pending_cmds: []
+    }
+    sync_inspector_from_selection(mut st)
+    refresh_webdeck_qr_cache(mut st)
+    st
+}

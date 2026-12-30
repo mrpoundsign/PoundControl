@@ -1,0 +1,142 @@
+namespace pc_tile
+
+// Tile/button image, SVG, title/state compositor, and signed icon pack manager.
+//
+// Integration note for Wave 2/3 consumers (`pc-app`, `pc-webdeck`, `pc-desktop`):
+// This package is intentionally self-contained with respect to `pc-deck` and `pc-plugin`
+// so Wave 1 can compile cleanly without coupling to domain struct churn. Callers map
+// fields from `pc_plugin.TileVisual` / `pc_deck.Button` directly into `TileSpec`.
+
+pub const VERSION: str = "0.2.1"
+pub const DEFAULT_TILE_SIZE: u64 = 144
+
+pub fn version() -> str {
+    VERSION
+}
+
+/// Errors returned by tile decoding, rendering, asset import, and icon pack operations.
+@derive(Eq, Show)
+pub enum TileError {
+    EmptyInput
+    InvalidUri { reason: str }
+    InvalidPath { path: str, reason: str }
+    UnsupportedFormat { ext: str }
+    PayloadTooLarge { size: u64, limit: u64 }
+    DecodeFailed { detail: str }
+    EncodeFailed { detail: str }
+    IoFailed { detail: str }
+    NotFound { what: str }
+    InvalidJson { detail: str }
+    InvalidSignature { reason: str }
+    Sha256Mismatch { id: str, got: str, want: str }
+    InsecureUrl { url: str }
+    InvalidArchive { detail: str }
+    InvalidManifest { detail: str }
+}
+
+pub fn tile_error_message(e: TileError) -> str {
+    match e {
+        .EmptyInput => "empty input",
+        .InvalidUri { reason } => "invalid URI: $reason",
+        .InvalidPath { path, reason } => "invalid path '$path': $reason",
+        .UnsupportedFormat { ext } => "unsupported image format '$ext'",
+        .PayloadTooLarge { size, limit } => "payload size $size exceeds limit $limit",
+        .DecodeFailed { detail } => "decode failed: $detail",
+        .EncodeFailed { detail } => "encode failed: $detail",
+        .IoFailed { detail } => "I/O failed: $detail",
+        .NotFound { what } => "not found: $what",
+        .InvalidJson { detail } => "invalid JSON: $detail",
+        .InvalidSignature { reason } => "invalid signature: $reason",
+        .Sha256Mismatch { id, got, want } => "sha256 mismatch for '$id': got $got, want $want",
+        .InsecureUrl { url } => "insecure URL not allowed: $url",
+        .InvalidArchive { detail } => "invalid archive: $detail",
+        .InvalidManifest { detail } => "invalid manifest: $detail",
+    }
+}
+
+/// Straight-alpha RGBA8 color.
+@derive(Copy, Eq, Show)
+pub struct RgbaColor {
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+    pub a: u8,
+}
+
+pub fn rgba_color(r: u8, g: u8, b: u8, a: u8) -> RgbaColor {
+    RgbaColor { r, g, b, a }
+}
+
+/// Tightly packed straight-alpha RGBA8 pixel buffer (width * height * 4 bytes).
+@derive(Eq)
+pub struct RgbaBuffer {
+    pub width: u64,
+    pub height: u64,
+    pub pixels: Vec<u8>,
+}
+
+pub fn rgba_buffer_new(width: u64, height: u64, fill: RgbaColor) -> RgbaBuffer {
+    let total = width * height * 4
+    let pixels = Vec.with_capacity<u8>(total)
+    for _ in 0..(width * height) {
+        pixels.push(fill.r)
+        pixels.push(fill.g)
+        pixels.push(fill.b)
+        pixels.push(fill.a)
+    }
+    RgbaBuffer { width, height, pixels }
+}
+
+pub fn RgbaBuffer.get_pixel(buf: RgbaBuffer, x: u64, y: u64) -> RgbaColor {
+    if x >= buf.width || y >= buf.height {
+        return RgbaColor { r: 0, g: 0, b: 0, a: 0 }
+    }
+    let idx = (y * buf.width + x) * 4
+    RgbaColor {
+        r: buf.pixels[idx],
+        g: buf.pixels[idx + 1],
+        b: buf.pixels[idx + 2],
+        a: buf.pixels[idx + 3],
+    }
+}
+
+pub fn RgbaBuffer.set_pixel(mut buf: RgbaBuffer, x: u64, y: u64, c: RgbaColor) {
+    if x >= buf.width || y >= buf.height {
+        return
+    }
+    let idx = (y * buf.width + x) * 4
+    buf.pixels[idx] = c.r
+    buf.pixels[idx + 1] = c.g
+    buf.pixels[idx + 2] = c.b
+    buf.pixels[idx + 3] = c.a
+}
+
+pub fn RgbaBuffer.blend_pixel(mut buf: RgbaBuffer, x: u64, y: u64, src: RgbaColor) {
+    if x >= buf.width || y >= buf.height || src.a == 0 {
+        return
+    }
+    if src.a == 255 {
+        buf.set_pixel(x, y, src)
+        return
+    }
+    let idx = (y * buf.width + x) * 4
+    let dr = buf.pixels[idx].to_u64()
+    let dg = buf.pixels[idx + 1].to_u64()
+    let db = buf.pixels[idx + 2].to_u64()
+    let da = buf.pixels[idx + 3].to_u64()
+
+    let sa = src.a.to_u64()
+    let inv = 255 - sa
+    let out_a = sa + (da * inv + 127) / 255
+    if out_a == 0 {
+        return
+    }
+    let out_r = (src.r.to_u64() * sa + dr * da * inv / 255 + out_a / 2) / out_a
+    let out_g = (src.g.to_u64() * sa + dg * da * inv / 255 + out_a / 2) / out_a
+    let out_b = (src.b.to_u64() * sa + db * da * inv / 255 + out_a / 2) / out_a
+
+    buf.pixels[idx] = std.num.clamp(out_r, 0, 255).to_u8()
+    buf.pixels[idx + 1] = std.num.clamp(out_g, 0, 255).to_u8()
+    buf.pixels[idx + 2] = std.num.clamp(out_b, 0, 255).to_u8()
+    buf.pixels[idx + 3] = std.num.clamp(out_a, 0, 255).to_u8()
+}
