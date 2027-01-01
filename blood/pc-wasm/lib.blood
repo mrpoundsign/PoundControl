@@ -8,5 +8,5 @@ namespace pc_wasm
 // hot-reload discovery, and `pc-tls` network transport.
 
 pub fn version() -> str {
-    "0.2.1"
+    "0.3.0"
 }

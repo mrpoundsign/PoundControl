@@ -3,7 +3,7 @@ namespace pc_sdplugin
 // Elgato Stream Deck SDK v2/v3 plugin host, HTML Property Inspector schema scraper,
 // safe .streamDeckPlugin archive installer, Node.js runtime discovery, and OpenAction catalogue.
 
-pub const VERSION: str = "0.2.1"
+pub const VERSION: str = "0.3.0"
 pub const HOST_PLUGIN_UUID: str = "com.github.mrpoundsign.poundcontrol.sdplugin"
 pub const VIRTUAL_DEVICE_ID: str = "poundcontrol-virtual-0"
 pub const DEFAULT_MIN_NODE_MAJOR: i64 = 20

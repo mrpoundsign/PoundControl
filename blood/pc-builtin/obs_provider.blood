@@ -228,7 +228,7 @@ pub fn obs_manifest() -> pc_plugin.Manifest {
     pc_plugin.Manifest {
         uuid: OBS_PLUGIN_UUID,
         name: "OBS Studio (WebSocket v5)",
-        version: "0.2.1",
+        version: "0.3.0",
         author: "PoundControl",
         description: "Control OBS Studio scenes, sources, audio, stream/record, replay buffer, virtual cam, hotkeys, and screenshots via WebSocket v5.",
         icon: "",

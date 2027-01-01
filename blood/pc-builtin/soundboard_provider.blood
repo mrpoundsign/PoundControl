@@ -69,7 +69,7 @@ pub fn soundboard_manifest() -> pc_plugin.Manifest {
     pc_plugin.Manifest {
         uuid: SOUNDBOARD_PLUGIN_UUID,
         name: "Soundboard",
-        version: "0.2.1",
+        version: "0.3.0",
         author: "PoundControl",
         description: "Play WAV, MP3, OGG, and FLAC soundboard clips with polyphonic mixing, fade-out, and output device routing.",
         icon: "",

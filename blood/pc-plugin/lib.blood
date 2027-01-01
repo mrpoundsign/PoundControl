@@ -4,5 +4,5 @@ namespace pc_plugin
 // shared across built-in Blood plugins, Elgato .sdPlugin hosts, and wazero/wasmtime WASM plugins.
 
 pub fn version() -> str {
-    "0.2.1"
+    "0.3.0"
 }

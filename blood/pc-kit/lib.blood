@@ -8,5 +8,5 @@ namespace pc_kit
 //   full_bleed_art), rotary dial tile, collapsible action catalog group, modals, confirms, toasts
 
 pub fn version() -> str {
-    "0.2.1"
+    "0.3.0"
 }

@@ -533,7 +533,7 @@ test "MemFs atomic save load POUNDCONTROL_CONFIG_DIR screen lock and memory secr
         assert rec.len() == 1u64
         assert rec[0].status == .NotInstalled
 
-        let rel_json = "{\"tag_name\":\"v0.3.0\",\"name\":\"v0.3.0\",\"body\":\"Release notes\",\"assets\":[]}"
+        let rel_json = "{\"tag_name\":\"v0.4.0\",\"name\":\"v0.4.0\",\"body\":\"Release notes\",\"assets\":[]}"
         let upd = ctrl.check_app_update_offline(rel_json, "", "windows", "amd64")
         assert upd is .UpdateAvailable { .. }
 

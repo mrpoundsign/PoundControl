@@ -26,7 +26,7 @@ pub shareable extern service TlsSys {
 }
 
 pub fn version() -> str {
-    "0.2.1"
+    "0.3.0"
 }
 
 /// Optional TLS verification overrides (e.g. for local self-signed OBS/webhook endpoints).

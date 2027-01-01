@@ -12,7 +12,7 @@ namespace pc_platform
 // NOTE: Downstream packages importing pc-platform require `allow_ffi: true` on the dependency.
 
 pub fn version() -> str {
-    "0.2.1"
+    "0.3.0"
 }
 
 shareable extern service HotkeySys {

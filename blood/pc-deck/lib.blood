@@ -4,5 +4,5 @@ namespace pc_deck
 // and atomic JSON persistence (std.json + std.sys.Fs).
 
 pub fn version() -> str {
-    "0.2.1"
+    "0.3.0"
 }

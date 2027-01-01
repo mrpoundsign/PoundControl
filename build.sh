@@ -51,7 +51,7 @@ resolve_app_version() {
             return 0
         fi
     fi
-    echo "0.2.1"
+    echo "0.3.0"
 }
 
 run_lint() {

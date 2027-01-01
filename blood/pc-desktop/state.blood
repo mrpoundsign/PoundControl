@@ -1548,7 +1548,7 @@ pub fn docshots_fixture() -> DesktopState {
         PluginConfigVM {
             uuid: "com.github.mrpoundsign.poundcontrol.apps"
             name: "App & System Control"
-            version: "0.2.1"
+            version: "0.3.0"
             author: "PoundControl"
             description: "Default execution shell and URL safety options for app launchers and scripts."
             kind_label: "Built-in"
@@ -1560,7 +1560,7 @@ pub fn docshots_fixture() -> DesktopState {
         PluginConfigVM {
             uuid: "com.github.mrpoundsign.poundcontrol.soundboard"
             name: "Soundboard"
-            version: "0.2.1"
+            version: "0.3.0"
             author: "PoundControl"
             description: "Audio output device routing and master mixer volume for polyphonic playback."
             kind_label: "Built-in"
@@ -1650,7 +1650,7 @@ pub fn docshots_fixture() -> DesktopState {
     ]
 
     let logs: Vec<LogRowVM> = [
-        LogRowVM { seq: 1u64, timestamp: "18:00:01", level: "INFO", source: "app", message: "PoundControl Blood Studio v0.2.1 started" }
+        LogRowVM { seq: 1u64, timestamp: "18:00:01", level: "INFO", source: "app", message: "PoundControl Blood Studio v0.3.0 started" }
         LogRowVM { seq: 2u64, timestamp: "18:00:01", level: "INFO", source: "builtin", message: "Registered 4 built-in providers (33 actions)" }
         LogRowVM { seq: 3u64, timestamp: "18:00:02", level: "INFO", source: "obs", message: "Connected to OBS WebSocket v5 (127.0.0.1:4455, v31.0.2)" }
         LogRowVM { seq: 4u64, timestamp: "18:00:02", level: "INFO", source: "wasm", message: "Loaded TownCrier & Twitch WASM reactors (Ed25519 verified)" }
@@ -1660,7 +1660,7 @@ pub fn docshots_fixture() -> DesktopState {
     ]
 
     let st = DesktopState {
-        version_str: "v0.2.1"
+        version_str: "v0.3.0"
         active_tab: .Control
         settings_tab: .General
         active_modal: .None
@@ -1722,7 +1722,7 @@ pub fn docshots_fixture() -> DesktopState {
         check_updates_startup: true
         check_plugin_updates_startup: true
         update_available: false
-        update_latest_version: "0.2.1"
+        update_latest_version: "0.3.0"
         update_notes: "Blood native desktop runtime with Obsidian Slate UI, WebView2 PI feature reduction, and full Android/Wear OS compatibility."
         color_palette: fixture_palette
         slots

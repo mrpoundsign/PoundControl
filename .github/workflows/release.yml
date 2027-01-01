@@ -27,7 +27,7 @@ jobs:
             RAW_VER="${TAG_NAME#v}"
             IS_TAG="true"
           else
-            RAW_VER="0.2.1-snapshot"
+            RAW_VER="0.3.0-snapshot"
             TAG_NAME="v${RAW_VER}"
             IS_TAG="false"
           fi

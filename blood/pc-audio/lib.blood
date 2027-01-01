@@ -10,7 +10,7 @@ namespace pc_audio
 // NOTE: Downstream packages importing pc-audio require `allow_ffi: true` on the dependency.
 
 pub fn version() -> str {
-    "0.2.1"
+    "0.3.0"
 }
 
 shareable extern service WinAudioSys {

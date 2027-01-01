@@ -50,7 +50,7 @@ pub fn core_manifest() -> pc_plugin.Manifest {
     pc_plugin.Manifest {
         uuid: CORE_PLUGIN_UUID,
         name: "Core Navigation & Actions",
-        version: "0.2.1",
+        version: "0.3.0",
         author: "PoundControl",
         description: "Built-in page, profile, folder, multi-action, delay, and counter actions.",
         icon: "",

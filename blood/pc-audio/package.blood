@@ -1,6 +1,6 @@
 Package {
     name: "pc_audio"
-    version: "0.2.1"
+    version: "0.3.0"
     deps: [
         Dep { name: "audio", source: .Blood }
         Dep { name: "flac", source: .Blood }

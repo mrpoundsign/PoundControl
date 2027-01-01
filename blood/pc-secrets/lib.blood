@@ -9,7 +9,7 @@ namespace pc_secrets
 //   pkg/secrets/keyring.go semantics.
 
 pub fn version() -> str {
-    "0.2.1"
+    "0.3.0"
 }
 
 pub const SERVICE_NAME: str = "PoundControl"

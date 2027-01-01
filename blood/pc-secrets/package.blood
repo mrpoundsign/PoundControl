@@ -1,6 +1,6 @@
 Package {
     name: "pc_secrets"
-    version: "0.2.1"
+    version: "0.3.0"
     ffi: Ffi {
         symbols: [
             "pc_secret_set"

@@ -61,7 +61,7 @@ pub fn apps_manifest() -> pc_plugin.Manifest {
     pc_plugin.Manifest {
         uuid: APPS_PLUGIN_UUID,
         name: "App & System Control",
-        version: "0.2.1",
+        version: "0.3.0",
         author: "PoundControl",
         description: "Launch apps/scripts, open URLs, call HTTP/WebSocket webhooks, send hotkeys/text, control media, and copy to clipboard.",
         icon: "",

@@ -12,7 +12,7 @@ fn hex20(h: [u8; 20]) -> str {
 }
 
 test "pc_tls version and TlsOptions helpers" {
-    assert version() == "0.2.1"
+    assert version() == "0.3.0"
     let s = TlsOptions.strict()
     assert !s.insecure_skip_verify && s.ca_pem.is_empty()
     let ins = TlsOptions.insecure()

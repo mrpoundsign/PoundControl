@@ -81,7 +81,7 @@ function Get-AppVersion {
             return $match.Matches[0].Groups[1].Value.TrimStart('v')
         }
     }
-    return "0.2.1"
+    return "0.3.0"
 }
 
 function New-WinResSyso {
