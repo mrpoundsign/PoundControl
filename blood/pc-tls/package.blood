@@ -15,6 +15,10 @@ Package {
             libs: ["dl"]
             c_flags: ["-O2", "-Wall"]
         }
+        macos: Link {
+            c_sources: ["tls_bridge.c"]
+            c_flags: ["-O2", "-Wall"]
+        }
         windows: Link {
             c_sources: ["tls_bridge.c"]
             libs: ["ws2_32", "secur32", "crypt32"]

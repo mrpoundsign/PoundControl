@@ -902,6 +902,8 @@ static int load_openssl(void) {
     g_ssl.loaded = 1;
     g_ssl.lib = dlopen("libssl.so.3", RTLD_NOW | RTLD_LOCAL);
     if (!g_ssl.lib) g_ssl.lib = dlopen("libssl.so.1.1", RTLD_NOW | RTLD_LOCAL);
+    if (!g_ssl.lib) g_ssl.lib = dlopen("libssl.3.dylib", RTLD_NOW | RTLD_LOCAL);
+    if (!g_ssl.lib) g_ssl.lib = dlopen("/opt/homebrew/opt/openssl@3/lib/libssl.3.dylib", RTLD_NOW | RTLD_LOCAL);
     if (!g_ssl.lib) {
         set_err("could not dlopen libssl.so.3");
         return 0;
@@ -941,6 +943,8 @@ static int load_libcrypto(void) {
     g_crypto.loaded = 1;
     g_crypto.lib = dlopen("libcrypto.so.3", RTLD_NOW | RTLD_LOCAL);
     if (!g_crypto.lib) g_crypto.lib = dlopen("libcrypto.so.1.1", RTLD_NOW | RTLD_LOCAL);
+    if (!g_crypto.lib) g_crypto.lib = dlopen("libcrypto.3.dylib", RTLD_NOW | RTLD_LOCAL);
+    if (!g_crypto.lib) g_crypto.lib = dlopen("/opt/homebrew/opt/openssl@3/lib/libcrypto.3.dylib", RTLD_NOW | RTLD_LOCAL);
     if (!g_crypto.lib) {
         set_err("could not dlopen libcrypto.so.3 for custom CA PEM");
         return 0;

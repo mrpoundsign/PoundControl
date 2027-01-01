@@ -42,6 +42,10 @@ Package {
             libs: ["dl"]
             c_flags: ["-O2", "-Wall", "-Wextra"]
         }
+        macos: Link {
+            c_sources: ["audio_bridge.c"]
+            c_flags: ["-O2", "-Wall", "-Wextra"]
+        }
         windows: Link {
             c_sources: ["audio_bridge.c"]
             libs: ["winmm", "mfplat", "mfreadwrite", "mfuuid", "ole32"]

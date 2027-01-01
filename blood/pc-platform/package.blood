@@ -52,6 +52,10 @@ Package {
             libs: ["dl"]
             c_flags: ["-O2", "-Wall", "-Wextra"]
         }
+        macos: Link {
+            c_sources: ["platform_bridge.c", "webview2_bridge.c"]
+            c_flags: ["-O2", "-Wall", "-Wextra"]
+        }
         windows: Link {
             c_sources: ["platform_bridge.c", "webview2_bridge.c"]
             libs: ["user32", "kernel32", "gdi32", "shell32", "ole32", "advapi32", "wtsapi32", "comdlg32", "shlwapi", "ws2_32", "iphlpapi"]

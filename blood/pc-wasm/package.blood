@@ -31,6 +31,11 @@ Package {
             libs: ["m"]
             c_flags: ["-O3", "-Wall", "-Wextra", "-std=c99"]
         }
+        macos: Link {
+            c_sources: ["wasm_vm.c"]
+            libs: ["m"]
+            c_flags: ["-O3", "-Wall", "-Wextra", "-std=c99"]
+        }
         windows: Link {
             c_sources: ["wasm_vm.c"]
             libs: ["bcrypt"]

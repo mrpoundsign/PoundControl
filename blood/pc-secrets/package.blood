@@ -13,6 +13,10 @@ Package {
             libs: ["dl"]
             c_flags: ["-O2", "-Wall"]
         }
+        macos: Link {
+            c_sources: ["secrets_bridge.c"]
+            c_flags: ["-O2", "-Wall"]
+        }
         windows: Link {
             c_sources: ["secrets_bridge.c"]
             libs: ["advapi32"]
