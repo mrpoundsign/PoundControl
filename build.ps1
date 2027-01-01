@@ -1,15 +1,19 @@
 # PoundControl Build Script (PowerShell)
+# Builds the native Blood Desktop Studio GUI (blood/pc-desktop), the slim Go
+# Windows Guided Setup Installer (cmd/installer), example WASI WASM plugins,
+# and Android/Wear OS Companion APKs.
+#
 # Usage:
-#   .\build.ps1                  # Run lint, tests, and build Desktop Studio GUI
-#   .\build.ps1 -Target gui      # Build Desktop Studio GUI (with Zig CGo) -> build\bin\poundcontrol.exe
-#   .\build.ps1 -Target installer # Build Windows Guided Setup Installer -> build\bin\PoundControl-Setup.exe
-#   .\build.ps1 -Target wasm     # Build example WebAssembly plugins (WASI reactor) -> build\bin\*.wasm
-#   .\build.ps1 -Target android  # Test & build Android Companion APK -> build\bin\poundcontrol-android.apk
-#   .\build.ps1 -Target test     # Run all unit & headless UI tests
-#   .\build.ps1 -Target screenshots # Generate isolated desktop documentation screenshots -> docs\screenshots\
-#   .\build.ps1 -Target screenshots-mobile # Generate isolated Android & Wear OS screenshots -> docs\screenshots\
-#   .\build.ps1 -Target lint     # Run go fix -diff & golangci-lint-v2
-#   .\build.ps1 -Target clean    # Clean build artifacts
+#   .\build.ps1                    # Run lint, tests, and build Blood Desktop Studio GUI
+#   .\build.ps1 -Target gui        # Build Blood Desktop Studio GUI -> build\bin\PoundControl-blood.exe & poundcontrol.exe
+#   .\build.ps1 -Target installer  # Pack Blood binary into Go Setup Installer -> build\bin\PoundControl-Setup.exe
+#   .\build.ps1 -Target wasm       # Build example WebAssembly plugins (WASI reactor) -> build\bin\pomodoro.wasm
+#   .\build.ps1 -Target android    # Test & build Android & Wear OS Companion APKs -> build\bin\*.apk
+#   .\build.ps1 -Target test       # Run Go installer tests + Blood check & tests
+#   .\build.ps1 -Target screenshots        # Generate isolated Blood docshots -> docs\screenshots\
+#   .\build.ps1 -Target screenshots-mobile # Generate isolated Wear OS docshots -> docs\screenshots\
+#   .\build.ps1 -Target lint       # Run Go installer lint + Blood lint
+#   .\build.ps1 -Target clean      # Clean build artifacts
 
 param(
     [ValidateSet("all", "gui", "installer", "wasm", "android", "test", "screenshots", "screenshots-mobile", "lint", "clean")]
@@ -27,29 +31,44 @@ function Find-Tool($name, $fallbackPaths) {
     return $null
 }
 
-# Resolve Go
-$GoExe = Find-Tool "go" @("C:\Program Files\Go\bin\go.exe")
-if (-not $GoExe) {
-    Write-Error "Go executable not found. Please install Go or ensure it is in PATH."
-}
-
 # Refresh PATH with User & Machine environment variables
 $userPath = [System.Environment]::GetEnvironmentVariable("Path", "User")
 $sysPath = [System.Environment]::GetEnvironmentVariable("Path", "Machine")
 $env:Path = "$userPath;$sysPath;$env:Path"
 
+$GoExe = Find-Tool "go" @("C:\Program Files\Go\bin\go.exe")
+$BloodExe = Find-Tool "blood" @(
+    (Join-Path $env:LOCALAPPDATA "Programs\Blood\bin\blood.exe"),
+    "C:\Users\mrpou\AppData\Local\Programs\Blood\bin\blood.exe"
+)
+
+$BloodDir = Join-Path $PSScriptRoot "blood"
 $BuildDir = Join-Path $PSScriptRoot "build"
 $BinDir = Join-Path $BuildDir "bin"
 if (-not (Test-Path $BuildDir)) { New-Item -ItemType Directory -Path $BuildDir | Out-Null }
 if (-not (Test-Path $BinDir)) { New-Item -ItemType Directory -Path $BinDir | Out-Null }
 
-# Resolve Zig (for CGo GUI builds)
+$GoPkgs = @("./cmd/installer/...", "./internal/version/...", "./assets/...")
+
+# Resolve Zig (for Go installer CGo builds)
 $wingetZig = Get-ChildItem "$env:LOCALAPPDATA\Microsoft\WinGet\Packages\zig*" -Recurse -Filter "zig.exe" -ErrorAction SilentlyContinue |
     Select-Object -First 1 -ExpandProperty FullName
 $ZigExe = Find-Tool "zig" @(
     $wingetZig,
     "C:\Program Files\zig\zig.exe"
 )
+
+function Require-Go {
+    if (-not $GoExe) {
+        Write-Error "Go executable not found. Please install Go or ensure it is in PATH."
+    }
+}
+
+function Require-Blood {
+    if (-not $BloodExe) {
+        Write-Error "Blood executable not found. Please install Blood or ensure it is in PATH."
+    }
+}
 
 function Get-AppVersion {
     if ($env:VERSION) {
@@ -72,6 +91,7 @@ function New-WinResSyso {
         [string]$Description,
         [string]$OriginalFilename
     )
+    Require-Go
     $iconPath = Join-Path $PSScriptRoot "assets\icon.png"
     if (-not (Test-Path $iconPath)) { return }
 
@@ -105,54 +125,27 @@ function Enable-CGoToolchain {
 }
 
 function Build-GUI {
-    Write-Host "`n==> Building PoundControl Desktop Studio GUI (with CGo)..." -ForegroundColor Cyan
-    Enable-CGoToolchain
-
-    if (-not (Test-Path $BinDir)) { New-Item -ItemType Directory -Path $BinDir | Out-Null }
-    $outPath = Join-Path $BinDir "poundcontrol.exe"
-    $sysoPrefix = Join-Path $PSScriptRoot "cmd\poundcontrol\rsrc"
-    $sysoPath = "${sysoPrefix}_windows_amd64.syso"
-    $ldflags = "-s -w -H=windowsgui -extldflags=-Wl,--subsystem,windows"
-    if ($env:VERSION) {
-        $ver = $env:VERSION.TrimStart('v')
-        $ldflags = "$ldflags -X github.com/mrpoundsign/PoundControl/internal/version.Version=$ver"
+    Write-Host "`n==> Building native Blood PoundControl Desktop Studio GUI..." -ForegroundColor Cyan
+    $bloodBuildScript = Join-Path $PSScriptRoot "blood\scripts\build-windows.ps1"
+    & $bloodBuildScript
+    if ($LASTEXITCODE -ne 0) {
+        Write-Error "Failed to build PoundControl-blood.exe."
     }
-    try {
-        New-WinResSyso -OutPrefix $sysoPrefix -ProductName "PoundControl" -Description "PoundControl Macro & Stream Deck Studio" -OriginalFilename "poundcontrol.exe"
-        & $GoExe build -trimpath -ldflags="$ldflags" -o $outPath ./cmd/poundcontrol
-        if ($LASTEXITCODE -eq 0) {
-            Write-Host "[OK] Successfully built $outPath" -ForegroundColor Green
-        } else {
-            Write-Error "Failed to build poundcontrol.exe."
-        }
-    } finally {
-        Remove-Item $sysoPath -Force -ErrorAction SilentlyContinue
-    }
+    $bloodExeOut = Join-Path $BinDir "PoundControl-blood.exe"
+    $canonExeOut = Join-Path $BinDir "poundcontrol.exe"
+    Copy-Item -Force $bloodExeOut $canonExeOut
+    Write-Host "[OK] Successfully built $bloodExeOut (and $canonExeOut)" -ForegroundColor Green
 }
 
 function Build-Installer {
-    $srcKind = if ($env:INSTALLER_SOURCE) { $env:INSTALLER_SOURCE.ToLowerInvariant() } else { "blood" }
-    if ($srcKind -eq "blood") {
-        $guiExe = Join-Path $BinDir "PoundControl-blood.exe"
-        if ($env:SKIP_BLOOD_BUILD -ne "1" -or -not (Test-Path $guiExe)) {
-            $bloodBuildScript = Join-Path $PSScriptRoot "blood\scripts\build-windows.ps1"
-            Write-Host "`n==> Building Blood Windows binary (PoundControl-blood.exe)..." -ForegroundColor Cyan
-            & $bloodBuildScript
-            if ($LASTEXITCODE -ne 0) {
-                Write-Error "Failed to build PoundControl-blood.exe."
-            }
-        }
-    } elseif ($srcKind -eq "go") {
-        $guiExe = Join-Path $BinDir "poundcontrol.exe"
-        if (-not (Test-Path $guiExe)) {
-            Build-GUI
-        }
-    } else {
-        Write-Error "Unknown INSTALLER_SOURCE '$srcKind' (expected 'blood' or 'go')."
+    Require-Go
+    $guiExe = Join-Path $BinDir "PoundControl-blood.exe"
+    if ($env:SKIP_BLOOD_BUILD -ne "1" -or -not (Test-Path $guiExe)) {
+        Build-GUI
     }
 
     $appVer = Get-AppVersion
-    Write-Host "`n==> Building PoundControl Windows Guided Setup Installer ($srcKind, v$appVer)..." -ForegroundColor Cyan
+    Write-Host "`n==> Building PoundControl Windows Guided Setup Installer (v$appVer)..." -ForegroundColor Cyan
     Enable-CGoToolchain
 
     $payloadDir = Join-Path $PSScriptRoot "cmd\installer\payload"
@@ -196,6 +189,7 @@ function Build-Installer {
 }
 
 function Build-Wasm {
+    Require-Go
     Write-Host "`n==> Building example WebAssembly plugins (WASI reactor)..." -ForegroundColor Cyan
     if (-not (Test-Path $BinDir)) { New-Item -ItemType Directory -Path $BinDir | Out-Null }
     $outPath = Join-Path $BinDir "pomodoro.wasm"
@@ -220,22 +214,38 @@ function Build-Wasm {
 }
 
 function Run-Tests {
-    Write-Host "`n==> Running unit and headless UI tests..." -ForegroundColor Cyan
+    Require-Go
+    Require-Blood
+    Write-Host "`n==> Running Go installer unit tests..." -ForegroundColor Cyan
     Enable-CGoToolchain
-    & $GoExe test -count=1 ./cmd/... ./internal/... ./pkg/...
-    if ($LASTEXITCODE -eq 0) {
-        Write-Host "[OK] All tests passed!" -ForegroundColor Green
-    } else {
-        Write-Error "Tests failed."
+    & $GoExe test -count=1 @GoPkgs
+    if ($LASTEXITCODE -ne 0) {
+        Write-Error "Go installer tests failed."
     }
+    Write-Host "[OK] Go installer tests passed!" -ForegroundColor Green
+
+    Write-Host "`n==> Running Blood check & tests..." -ForegroundColor Cyan
+    Push-Location $BloodDir
+    try {
+        & $BloodExe check
+        if ($LASTEXITCODE -ne 0) { Write-Error "Blood check failed." }
+        & $BloodExe test --timeout 60
+        if ($LASTEXITCODE -ne 0) { Write-Error "Blood tests failed." }
+    } finally {
+        Pop-Location
+    }
+    Write-Host "[OK] Blood tests passed!" -ForegroundColor Green
 }
 
 function Generate-Screenshots {
-    Write-Host "`n==> Generating isolated documentation screenshots into docs\screenshots\..." -ForegroundColor Cyan
-    Enable-CGoToolchain
+    Write-Host "`n==> Generating isolated Blood documentation screenshots into docs\screenshots\..." -ForegroundColor Cyan
+    $guiExe = Join-Path $BinDir "PoundControl-blood.exe"
+    if (-not (Test-Path $guiExe)) {
+        Build-GUI
+    }
     $shotsDir = Join-Path $PSScriptRoot "docs\screenshots"
     if (-not (Test-Path $shotsDir)) { New-Item -ItemType Directory -Path $shotsDir -Force | Out-Null }
-    & $GoExe test -tags docshots -count=1 -run '^TestGenerateDocShots$' ./internal/ui
+    & $guiExe --screenshot $shotsDir
     if ($LASTEXITCODE -ne 0) {
         Write-Error "Screenshot generation failed."
     }
@@ -244,31 +254,42 @@ function Generate-Screenshots {
 }
 
 function Run-Lint {
-    Write-Host "`n==> Verifying code modernizations (go fix -diff)..." -ForegroundColor Cyan
+    Require-Go
+    Require-Blood
+    Write-Host "`n==> Verifying Go installer code modernizations (go fix -diff)..." -ForegroundColor Cyan
     Enable-CGoToolchain
-    $fixDiff = & $GoExe fix -diff ./cmd/... ./internal/... ./pkg/...
+    $fixDiff = & $GoExe fix -diff @GoPkgs
     if ($LASTEXITCODE -ne 0) {
         Write-Error "go fix -diff failed."
     }
     if ($fixDiff) {
         Write-Host $fixDiff
-        Write-Error "Unfixed code modernization diffs found. Run 'go fix ./cmd/... ./internal/... ./pkg/...' to apply them."
+        Write-Error "Unfixed code modernization diffs found. Run 'go fix $($GoPkgs -join ' ')' to apply them."
     }
-    Write-Host "[OK] Code modernizations verified!" -ForegroundColor Green
+    Write-Host "[OK] Go code modernizations verified!" -ForegroundColor Green
 
-    Write-Host "`n==> Running golangci-lint-v2..." -ForegroundColor Cyan
+    Write-Host "`n==> Running golangci-lint-v2 on Go installer packages..." -ForegroundColor Cyan
     $linter = Find-Tool "golangci-lint-v2" @(
         (Join-Path $env:USERPROFILE "go\bin\golangci-lint-v2.exe")
     )
     if (-not $linter) {
         Write-Error "golangci-lint-v2 not found in PATH or ~/go/bin."
     }
-    & $linter run ./cmd/... ./internal/... ./pkg/...
-    if ($LASTEXITCODE -eq 0) {
-        Write-Host "[OK] Lint passed!" -ForegroundColor Green
-    } else {
-        Write-Error "Lint checks failed."
+    & $linter run @GoPkgs
+    if ($LASTEXITCODE -ne 0) {
+        Write-Error "Go lint checks failed."
     }
+    Write-Host "[OK] Go lint passed!" -ForegroundColor Green
+
+    Write-Host "`n==> Running Blood lint..." -ForegroundColor Cyan
+    Push-Location $BloodDir
+    try {
+        & $BloodExe lint
+        if ($LASTEXITCODE -ne 0) { Write-Error "Blood lint failed." }
+    } finally {
+        Pop-Location
+    }
+    Write-Host "[OK] Blood lint passed!" -ForegroundColor Green
 }
 
 function Clean-Artifacts {
@@ -342,18 +363,12 @@ function Invoke-GradleAndroid {
 }
 
 function Generate-MobileScreenshots {
-    Write-Host "`n==> Generating isolated Android & Wear OS documentation screenshots into docs\screenshots\..." -ForegroundColor Cyan
-    Enable-CGoToolchain
+    Write-Host "`n==> Generating isolated Wear OS documentation screenshots into docs\screenshots\..." -ForegroundColor Cyan
     $shotsDir = Join-Path $PSScriptRoot "docs\screenshots"
     if (-not (Test-Path $shotsDir)) { New-Item -ItemType Directory -Path $shotsDir -Force | Out-Null }
 
-    & $GoExe test -tags docshots -count=1 -run '^TestGenerateWebDeckDocShots$' ./internal/webdeck
-    if ($LASTEXITCODE -ne 0) {
-        Write-Error "Android/WebDeck screenshot generation failed."
-    }
-
     Invoke-GradleAndroid -GradleArgs @(":wear:testDebugUnitTest", "-Ddocshots=true", "-Ddocshots.outDir=$shotsDir", "--tests", "*WearDocShotsTest", "--rerun-tasks", "--no-daemon")
-    Write-Host "[OK] Generated mobile & Wear OS screenshots in $shotsDir" -ForegroundColor Green
+    Write-Host "[OK] Generated Wear OS screenshots in $shotsDir" -ForegroundColor Green
 }
 
 function Build-Android {

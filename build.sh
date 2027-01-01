@@ -1,56 +1,41 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# PoundControl Build Script (Bash)
+# PoundControl Build Script (WSL / Linux / macOS)
+# Builds the native Blood Desktop Studio application (blood/pc-desktop) for Linux,
+# Windows, and macOS, plus the slim Go Windows Guided Setup Installer (cmd/installer)
+# and the example WASI WebAssembly plugin (examples/wasm-pomodoro).
+#
 # Usage:
-#   ./build.sh           # Run lint, tests, and build Desktop Studio GUI
-#   ./build.sh gui       # Build native Desktop Studio GUI into build/bin/poundcontrol
-#   ./build.sh gui-win   # Cross-compile Windows Desktop Studio GUI via MinGW into build/bin/poundcontrol.exe
-#   ./build.sh installer # Cross-compile Windows Guided Setup Installer via MinGW into build/bin/PoundControl-Setup.exe
-#   ./build.sh wasm      # Build example WebAssembly plugins (WASI reactor) into build/bin/*.wasm
-#   ./build.sh test        # Run unit & headless UI tests
-#   ./build.sh screenshots # Generate isolated desktop documentation screenshots -> docs/screenshots/
-#   ./build.sh screenshots-mobile # Generate isolated Android & Wear OS screenshots -> docs/screenshots/
-#   ./build.sh lint        # Run go fix -diff & golangci-lint-v2
-#   ./build.sh clean     # Clean build outputs
+#   ./build.sh               # Run lint, tests, and build native Linux/macOS Blood GUI
+#   ./build.sh gui           # Build native Blood GUI -> build/bin/poundcontrol
+#   ./build.sh gui-win       # Build/stage Blood Windows GUI -> build/bin/PoundControl-blood.exe & poundcontrol.exe
+#   ./build.sh installer     # Pack Blood Windows binary into Go PoundControl-Setup.exe
+#   ./build.sh package-linux # Build & package Linux Blood archive into dist/
+#   ./build.sh package-mac   # Build & package macOS Blood .app bundle into dist/
+#   ./build.sh wasm          # Build example WebAssembly plugin (WASI reactor) -> build/bin/pomodoro.wasm
+#   ./build.sh test          # Run Go installer tests (-race) + Blood check & tests
+#   ./build.sh screenshots   # Generate isolated headless Blood docshots -> docs/screenshots/
+#   ./build.sh screenshots-mobile # Generate isolated Wear OS docshots -> docs/screenshots/
+#   ./build.sh lint          # Run Go installer lint + Blood lint
+#   ./build.sh clean         # Clean build & dist outputs
 
 TARGET="${1:-all}"
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+BLOOD_DIR="$ROOT_DIR/blood"
 BUILD_DIR="$ROOT_DIR/build"
 BIN_DIR="$BUILD_DIR/bin"
+DIST_DIR="$ROOT_DIR/dist"
 mkdir -p "$BUILD_DIR" "$BIN_DIR"
 
-if ! command -v go &>/dev/null; then
-    if [ -x "/usr/local/go/bin/go" ]; then
-        export PATH="/usr/local/go/bin:$PATH"
-    elif [ -x "$HOME/go/bin/go" ]; then
-        export PATH="$HOME/go/bin:$PATH"
+# Ensure blood and Go toolchains are in PATH
+for dir in "$HOME/.blood/bin" "$HOME/go/bin" "/usr/local/go/bin"; do
+    if [ -d "$dir" ] && [[ ":$PATH:" != *":$dir:"* ]]; then
+        export PATH="$dir:$PATH"
     fi
-fi
-if [ -d "$HOME/go/bin" ]; then
-    export PATH="$PATH:$HOME/go/bin"
-fi
+done
 
-run_lint() {
-    echo "==> Verifying code modernizations (go fix -diff)..."
-    local DIFF
-    DIFF="$(go fix -diff ./cmd/... ./internal/... ./pkg/...)"
-    if [ -n "$DIFF" ]; then
-        echo "$DIFF"
-        echo "Error: Unfixed code modernization diffs found. Run 'go fix ./cmd/... ./internal/... ./pkg/...' to apply them."
-        exit 1
-    fi
-    echo "✓ Code modernizations verified!"
-
-    echo "==> Running golangci-lint-v2..."
-    if command -v golangci-lint-v2 &>/dev/null; then
-        golangci-lint-v2 run ./cmd/... ./internal/... ./pkg/...
-    else
-        echo "Error: golangci-lint-v2 not found in PATH"
-        exit 1
-    fi
-    echo "✓ Lint passed!"
-}
+GO_PKGS=(./cmd/installer/... ./internal/version/... ./assets/...)
 
 resolve_app_version() {
     if [ -n "${VERSION:-}" ]; then
@@ -67,6 +52,52 @@ resolve_app_version() {
         fi
     fi
     echo "0.2.1"
+}
+
+run_lint() {
+    echo "==> Verifying Go installer code modernizations (go fix -diff)..."
+    local DIFF
+    DIFF="$(go fix -diff "${GO_PKGS[@]}")"
+    if [ -n "$DIFF" ]; then
+        echo "$DIFF"
+        echo "Error: Unfixed code modernization diffs found. Run 'go fix ${GO_PKGS[*]}' to apply them."
+        exit 1
+    fi
+    echo "✓ Go code modernizations verified!"
+
+    echo "==> Running go vet on Go installer packages..."
+    go vet "${GO_PKGS[@]}"
+
+    echo "==> Running golangci-lint-v2 on Go installer packages..."
+    if command -v golangci-lint-v2 &>/dev/null; then
+        golangci-lint-v2 run "${GO_PKGS[@]}"
+    else
+        echo "Error: golangci-lint-v2 not found in PATH"
+        exit 1
+    fi
+    echo "✓ Go lint passed!"
+
+    echo "==> Running Blood lint..."
+    if ! command -v blood &>/dev/null; then
+        echo "Error: blood CLI not found in PATH"
+        exit 1
+    fi
+    (cd "$BLOOD_DIR" && blood lint)
+    echo "✓ Blood lint passed!"
+}
+
+run_tests() {
+    echo "==> Running Go installer unit tests..."
+    go test -race -count=1 "${GO_PKGS[@]}"
+    echo "✓ Go installer tests passed!"
+
+    echo "==> Running Blood check & tests..."
+    if ! command -v blood &>/dev/null; then
+        echo "Error: blood CLI not found in PATH"
+        exit 1
+    fi
+    (cd "$BLOOD_DIR" && blood check && blood test --timeout 60)
+    echo "✓ Blood tests passed!"
 }
 
 generate_winres_syso() {
@@ -94,32 +125,27 @@ generate_winres_syso() {
 }
 
 build_gui() {
-    echo "==> Building poundcontrol Desktop Studio GUI..."
-    local VER_LDFLAG=""
-    if [ -n "${VERSION:-}" ]; then
-        VER_LDFLAG=" -X github.com/mrpoundsign/PoundControl/internal/version.Version=${VERSION#v}"
-    fi
-    CGO_ENABLED=1 go build -trimpath -ldflags="-s -w${VER_LDFLAG}" -o "$BIN_DIR/poundcontrol" ./cmd/poundcontrol
+    echo "==> Building native Blood PoundControl Desktop Studio GUI..."
+    (cd "$BLOOD_DIR" && blood pkg fetch && blood build --release pc-desktop -o "$BIN_DIR/poundcontrol")
+    chmod +x "$BIN_DIR/poundcontrol"
     echo "✓ Successfully built $BIN_DIR/poundcontrol"
 }
 
 build_gui_win() {
-    echo "==> Building poundcontrol Desktop Studio GUI for Windows (via MinGW)..."
-    local SYSO_PREFIX="$ROOT_DIR/cmd/poundcontrol/rsrc"
-    trap 'rm -f "${SYSO_PREFIX}_windows_amd64.syso"' RETURN
-    generate_winres_syso "$SYSO_PREFIX" "PoundControl" "PoundControl Macro & Stream Deck Studio" "poundcontrol.exe"
-    local VER_LDFLAG=""
-    if [ -n "${VERSION:-}" ]; then
-        VER_LDFLAG=" -X github.com/mrpoundsign/PoundControl/internal/version.Version=${VERSION#v}"
+    echo "==> Preparing Blood Windows Desktop Studio GUI..."
+    if [ -n "${PREBUILT_WIN_BIN:-}" ] && [ -f "$PREBUILT_WIN_BIN" ]; then
+        echo "==> Using prebuilt Windows binary: $PREBUILT_WIN_BIN"
+        local SRC_ABS DST_ABS
+        SRC_ABS="$(readlink -f "$PREBUILT_WIN_BIN" 2>/dev/null || echo "$PREBUILT_WIN_BIN")"
+        DST_ABS="$(readlink -f "$BIN_DIR/PoundControl-blood.exe" 2>/dev/null || echo "$BIN_DIR/PoundControl-blood.exe")"
+        if [ "$SRC_ABS" != "$DST_ABS" ]; then
+            cp -f "$PREBUILT_WIN_BIN" "$BIN_DIR/PoundControl-blood.exe"
+        fi
+    elif [ "${SKIP_BLOOD_BUILD:-0}" != "1" ] || [ ! -f "$BIN_DIR/PoundControl-blood.exe" ]; then
+        bash "$BLOOD_DIR/scripts/build-windows.sh"
     fi
-    CC=x86_64-w64-mingw32-gcc CGO_ENABLED=1 GOOS=windows GOARCH=amd64 \
-        go build -trimpath -ldflags="-H windowsgui -s -w${VER_LDFLAG} -extldflags '-static-libgcc'" -o "$BIN_DIR/poundcontrol.exe" ./cmd/poundcontrol
-    echo "✓ Successfully built $BIN_DIR/poundcontrol.exe"
-
-    if command -v x86_64-w64-mingw32-objdump &>/dev/null; then
-        echo "==> Verifying poundcontrol.exe DLL Dependencies..."
-        x86_64-w64-mingw32-objdump -p "$BIN_DIR/poundcontrol.exe" | grep "DLL Name"
-    fi
+    cp -f "$BIN_DIR/PoundControl-blood.exe" "$BIN_DIR/poundcontrol.exe"
+    echo "✓ Ready: $BIN_DIR/PoundControl-blood.exe (and $BIN_DIR/poundcontrol.exe)"
 }
 
 clean_installer_payload() {
@@ -132,29 +158,10 @@ clean_installer_payload() {
 }
 
 build_installer_win() {
-    local SRC_KIND="${INSTALLER_SOURCE:-blood}"
-    local SRC_EXE=""
-    case "$SRC_KIND" in
-        blood)
-            SRC_EXE="$BIN_DIR/PoundControl-blood.exe"
-            if [ "${SKIP_BLOOD_BUILD:-0}" != "1" ] || [ ! -f "$SRC_EXE" ]; then
-                echo "==> Building Blood Windows binary (PoundControl-blood.exe)..."
-                bash "$ROOT_DIR/blood/scripts/build-windows.sh"
-            fi
-            ;;
-        go)
-            SRC_EXE="$BIN_DIR/poundcontrol.exe"
-            if [ ! -f "$SRC_EXE" ]; then
-                build_gui_win
-            fi
-            ;;
-        *)
-            echo "Error: Unknown INSTALLER_SOURCE '$SRC_KIND' (expected 'blood' or 'go')."
-            exit 1
-            ;;
-    esac
+    build_gui_win
+    local SRC_EXE="$BIN_DIR/PoundControl-blood.exe"
 
-    echo "==> Packing compressed payload ($SRC_KIND: $SRC_EXE) for PoundControl-Setup.exe..."
+    echo "==> Packing compressed Blood payload ($SRC_EXE) for PoundControl-Setup.exe..."
     local PAYLOAD_DIR="$ROOT_DIR/cmd/installer/payload"
     local STAGE_DIR="$BUILD_DIR/installer_payload_stage_win"
     clean_installer_payload
@@ -175,7 +182,7 @@ build_installer_win() {
 
     generate_winres_syso "$ROOT_DIR/cmd/installer/rsrc" "PoundControl Setup" "PoundControl Guided Setup Installer" "PoundControl-Setup.exe"
 
-    echo "==> Cross-compiling PoundControl-Setup.exe (via MinGW, v${APP_VER}, source=${SRC_KIND})..."
+    echo "==> Cross-compiling PoundControl-Setup.exe (via MinGW, v${APP_VER})..."
     CC=x86_64-w64-mingw32-gcc CGO_ENABLED=1 GOOS=windows GOARCH=amd64 \
         go build -trimpath -ldflags="-H windowsgui -s -w${VER_LDFLAG} -extldflags '-static-libgcc'" -o "$BIN_DIR/PoundControl-Setup.exe" ./cmd/installer
     echo "✓ Successfully built $BIN_DIR/PoundControl-Setup.exe"
@@ -196,41 +203,128 @@ build_installer_win() {
     fi
 }
 
+package_linux() {
+    build_gui
+    local VER TAG STAGE TAR_FILE
+    VER="$(resolve_app_version)"
+    TAG="v${VER}"
+    mkdir -p "$DIST_DIR"
+    TAR_FILE="$DIST_DIR/PoundControl-${TAG}-linux-amd64.tar.gz"
+    STAGE="$BUILD_DIR/stage/PoundControl-${TAG}-linux-amd64"
+    rm -rf "$STAGE" "$TAR_FILE"
+    mkdir -p "$STAGE"
+    cp -f "$BIN_DIR/poundcontrol" "$STAGE/poundcontrol"
+    [ -f "$ROOT_DIR/LICENSE" ] && cp -f "$ROOT_DIR/LICENSE" "$STAGE/LICENSE"
+    [ -f "$ROOT_DIR/README.md" ] && cp -f "$ROOT_DIR/README.md" "$STAGE/README.md"
+    [ -f "$ROOT_DIR/assets/icon.png" ] && cp -f "$ROOT_DIR/assets/icon.png" "$STAGE/icon.png"
+    tar -czf "$TAR_FILE" -C "$STAGE" .
+    rm -rf "$STAGE"
+    echo "✓ Packaged $TAR_FILE"
+}
+
+package_mac() {
+    build_gui
+    local ARCH PKG_ARCH VER TAG STAGING APP_DIR ZIP_FILE
+    ARCH="$(uname -m)"
+    PKG_ARCH="arm64"
+    if [ "$ARCH" = "x86_64" ]; then
+        PKG_ARCH="amd64"
+    fi
+    VER="$(resolve_app_version)"
+    TAG="v${VER}"
+    mkdir -p "$DIST_DIR"
+    ZIP_FILE="$DIST_DIR/PoundControl-${TAG}-darwin-${PKG_ARCH}.zip"
+    STAGING="$BUILD_DIR/stage/PoundControl-${TAG}-darwin-${PKG_ARCH}"
+    APP_DIR="$STAGING/PoundControl.app"
+    rm -rf "$STAGING" "$ZIP_FILE"
+    mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
+
+    cp -f "$BIN_DIR/poundcontrol" "$APP_DIR/Contents/MacOS/PoundControl"
+    chmod +x "$APP_DIR/Contents/MacOS/PoundControl"
+
+    if [ -f "$ROOT_DIR/assets/icon.png" ] && command -v sips >/dev/null 2>&1 && command -v iconutil >/dev/null 2>&1; then
+        local ICONSET="$BUILD_DIR/PoundControl.iconset"
+        rm -rf "$ICONSET"
+        mkdir -p "$ICONSET"
+        sips -z 16 16     "$ROOT_DIR/assets/icon.png" --out "$ICONSET/icon_16x16.png" >/dev/null 2>&1 || true
+        sips -z 32 32     "$ROOT_DIR/assets/icon.png" --out "$ICONSET/icon_16x16@2x.png" >/dev/null 2>&1 || true
+        sips -z 32 32     "$ROOT_DIR/assets/icon.png" --out "$ICONSET/icon_32x32.png" >/dev/null 2>&1 || true
+        sips -z 64 64     "$ROOT_DIR/assets/icon.png" --out "$ICONSET/icon_32x32@2x.png" >/dev/null 2>&1 || true
+        sips -z 128 128   "$ROOT_DIR/assets/icon.png" --out "$ICONSET/icon_128x128.png" >/dev/null 2>&1 || true
+        sips -z 256 256   "$ROOT_DIR/assets/icon.png" --out "$ICONSET/icon_128x128@2x.png" >/dev/null 2>&1 || true
+        sips -z 256 256   "$ROOT_DIR/assets/icon.png" --out "$ICONSET/icon_256x256.png" >/dev/null 2>&1 || true
+        sips -z 512 512   "$ROOT_DIR/assets/icon.png" --out "$ICONSET/icon_256x256@2x.png" >/dev/null 2>&1 || true
+        iconutil -c icns "$ICONSET" -o "$APP_DIR/Contents/Resources/icon.icns" >/dev/null 2>&1 || true
+        rm -rf "$ICONSET"
+    elif [ -f "$ROOT_DIR/assets/icon.png" ]; then
+        cp -f "$ROOT_DIR/assets/icon.png" "$APP_DIR/Contents/Resources/icon.png"
+    fi
+
+    cat > "$APP_DIR/Contents/Info.plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleName</key>
+    <string>PoundControl</string>
+    <key>CFBundleDisplayName</key>
+    <string>PoundControl</string>
+    <key>CFBundleIdentifier</key>
+    <string>com.github.mrpoundsign.poundcontrol</string>
+    <key>CFBundleVersion</key>
+    <string>${VER}</string>
+    <key>CFBundleShortVersionString</key>
+    <string>${VER}</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>CFBundleExecutable</key>
+    <string>PoundControl</string>
+    <key>CFBundleIconFile</key>
+    <string>icon.icns</string>
+    <key>NSHighResolutionCapable</key>
+    <true/>
+    <key>LSMinimumSystemVersion</key>
+    <string>14.0</string>
+</dict>
+</plist>
+EOF
+
+    if command -v codesign >/dev/null 2>&1; then
+        codesign --force --deep --sign - "$APP_DIR" 2>/dev/null || true
+    fi
+
+    (cd "$STAGING" && zip -r "$ZIP_FILE" PoundControl.app)
+    rm -rf "$STAGING"
+    echo "✓ Packaged $ZIP_FILE"
+}
+
 build_wasm() {
     echo "==> Building example WebAssembly plugins (WASI reactor)..."
     GOOS=wasip1 GOARCH=wasm CGO_ENABLED=0 go build -buildmode=c-shared -o "$BIN_DIR/pomodoro.wasm" ./examples/wasm-pomodoro
     echo "✓ Successfully built $BIN_DIR/pomodoro.wasm"
 }
 
-run_tests() {
-    echo "==> Running unit and headless UI tests..."
-    go test -count=1 ./cmd/... ./internal/... ./pkg/...
-    echo "==> Running race detector on concurrent/network packages..."
-    go test -race -count=1 ./cmd/... ./internal/app/... ./internal/hotkey/... ./internal/webdeck/... ./pkg/builtin/... ./pkg/deck/... ./pkg/plugin/... ./pkg/pluginmgr/... ./pkg/sdplugin/... ./pkg/secrets/... ./pkg/tile/...
-    echo "✓ All tests passed!"
-}
-
 run_screenshots() {
-    echo "==> Generating isolated documentation screenshots into docs/screenshots/..."
+    echo "==> Generating isolated Blood documentation screenshots into docs/screenshots/..."
     mkdir -p "$ROOT_DIR/docs/screenshots"
-    go test -tags docshots -count=1 -run '^TestGenerateDocShots$' ./internal/ui
+    build_gui
+    "$BIN_DIR/poundcontrol" --screenshot "$ROOT_DIR/docs/screenshots"
     local COUNT
     COUNT=$(find "$ROOT_DIR/docs/screenshots" -maxdepth 1 -name '*.png' | wc -l)
     echo "✓ Generated $COUNT documentation screenshot(s) in $ROOT_DIR/docs/screenshots/"
 }
 
 run_mobile_screenshots() {
-    echo "==> Generating isolated Android & Wear OS screenshots into docs/screenshots/..."
+    echo "==> Generating isolated Wear OS screenshots into docs/screenshots/..."
     local SHOTS_DIR="$ROOT_DIR/docs/screenshots"
     mkdir -p "$SHOTS_DIR"
-    go test -tags docshots -count=1 -run '^TestGenerateWebDeckDocShots$' ./internal/webdeck
     (cd "$ROOT_DIR/mobile/android" && ./gradlew :wear:testDebugUnitTest -Ddocshots=true "-Ddocshots.outDir=$SHOTS_DIR" --tests '*WearDocShotsTest' --rerun-tasks --no-daemon)
-    echo "✓ Generated Android & Wear OS screenshots in $SHOTS_DIR/"
+    echo "✓ Generated Wear OS screenshots in $SHOTS_DIR/"
 }
 
 clean_artifacts() {
     echo "==> Cleaning build artifacts..."
-    rm -rf "$BUILD_DIR" poundcontrol poundcontrol.exe dist/
+    rm -rf "$BUILD_DIR" "$DIST_DIR" poundcontrol poundcontrol.exe
     mkdir -p "$BIN_DIR"
     echo "✓ Cleaned."
 }
@@ -241,14 +335,20 @@ case "$TARGET" in
         run_tests
         build_gui
         ;;
-    gui)
+    gui|linux|mac)
         build_gui
         ;;
-    gui-win)
+    gui-win|win)
         build_gui_win
         ;;
     installer)
         build_installer_win
+        ;;
+    package-linux)
+        package_linux
+        ;;
+    package-mac)
+        package_mac
         ;;
     wasm)
         build_wasm
@@ -269,7 +369,7 @@ case "$TARGET" in
         clean_artifacts
         ;;
     *)
-        echo "Unknown target: $TARGET. Available: all, gui, gui-win, installer, wasm, test, screenshots, screenshots-mobile, lint, clean"
+        echo "Unknown target: $TARGET. Available: all, gui, gui-win, installer, package-linux, package-mac, wasm, test, screenshots, screenshots-mobile, lint, clean"
         exit 1
         ;;
 esac
