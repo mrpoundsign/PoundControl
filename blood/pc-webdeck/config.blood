@@ -1,0 +1,463 @@
+namespace pc_webdeck
+
+// Web Deck configuration, PairedDevice schema (matching Go `internal/webdeck/config.go`
+// and Android/Wear OS JSON wire format), independent per-device viewport persistence,
+// and atomic JSON file persistence via `std.sys.Fs`.
+
+/// Engine GlobalSettings namespace storing webdeck configuration.
+pub const SETTINGS_PLUGIN_UUID: str = "com.github.mrpoundsign.poundcontrol.webdeck"
+
+/// Default TCP port for the LAN web touch deck server.
+pub const DEFAULT_PORT: i64 = 9120
+
+/// Maximum number of paired remote devices retained in config.
+pub const MAX_PAIRED_DEVICES: u64 = 32
+
+/// Controls whether the web deck accepts LAN traffic or restricts to loopback.
+@derive(std.Eq, Copy, std.Show, std.Json)
+pub enum BindMode {
+    @std.Json(rename: "lan")
+    Lan,
+    @std.Json(rename: "localhost")
+    Localhost,
+}
+
+impl std.Default for BindMode {
+    fn default() -> BindMode {
+        .Lan
+    }
+}
+
+/// Canonical wire string for BindMode ("lan" or "localhost").
+pub fn bind_mode_str(m: BindMode) -> str {
+    match m {
+        .Lan => "lan",
+        .Localhost => "localhost",
+    }
+}
+
+/// Parse a BindMode string, defaulting to `Lan` for unknown values.
+pub fn parse_bind_mode(raw: str) -> BindMode {
+    if (ascii_lower(raw.trim()) == "localhost") {
+        return .Localhost
+    }
+    .Lan
+}
+
+/// Independent viewport state persisted per paired remote device across reconnects.
+@derive(std.Eq, std.Show, std.Json)
+pub struct DeviceViewport {
+    @std.Json(rename: "profileId", omit_empty)
+    pub profile_id: str,
+    @std.Json(rename: "pageIndex", default)
+    pub page_index: i64,
+    @std.Json(rename: "folderStack", omit_empty)
+    pub folder_stack: Vec<str>,
+    @std.Json(rename: "followHost", default)
+    pub follow_host: bool,
+}
+
+/// Default independent device viewport (does not follow host).
+pub fn default_device_viewport() -> DeviceViewport {
+    DeviceViewport {
+        profile_id: "",
+        page_index: 0,
+        folder_stack: [],
+        follow_host: false,
+    }
+}
+
+/// Deep-clone a DeviceViewport.
+pub fn clone_device_viewport(vp: DeviceViewport) -> DeviceViewport {
+    let stack: Vec<str> = []
+    for s in vp.folder_stack {
+        stack.push(s.clone())
+    }
+    DeviceViewport {
+        profile_id: vp.profile_id.clone(),
+        page_index: vp.page_index,
+        folder_stack: stack,
+        follow_host: vp.follow_host,
+    }
+}
+
+/// Paired remote device holding verified Ed25519 identity, audit metadata,
+/// and independent viewport persistence (`profileId`, `pageIndex`, `folderStack`, `followHost`).
+/// Matches Go `webdeck.PairedDevice` JSON schema verbatim.
+@derive(std.Eq, std.Show, std.Json)
+pub struct PairedDevice {
+    pub id: str,
+    pub name: str,
+    @std.Json(rename: "publicKey")
+    pub public_key: str,
+    pub fingerprint: str,
+    @std.Json(rename: "pairedAt")
+    pub paired_at: str,
+    @std.Json(rename: "lastSeen", omit_empty)
+    pub last_seen: str,
+    @std.Json(rename: "profileId", omit_empty)
+    pub profile_id: str,
+    @std.Json(rename: "pageIndex", default)
+    pub page_index: i64,
+    @std.Json(rename: "folderStack", omit_empty)
+    pub folder_stack: Vec<str>,
+    @std.Json(rename: "followHost", default)
+    pub follow_host: bool,
+}
+
+/// Deep-clone a PairedDevice.
+pub fn clone_paired_device(d: PairedDevice) -> PairedDevice {
+    let stack: Vec<str> = []
+    for f in d.folder_stack {
+        stack.push(f.clone())
+    }
+    PairedDevice {
+        id: d.id.clone(),
+        name: d.name.clone(),
+        public_key: d.public_key.clone(),
+        fingerprint: d.fingerprint.clone(),
+        paired_at: d.paired_at.clone(),
+        last_seen: d.last_seen.clone(),
+        profile_id: d.profile_id.clone(),
+        page_index: d.page_index,
+        folder_stack: stack,
+        follow_host: d.follow_host,
+    }
+}
+
+/// Extract a PairedDevice's independent viewport for restoring on WebSocket reconnect.
+pub fn device_viewport(d: PairedDevice) -> DeviceViewport {
+    let stack: Vec<str> = []
+    for f in d.folder_stack {
+        let t = f.trim()
+        if (!t.is_empty()) {
+            stack.push(t)
+        }
+    }
+    let page = if (d.page_index < 0) { 0 } else { d.page_index }
+    DeviceViewport {
+        profile_id: d.profile_id.trim(),
+        page_index: if (d.follow_host) { 0 } else { page },
+        folder_stack: if (d.follow_host) { [] } else { stack },
+        follow_host: d.follow_host,
+    }
+}
+
+/// Apply an updated independent viewport onto a PairedDevice record.
+/// Returns `true` if any persisted viewport field changed.
+pub fn apply_device_viewport(mut d: PairedDevice, vp: DeviceViewport) -> bool {
+    let next_profile = vp.profile_id.trim()
+    let next_page = if (vp.follow_host || vp.page_index < 0) { 0 } else { vp.page_index }
+    let next_stack: Vec<str> = []
+    if (!vp.follow_host) {
+        for f in vp.folder_stack {
+            let t = f.trim()
+            if (!t.is_empty()) {
+                next_stack.push(t)
+            }
+        }
+    }
+    let changed = d.profile_id != next_profile
+        || d.page_index != next_page
+        || d.follow_host != vp.follow_host
+        || d.folder_stack != next_stack
+    if (changed) {
+        d.profile_id = next_profile
+        d.page_index = next_page
+        d.folder_stack = next_stack
+        d.follow_host = vp.follow_host
+    }
+    changed
+}
+
+/// Persisted LAN touch deck server settings, host identity, and paired device public keys.
+/// Matches Go `webdeck.Config` JSON schema verbatim.
+@derive(std.Eq, std.Show, std.Json)
+pub struct Config {
+    pub enabled: bool,
+    pub port: i64,
+    @std.Json(rename: "bindMode")
+    pub bind_mode: BindMode,
+    @std.Json(rename: "preferredHost", omit_empty)
+    pub preferred_host: str,
+    @std.Json(rename: "hostId", omit_empty)
+    pub host_id: str,
+    @std.Json(rename: "hostPublicKey", omit_empty)
+    pub host_public_key: str,
+    @std.Json(omit_empty)
+    pub devices: Vec<PairedDevice>,
+}
+
+/// Selectable local IPv4 interface address for pairing URLs and QR codes.
+@derive(std.Eq, std.Show, std.Json)
+pub struct InterfaceAddress {
+    pub name: str,
+    pub ip: str,
+    pub preferred: bool,
+}
+
+/// Safe default settings (disabled until enabled in Settings).
+pub fn default_config() -> Config {
+    Config {
+        enabled: false,
+        port: DEFAULT_PORT,
+        bind_mode: .Lan,
+        preferred_host: "",
+        host_id: "",
+        host_public_key: "",
+        devices: [],
+    }
+}
+
+/// Deep-clone a Config.
+pub fn clone_config(c: Config) -> Config {
+    let devs: Vec<PairedDevice> = []
+    for d in c.devices {
+        devs.push(clone_paired_device(d))
+    }
+    Config {
+        enabled: c.enabled,
+        port: c.port,
+        bind_mode: c.bind_mode,
+        preferred_host: c.preferred_host.clone(),
+        host_id: c.host_id.clone(),
+        host_public_key: c.host_public_key.clone(),
+        devices: devs,
+    }
+}
+
+/// Sanitize a remote device display name (strips control chars, collapses whitespace, caps at 48 bytes).
+pub fn sanitize_device_name(raw: str) -> str {
+    let trimmed = raw.trim()
+    if (trimmed.is_empty()) {
+        return "Touch Deck"
+    }
+    let out = std.bytes.Bytes.with_capacity(48u64)
+    let prev_space = true
+    for i in 0..trimmed.len() {
+        let b = trimmed.byte(i)
+        let is_sp = b < 32u8 || b == 127u8 || b == ' '
+        if (is_sp) {
+            if (!prev_space && out.len() < 48u64) {
+                out.push_byte(' ')
+                prev_space = true
+            }
+        } else {
+            if (out.len() >= 48u64) {
+                break
+            }
+            out.push_byte(b)
+            prev_space = false
+        }
+    }
+    let s = (out.to_str() ?? "Touch Deck").trim()
+    if (s.is_empty()) {
+        return "Touch Deck"
+    }
+    s
+}
+
+/// Normalize and validate a Config: clamps invalid port/bindMode, sanitizes device names,
+/// validates Ed25519 public keys, recomputes fingerprints, deduplicates by ID/publicKey,
+/// and enforces `MAX_PAIRED_DEVICES` (retaining the newest 32 entries).
+pub fn normalize_config(cfg: Config) -> Config {
+    let port = if (cfg.port < 0 || cfg.port > 65535) { DEFAULT_PORT } else { cfg.port }
+    let bind_mode = cfg.bind_mode
+    let preferred_host = cfg.preferred_host.trim()
+    let host_id = cfg.host_id.trim()
+    let host_public_key = cfg.host_public_key.trim()
+
+    let dedup: Vec<PairedDevice> = []
+    let seen_id: Set<str> = Set.new()
+    let seen_pub: Set<str> = Set.new()
+
+    for raw_dev in cfg.devices {
+        let id = raw_dev.id.trim()
+        let raw_pub = raw_dev.public_key.trim()
+        if (id.is_empty() || raw_pub.is_empty()) {
+            continue
+        }
+        let pub_bytes = base64_std_decode(raw_pub) catch {
+            AuthError { .. } => continue
+        }
+        if (pub_bytes.len() != 32u64) {
+            continue
+        }
+        let canon_pub = base64_std_encode(pub_bytes.view_of())
+        if (seen_id.contains(id) || seen_pub.contains(canon_pub)) {
+            continue
+        }
+        let _ = seen_id.insert(id.clone())
+        let _ = seen_pub.insert(canon_pub.clone())
+
+        let clean_stack: Vec<str> = []
+        for f in raw_dev.folder_stack {
+            let t = f.trim()
+            if (!t.is_empty()) {
+                clean_stack.push(t)
+            }
+        }
+        let fp = public_key_fingerprint(pub_bytes.view_of())
+        let page_idx = if (raw_dev.page_index < 0) { 0 } else { raw_dev.page_index }
+        dedup.push(PairedDevice {
+            id,
+            name: sanitize_device_name(raw_dev.name),
+            public_key: canon_pub,
+            fingerprint: fp,
+            paired_at: raw_dev.paired_at.trim(),
+            last_seen: raw_dev.last_seen.trim(),
+            profile_id: raw_dev.profile_id.trim(),
+            page_index: page_idx,
+            folder_stack: clean_stack,
+            follow_host: raw_dev.follow_host,
+        })
+    }
+
+    let final_devs: Vec<PairedDevice> = []
+    if (dedup.len() > MAX_PAIRED_DEVICES) {
+        let start = dedup.len() - MAX_PAIRED_DEVICES
+        for i in start..dedup.len() {
+            final_devs.push(clone_paired_device(dedup[i]))
+        }
+    } else {
+        final_devs = dedup
+    }
+
+    Config {
+        enabled: cfg.enabled,
+        port,
+        bind_mode,
+        preferred_host,
+        host_id,
+        host_public_key,
+        devices: final_devs,
+    }
+}
+
+/// Encode Config to canonical camelCase JSON.
+pub fn encode_config(cfg: Config) -> str {
+    std.json.encode(normalize_config(cfg))
+}
+
+/// Encode Config to pretty-printed camelCase JSON.
+pub fn encode_config_pretty(cfg: Config) -> str {
+    let raw = encode_config(cfg)
+    std.json.format_pretty(raw) catch {
+        std.json.Bad { .. } => raw
+    }
+}
+
+/// Decode Config from JSON and normalize.
+pub fn decode_config(raw: str) -> Config fails { std.json.Bad } {
+    let cfg: Config = std.json.decode<Config>(raw)?
+    normalize_config(cfg)
+}
+
+/// Error returned by config file persistence operations.
+@derive(std.Eq, std.Show)
+pub struct ConfigError {
+    pub message: str
+}
+
+/// Load and normalize Config from disk via `std.sys.Fs` (returns `default_config()` if missing).
+pub fn load_config_file(path: str) -> Config needs { std.sys.Fs } fails { ConfigError } {
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { kind, .. } => {
+            if (kind == .NotFound) {
+                return default_config()
+            }
+            fail ConfigError { message: "read webdeck config '$path': $kind" }
+        },
+        std.Malformed { .. } => fail ConfigError { message: "webdeck config '$path' is invalid UTF-8" },
+    }
+    decode_config(text) catch {
+        err => fail ConfigError { message: "parse webdeck config '$path': ${err.format()}" }
+    }
+}
+
+/// Atomically persist normalized Config to disk via `std.sys.Fs.write` (temp + fsync + rename).
+pub fn save_config_file(path: str, cfg: Config) needs { std.sys.Fs } fails { ConfigError } {
+    if std.path.parent_view_in(std.path.host_flavor(), path) is .Some(parent) {
+        let dir = parent.trim()
+        if (!dir.is_empty()) {
+            std.sys.Fs.make_dir_all(dir) catch {
+                std.sys.IoError { kind, .. } => fail ConfigError { message: "create config dir '$dir': $kind" }
+            }
+        }
+    }
+    let bytes = std.bytes.of_str(encode_config_pretty(cfg))
+    std.sys.Fs.write(path, bytes) catch {
+        std.sys.IoError { kind, .. } => fail ConfigError { message: "write webdeck config '$path': $kind" }
+    }
+}
+
+/// Select the best host IP string for pairing URLs and QR codes.
+pub fn select_display_host(mode: BindMode, preferred: str, addrs: [InterfaceAddress]) -> str {
+    if (mode == .Localhost) {
+        return "127.0.0.1"
+    }
+    let pref = preferred.trim()
+    if (!pref.is_empty()) {
+        for a in addrs {
+            if (a.ip == pref) {
+                return pref
+            }
+        }
+    }
+    for a in addrs {
+        if (a.preferred) {
+            return a.ip.clone()
+        }
+    }
+    if (addrs.len() > 0u64) {
+        return addrs[0].ip.clone()
+    }
+    "127.0.0.1"
+}
+
+/// Report whether an interface name looks like a virtual adapter (WSL/Docker/VMware/Hyper-V).
+pub fn is_virtual_interface_name(name: str) -> bool {
+    let lower = ascii_lower(name)
+    lower.contains("wsl")
+        || lower.contains("hyper-v")
+        || lower.contains("vethernet")
+        || lower.contains("docker")
+        || lower.contains("virtualbox")
+        || lower.contains("vmware")
+        || lower.contains("vboxnet")
+}
+
+/// Check whether `origin` matches `host` (case-insensitive) for same-origin CSRF protection.
+pub fn same_origin_host(origin: str, req_host: str) -> bool {
+    let o = origin.trim()
+    if (o.is_empty()) {
+        return true
+    }
+    let rest = if (o.starts_with("http://")) {
+        o[7..o.len()].clone()
+    } else if (o.starts_with("https://")) {
+        o[8..o.len()].clone()
+    } else if (o.starts_with("ws://")) {
+        o[5..o.len()].clone()
+    } else if (o.starts_with("wss://")) {
+        o[6..o.len()].clone()
+    } else {
+        let lower = ascii_lower(o)
+        if (lower.starts_with("http://")) {
+            o[7..o.len()].clone()
+        } else if (lower.starts_with("https://")) {
+            o[8..o.len()].clone()
+        } else if (lower.starts_with("ws://")) {
+            o[5..o.len()].clone()
+        } else if (lower.starts_with("wss://")) {
+            o[6..o.len()].clone()
+        } else {
+            return false
+        }
+    }
+    let host_part = match cut_once(rest, "/") {
+        .Some((h, _)) => h,
+        .None => rest,
+    }
+    ascii_lower(host_part.trim()) == ascii_lower(req_host.trim())
+}

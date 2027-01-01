@@ -1,0 +1,172 @@
+namespace pc_platform
+
+// Property Inspector viewer state machine & WebView2Sys / browser fallback bridge.
+// Mirrors internal/ui/pi_viewer*.go.
+//
+// On Windows with Edge WebView2 Runtime installed, opens a single reusable WebView2
+// window (keeping images enabled, feature-reduction flags active, and 0x8007139F
+// retry fallback handled in webview2_bridge.c). On Linux or when WebView2 is
+// unavailable, cleanly falls back to opening the URL in the system default browser.
+
+pub const DEFAULT_PI_WIDTH: i32 = 440
+pub const DEFAULT_PI_HEIGHT: i32 = 640
+
+// Required WebView2 feature-reduction flags applied in webview2_bridge.c (images stay enabled).
+pub const WV2_FEATURE_REDUCTION_FLAGS: str = "--disable-extensions --disable-background-networking --disable-sync --disable-component-update --disable-default-apps --disable-translate --renderer-process-limit=1 --js-flags=--max-old-space-size=128 --disable-features=Translate,BackForwardCache,MediaRouter,OptimizationHints,PreloadMediaEngagementData,SpareRendererForSitePerProcess,msEdgeShoppingAssist,msEdgeSidebarV2,msEdgeCollections"
+
+@derive(Copy, Eq, Show)
+pub enum PIOpenMode {
+    WebView2,
+    BrowserFallback,
+}
+
+@derive(Copy, Eq, Show)
+pub enum WebView2Outcome {
+    Opened,
+    Unavailable,
+    Failed,
+}
+
+@derive(Eq, Show)
+pub struct PIViewerError {
+    pub message: str
+}
+
+// Tracks Property Inspector window state and supports deterministic testing
+// without opening native windows or launching external browsers.
+pub struct PIViewerState {
+    pub is_open: bool
+    pub title: str
+    pub url: str
+    pub width: i32
+    pub height: i32
+    pub data_dir: str
+    pub open_count: u64
+    pub reuse_count: u64
+    pub fallback_count: u64
+    pub last_mode: PIOpenMode
+    pub last_error: str
+}
+
+pub fn PIViewerState.new(data_dir: str) -> PIViewerState {
+    PIViewerState {
+        is_open: false
+        title: ""
+        url: ""
+        width: DEFAULT_PI_WIDTH
+        height: DEFAULT_PI_HEIGHT
+        data_dir: data_dir.clone()
+        open_count: 0
+        reuse_count: 0
+        fallback_count: 0
+        last_mode: .BrowserFallback
+        last_error: ""
+    }
+}
+
+// Pure state-machine transition for testing open/reuse/fallback/close behavior.
+pub fn PIViewerState.open_with_result(
+    mut s: PIViewerState,
+    title: str,
+    url: str,
+    width: i32,
+    height: i32,
+    outcome: WebView2Outcome,
+    err_msg: str,
+) -> PIOpenMode fails { PIViewerError } {
+    let trimmed_url = url.trim()
+    if (trimmed_url.is_empty()) {
+        fail PIViewerError { message: "Property Inspector URL cannot be empty" }
+    }
+    let w = if (width > 0) { width } else { DEFAULT_PI_WIDTH }
+    let h = if (height > 0) { height } else { DEFAULT_PI_HEIGHT }
+    let eff_title = if (title.trim().is_empty()) { "Property Inspector — PoundControl" } else { title.trim() }
+
+    s.title = eff_title
+    s.url = trimmed_url
+    s.width = w
+    s.height = h
+    s.open_count += 1
+
+    if (outcome == .Opened) {
+        if (s.is_open) {
+            s.reuse_count += 1
+        }
+        s.is_open = true
+        s.last_mode = .WebView2
+        s.last_error = ""
+        return .WebView2
+    }
+
+    s.is_open = false
+    s.fallback_count += 1
+    s.last_mode = .BrowserFallback
+    s.last_error = err_msg.clone()
+    .BrowserFallback
+}
+
+pub fn PIViewerState.close_all(mut s: PIViewerState) {
+    s.is_open = false
+}
+
+pub fn wv2_last_error_str() -> str needs { WebView2Sys } {
+    let buf: Vec<u8> = Vec.filled(512, 0u8)
+    let dst = buf.items.slice_mut(0, 512)
+    let n = WebView2Sys.last_error(mut dst, 512)
+    decode_utf8_prefix(buf.view_of(), n) catch {
+        std.Malformed { .. } => "invalid UTF-8 WebView2 error message"
+    }
+}
+
+// Opens a Property Inspector URL in the native Edge WebView2 window when available,
+// reusing an existing window if open; otherwise falls back to opening in the default browser.
+pub fn open_property_inspector(
+    mut state: PIViewerState,
+    title: str,
+    url: str,
+    width: i32,
+    height: i32,
+) -> PIOpenMode needs { WebView2Sys, PlatformDriverSys, std.sys.Process } fails { PIViewerError } {
+    let trimmed_url = url.trim()
+    if (trimmed_url.is_empty()) {
+        fail PIViewerError { message: "Property Inspector URL cannot be empty" }
+    }
+    let avail = WebView2Sys.available() != 0
+    let outcome = WebView2Outcome.Unavailable
+    let err_msg = ""
+
+    if (avail) {
+        let tb = std.bytes.of_str(title)
+        let ub = std.bytes.of_str(trimmed_url)
+        let db = std.bytes.of_str(state.data_dir)
+        let w = if (width > 0) { width } else { DEFAULT_PI_WIDTH }
+        let h = if (height > 0) { height } else { DEFAULT_PI_HEIGHT }
+        let ok = WebView2Sys.open(
+            tb.view_of(), tb.len().to_i32(),
+            ub.view_of(), ub.len().to_i32(),
+            w, h,
+            db.view_of(), db.len().to_i32(),
+        ) != 0
+        if (ok) {
+            outcome = .Opened
+        } else {
+            outcome = .Failed
+            err_msg = wv2_last_error_str()
+        }
+    } else {
+        err_msg = wv2_last_error_str()
+    }
+
+    let mode = state.open_with_result(title, trimmed_url, width, height, outcome, err_msg)?
+    if (mode == .BrowserFallback) {
+        open_url(trimmed_url) catch {
+            err => fail PIViewerError { message: "WebView2 unavailable (${err_msg}) and browser fallback failed: ${err.message}" }
+        }
+    }
+    mode
+}
+
+pub fn close_all_property_inspectors(mut state: PIViewerState) needs { WebView2Sys } {
+    let _ = WebView2Sys.close_all()
+    state.close_all()
+}

@@ -1,0 +1,235 @@
+namespace pc_plugin
+
+// Unit tests for pc_plugin types, schema conditions, visuals, registry, catalog, and options cache.
+
+priv fn sample_builtin_manifest(plugin_uuid: str, name: str, required: bool) -> (Manifest, Vec<ActionDescriptor>) {
+    let a1 = new_action_descriptor(
+        "$plugin_uuid.scene",
+        plugin_uuid,
+        "Switch Scene",
+        "OBS",
+        .Builtin,
+    )
+    a1.tooltip = "Change active OBS scene"
+    a1.controllers = [.Keypad, .Encoder]
+
+    let a2 = new_action_descriptor(
+        "$plugin_uuid.legacy",
+        plugin_uuid,
+        "Legacy Hidden",
+        "OBS",
+        .Builtin,
+    )
+    a2.hidden = true
+
+    let m = Manifest {
+        uuid: plugin_uuid.clone(),
+        name: name.clone(),
+        version: "0.2.1",
+        author: "mrpoundsign",
+        description: "Sample plugin",
+        icon: "",
+        category_icon: "",
+        provider: .Builtin,
+        required,
+        global_settings_schema: [],
+        actions: [clone_action(a1), clone_action(a2)],
+    }
+    (m, [a1, a2])
+}
+
+test "manifest validation and controllers" {
+    let (m, acts) = sample_builtin_manifest("com.example.obs", "OBS", false)
+    validate_manifest(m)?
+
+    assert supports_controller(acts[0], .Keypad)
+    assert supports_controller(acts[0], .Encoder)
+    assert supports_controller(acts[1], .Keypad)
+    assert !supports_controller(acts[1], .Encoder)
+
+    // Duplicate action UUIDs rejected.
+    let bad = clone_manifest(m)
+    bad.actions.push(clone_action(acts[0]))
+    let failed = false
+    validate_manifest(bad) catch { PluginError { .. } => failed = true }
+    assert failed
+}
+
+test "schema visible when and json aliases" {
+    let (c1, is_can1) = normalize_section("  appearance ")
+    assert c1 == SECTION_APPEARANCE
+    assert is_can1
+    let (c2, is_can2) = normalize_section("")
+    assert c2 == SECTION_GENERAL
+    assert is_can2
+    let (c3, is_can3) = normalize_section("OBS Audio")
+    assert c3 == "OBS Audio"
+    assert !is_can3
+
+    // Verify both visibleWhen and visible_when aliases decode cleanly.
+    let raw_camel = """
+{"key":"target","label":"Target","type":"select","optionsKey":"scenes","required":true,"visibleWhen":{"key":"mode","equals":"scene"}}
+"""
+    let f1 = std.json.decode<SettingField>(raw_camel)?
+    assert f1.field_type == .Select
+    assert f1.options_key == "scenes"
+    assert f1.required
+    assert f1.visible_when.is_some()
+
+    let raw_snake = """
+{"key":"port","label":"Port","type":"number","required":false,"visible_when":{"key":"mode","in":["ws","tcp"]}}
+"""
+    let f2 = std.json.decode<SettingField>(raw_snake)?
+    assert f2.field_type == .Number
+    assert f2.visible_when.is_some()
+
+    let raw_dyn = """
+{"key":"dev","label":"Device","type":"dynamicSelect","required":false}
+"""
+    let f3 = std.json.decode<SettingField>(raw_dyn)?
+    assert f3.field_type == .DynamicSelect
+
+    let settings: Map<str, std.json.Value> = Map.new()
+    settings.insert("mode", .Str { value: "scene" })
+    assert is_field_visible(f1, settings)
+    assert !is_field_visible(f2, settings)
+    assert is_field_visible(f3, settings)
+
+    settings.insert("mode", .Str { value: "ws" })
+    assert !is_field_visible(f1, settings)
+    assert is_field_visible(f2, settings)
+
+    let vis = visible_fields([f1, f2, f3], settings)
+    assert vis.len() == 2
+}
+
+test "hidden field and visual patch json" {
+    let act = new_action_descriptor("com.example.h", "com.example", "Hidden", "Cat", .Wasm)
+    act.hidden = true
+    let raw_act = std.json.encode(act)
+    assert raw_act.contains("\"hidden\":true")
+    assert raw_act.contains("\"pluginUuid\":\"com.example\"")
+
+    let vis = default_tile_visual()
+    vis.title = "Old"
+    vis.color = "#FFFFFF"
+
+    let patch = empty_visual_patch()
+    patch.title = .Some("Live")
+    patch.subtitle = .Some("Sub")
+    patch.full_bleed_art = .Some(true)
+    patch.badge = .Some("ON")
+    patch.state = .Some(1)
+    patch.feedback.insert("value", std.json.Value.from_f64(75.0))
+    patch.flash = "ok"
+
+    let raw_patch = std.json.encode(patch)
+    assert raw_patch.contains("\"fullBleedArt\":true")
+    assert raw_patch.contains("\"badge\":\"ON\"")
+
+    apply_visual_patch(mut vis, patch)
+    assert vis.title == "Live"
+    assert vis.subtitle == "Sub"
+    assert vis.color == "#FFFFFF"
+    assert vis.full_bleed_art
+    assert vis.badge == "ON"
+    assert vis.state == 1
+    assert vis.flash == "ok"
+    assert vis.feedback.contains("value")
+}
+
+test "registry hidden filter search replace and disable" {
+    let r = new_registry()
+    let (core_m, core_acts) = sample_builtin_manifest("com.example.core", "Core", true)
+    let (obs_m, obs_acts) = sample_builtin_manifest("com.example.obs", "OBS", false)
+
+    let obs_m_copy = clone_manifest(obs_m)
+    register_provider(mut r, "p-core", "Core Provider", .Builtin, [core_m], core_acts)?
+    register_provider(mut r, "p-obs", "OBS Provider", .Builtin, [obs_m], obs_acts)?
+
+    // All actions includes hidden; catalog_actions excludes hidden.
+    assert actions(r).len() == 4
+    assert catalog_actions(r).len() == 2
+
+    // Hidden action remains directly addressable for existing deck slots.
+    assert action(r, "com.example.obs.legacy").is_some()
+
+    // Search skips hidden actions and matches case-insensitively.
+    let found = search_catalog(r, "switch")
+    assert found.len() == 2
+    assert search_catalog(r, "legacy").is_empty()
+
+    // Grouping.
+    let groups = catalog_groups(r)
+    assert groups.len() == 1
+    assert groups[0].category == "OBS"
+    assert groups[0].actions.len() == 2
+
+    // Required plugin cannot be disabled.
+    let req_blocked = false
+    set_plugin_enabled(mut r, "com.example.core", false) catch { PluginError { .. } => req_blocked = true }
+    assert req_blocked
+    assert plugin_status(r, "com.example.core") == .Required
+
+    // Optional plugin can be disabled and blocks dispatch routing.
+    set_plugin_enabled(mut r, "com.example.obs", false)?
+    assert !is_plugin_enabled(r, "com.example.obs")
+    assert plugin_status(r, "com.example.obs") == .Disabled
+    assert action(r, "com.example.obs.scene").is_none()
+    assert action_any(r, "com.example.obs.scene").is_some()
+
+    let ev = new_key_event(
+        .KeyDown,
+        "ctx-1",
+        "com.example.obs.scene",
+        pc_deck.Coordinates { row: 0, col: 0 },
+        Map.new(),
+    )
+    let dispatch_blocked = false
+    let _ = resolve_dispatch(r, ev) catch { PluginError { .. } => {
+        dispatch_blocked = true
+        ActionRoute { provider_id: "", provider_kind: .Builtin, plugin_uuid: "", plugin_name: "", action: clone_action(obs_acts[0]), enabled: false }
+    } }
+    assert dispatch_blocked
+
+    // Re-enable and verify route resolves.
+    set_plugin_enabled(mut r, "com.example.obs", true)?
+    let route = resolve_dispatch(r, ev)?
+    assert route.enabled
+    assert route.provider_id == "p-obs"
+
+    // Replace provider atomically updates actions.
+    let new_act = new_action_descriptor("com.example.obs.rec", "com.example.obs", "Toggle Rec", "Recording", .Builtin)
+    let new_m = clone_manifest(obs_m_copy)
+    new_m.actions = [clone_action(new_act)]
+    replace_provider(mut r, "p-obs", "OBS Provider v2", .Builtin, [new_m], [new_act])?
+    assert action(r, "com.example.obs.scene").is_none()
+    assert action(r, "com.example.obs.rec").is_some()
+
+    // Unregister removes provider and its actions.
+    assert unregister_provider(mut r, "p-obs")
+    assert action(r, "com.example.obs.rec").is_none()
+    assert !unregister_provider(mut r, "p-obs")
+}
+
+test "bounded options cache lru" {
+    let c = new_options_cache(2)
+    options_cache_put(mut c, "k1", [dynamic_option("One", "1")])
+    options_cache_put(mut c, "k2", [dynamic_option("Two", "2")])
+    assert c.entries.len() == 2
+
+    // Touch k1 so k2 becomes oldest.
+    let .Some(v1) = options_cache_get_lru(mut c, "k1") else { assert false; return }
+    assert v1[0].value == "1"
+
+    options_cache_put(mut c, "k3", [dynamic_option("Three", "3")])
+    assert c.entries.len() == 2
+    assert options_cache_get(c, "k1").is_some()
+    assert options_cache_get(c, "k2").is_none()
+    assert options_cache_get(c, "k3").is_some()
+
+    assert options_cache_invalidate(mut c, "k1")
+    assert options_cache_get(c, "k1").is_none()
+    options_cache_clear(mut c)
+    assert c.entries.len() == 0
+}

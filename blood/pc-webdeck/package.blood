@@ -1,0 +1,11 @@
+Package {
+    name: "pc_webdeck"
+    version: "0.3.0"
+    deps: [
+        Dep { name: "pc-deck", source: .Path { path: "../pc-deck" } }
+        Dep { name: "pc-plugin", source: .Path { path: "../pc-plugin" } }
+        Dep { name: "pc-tile", source: .Path { path: "../pc-tile" } }
+        Dep { name: "pc-platform", source: .Path { path: "../pc-platform" }, allow_ffi: true }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

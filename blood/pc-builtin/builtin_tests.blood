@@ -1,0 +1,460 @@
+namespace pc_builtin
+
+// Comprehensive offline unit tests for all 4 built-in plugin providers.
+// Never touches real OS keyrings, audio hardware, or external networks.
+
+fn make_test_deck() -> pc_deck.DeckModel {
+    provide { std.sys.Random.Fixed } {
+        let cfg = pc_deck.default_config()
+        let dm = pc_deck.new_deck_model(cfg)
+        let _ = pc_deck.add_page(mut dm, "Page 2")
+        let _ = pc_deck.add_page(mut dm, "Page 3")
+        dm
+    }
+}
+
+fn make_test_clip(frames: u64, freq_hz: f64) -> pc_audio.Clip {
+    pc_audio.synthesize_tone(freq_hz, frames, 0.5f32)
+}
+
+fn test_settings(pairs: [(str, std.json.Value)]) -> Map<str, std.json.Value> {
+    let m: Map<str, std.json.Value> = Map.new()
+    for (k, v) in pairs {
+        m.insert(k.clone(), v.clone())
+    }
+    m
+}
+
+test "registry registers all four builtins and reports summary" {
+    let reg = pc_plugin.new_registry()
+    let ok = try {
+        register_all_builtins(mut reg)?
+        true
+    } catch {
+        pc_plugin.PluginError { .. } => false
+    }
+    assert ok
+
+    assert core_actions().len() == 9
+    assert obs_actions().len() == 12
+    assert apps_actions().len() == 8
+    assert soundboard_actions().len() == 4
+    assert all_builtin_actions().len() == 33
+    assert pc_plugin.all_manifests(reg).len() == 4
+    assert pc_plugin.plugin_status(reg, CORE_PLUGIN_UUID) == .Required
+    assert pc_plugin.plugin_status(reg, OBS_PLUGIN_UUID) == .Enabled
+    assert pc_plugin.plugin_status(reg, APPS_PLUGIN_UUID) == .Enabled
+    assert pc_plugin.plugin_status(reg, SOUNDBOARD_PLUGIN_UUID) == .Enabled
+
+    let state = new_builtin_state_memory()
+    let summary = builtin_status_summary(state)
+    assert summary.registered_action_count == 33
+    assert summary.obs.state == .Disconnected
+    assert summary.soundboard_volume_pct == 100
+    assert summary.soundboard_device == pc_audio.SYSTEM_DEFAULT_DEVICE
+    provide { pc_tls.TlsSys, std.sys.Host } {
+        builtin_state_close(move state)
+    }
+}
+
+test "core navigation pages folders and counter" {
+    let dm = make_test_deck()
+    let core = new_core_provider()
+    let out = new_outputs()
+
+    assert pc_deck.active_page_index(dm) == 0
+
+    let ev_next = pc_plugin.new_key_event(.KeyDown, "ctx-n", ACTION_PAGE_NEXT, pc_deck.Coordinates { row: 0, col: 0 }, Map.new())
+    core_dispatch_pure(mut core, mut dm, ev_next, mut out, 0) catch { _ => assert false }
+    assert pc_deck.active_page_index(dm) == 1
+
+    let ev_goto = pc_plugin.new_key_event(.KeyDown, "ctx-g", ACTION_PAGE_GOTO, pc_deck.Coordinates { row: 0, col: 1 }, test_settings([("page", json_i64(3))]))
+    core_dispatch_pure(mut core, mut dm, ev_goto, mut out, 0) catch { _ => assert false }
+    assert pc_deck.active_page_index(dm) == 2
+
+    core_dispatch_pure(mut core, mut dm, ev_next, mut out, 0) catch { _ => assert false }
+    assert pc_deck.active_page_index(dm) == 0
+
+    let ev_prev = pc_plugin.new_key_event(.KeyDown, "ctx-p", ACTION_PAGE_PREV, pc_deck.Coordinates { row: 0, col: 2 }, test_settings([("wrap", json_bool(true))]))
+    core_dispatch_pure(mut core, mut dm, ev_prev, mut out, 0) catch { _ => assert false }
+    assert pc_deck.active_page_index(dm) == 2
+
+    let ev_open = pc_plugin.new_key_event(.KeyDown, "ctx-f", ACTION_FOLDER_OPEN, pc_deck.Coordinates { row: 0, col: 3 }, test_settings([("folderId", json_str("sub-1")), ("folderName", json_str("Audio"))]))
+    core_dispatch_pure(mut core, mut dm, ev_open, mut out, 0) catch { _ => assert false }
+    assert pc_deck.is_in_folder(dm)
+    assert pc_deck.current_folder_id(dm) == .Some("sub-1")
+
+    let ev_back = pc_plugin.new_key_event(.KeyDown, "ctx-b", ACTION_FOLDER_BACK, pc_deck.Coordinates { row: 0, col: 4 }, Map.new())
+    core_dispatch_pure(mut core, mut dm, ev_back, mut out, 0) catch { _ => assert false }
+    assert !pc_deck.is_in_folder(dm)
+
+    let c_settings = test_settings([("initial", json_i64(10)), ("step", json_i64(2))])
+    let ev_c_key = pc_plugin.new_key_event(.KeyDown, "ctx-c", ACTION_COUNTER, pc_deck.Coordinates { row: 1, col: 0 }, c_settings)
+    core_dispatch_pure(mut core, mut dm, ev_c_key, mut out, 0) catch { _ => assert false }
+    assert core.counters.lookup("ctx-c").map { move s => s.value } == .Some(12)
+
+    let ev_c_dial = pc_plugin.new_dial_event(.DialRotate, "ctx-c", ACTION_COUNTER, 0, -3, c_settings)
+    core_dispatch_pure(mut core, mut dm, ev_c_dial, mut out, 0) catch { _ => assert false }
+    assert core.counters.lookup("ctx-c").map { move s => s.value } == .Some(6)
+}
+
+test "core multi-action steps normalize and recursion guard" {
+    let dm = make_test_deck()
+    let core = new_core_provider()
+    let out = new_outputs()
+
+    let raw_steps: Vec<MultiActionStep> = [
+        MultiActionStep {
+            id: "dup",
+            action_uuid: ACTION_PAGE_NEXT,
+            settings: Map.new(),
+            delay_ms: 150,
+            disabled: false,
+        },
+        MultiActionStep {
+            id: "dup",
+            action_uuid: ACTION_DELAY,
+            settings: test_settings([("ms", json_i64(200))]),
+            delay_ms: 50,
+            disabled: false,
+        },
+        MultiActionStep {
+            id: "skip",
+            action_uuid: ACTION_PAGE_NEXT,
+            settings: Map.new(),
+            delay_ms: 999,
+            disabled: true,
+        },
+    ]
+    let norm = provide { std.sys.Random.Fixed } {
+        normalize_multi_action_steps(raw_steps.view_of())
+    }
+    assert norm.len() == 5
+    assert norm[0].action_uuid == ACTION_DELAY
+    assert setting_i64(norm[0].settings, "ms", 0) == 150
+    assert norm[1].action_uuid == ACTION_PAGE_NEXT
+    assert setting_i64(norm[2].settings, "ms", 0) == 250
+    assert norm[1].id != norm[2].id
+    assert norm[3].disabled && norm[4].disabled
+    assert multi_action_estimated_duration_ms(norm.view_of()) == 400
+
+    let exec_steps: Vec<MultiActionStep> = [
+        MultiActionStep { id: "s1", action_uuid: ACTION_PAGE_NEXT, settings: Map.new(), delay_ms: 0, disabled: false },
+        MultiActionStep { id: "s2", action_uuid: ACTION_DELAY, settings: test_settings([("ms", json_i64(120))]), delay_ms: 0, disabled: false },
+        MultiActionStep { id: "s3", action_uuid: ACTION_PAGE_NEXT, settings: Map.new(), delay_ms: 0, disabled: true },
+    ]
+    let encoded = encode_multi_action_steps(exec_steps.view_of())
+    let ma_ev = pc_plugin.new_key_event(.KeyDown, "ctx-ma", ACTION_MULTI_ACTION, pc_deck.Coordinates { row: 0, col: 0 }, test_settings([("steps", json_str(encoded))]))
+    core_dispatch_pure(mut core, mut dm, ma_ev, mut out, 0) catch { _ => assert false }
+    assert pc_deck.active_page_index(dm) == 1
+    assert out.pending_delays_ms.len() == 1
+    assert out.pending_delays_ms[0] == 120
+
+    let nested_failed = try {
+        core_dispatch_pure(mut core, mut dm, ma_ev, mut out, MAX_MULTI_ACTION_DEPTH)?
+        false
+    } catch {
+        e => e.message.contains("nesting depth")
+    }
+    assert nested_failed
+
+    let err_steps: Vec<MultiActionStep> = [
+        MultiActionStep { id: "e1", action_uuid: "unknown.action", settings: Map.new(), delay_ms: 0, disabled: false },
+        MultiActionStep { id: "e2", action_uuid: ACTION_PAGE_NEXT, settings: Map.new(), delay_ms: 0, disabled: false },
+    ]
+    let cont_ev = pc_plugin.new_key_event(
+        .KeyDown,
+        "ctx-cont",
+        ACTION_MULTI_ACTION,
+        pc_deck.Coordinates { row: 0, col: 0 },
+        test_settings([
+            ("steps", json_str(encode_multi_action_steps(err_steps.view_of()))),
+            ("continueOnError", json_bool(true)),
+        ]),
+    )
+    let cont_erred = try {
+        core_dispatch_pure(mut core, mut dm, cont_ev, mut out, 0)?
+        false
+    } catch {
+        BuiltinError { .. } => true
+    }
+    assert cont_erred
+    assert pc_deck.active_page_index(dm) == 2
+}
+
+test "obs v5 auth codecs tracker and reconnect backoff" {
+    let token = obs_compute_auth("supersecretpassword", "PzwI7794m4e42c3c6f2f9b909a1e", "challenge123")
+    assert token.len() == 44
+    assert token.ends_with("=")
+    assert token == obs_compute_auth("supersecretpassword", "PzwI7794m4e42c3c6f2f9b909a1e", "challenge123")
+    assert token != obs_compute_auth("wrongpassword", "PzwI7794m4e42c3c6f2f9b909a1e", "challenge123")
+
+    let hello_json = "{\"op\":0,\"d\":{\"obsWebSocketVersion\":\"5.4.2\",\"rpcVersion\":1,\"authentication\":{\"challenge\":\"chal\",\"salt\":\"slt\"}}}"
+    let .Some(hello) = obs_parse_hello(hello_json) else {
+        assert false
+        return
+    }
+    assert hello.obs_ws_version == "5.4.2"
+    assert hello.rpc_version == 1
+    assert hello.auth_salt == "slt"
+    assert hello.auth_challenge == "chal"
+
+    let id_json = obs_build_identify_json(1, .Some(token.clone()), OBS_DEFAULT_EVENT_SUBSCRIPTIONS)
+    assert id_json.contains("\"op\":1")
+    assert id_json.contains("\"eventSubscriptions\":2047")
+    let req_json = obs_build_request_json("SetCurrentProgramScene", "req-1", "{\"sceneName\":\"Main\"}")
+    assert req_json.contains("\"op\":6")
+    assert req_json.contains("\"requestId\":\"req-1\"")
+
+    let resp_json = "{\"op\":7,\"d\":{\"requestType\":\"GetVersion\",\"requestId\":\"req-1\",\"requestStatus\":{\"result\":true,\"code\":100},\"responseData\":{\"obsVersion\":\"31.0.0\"}}}"
+    let .Some(resp) = obs_parse_rpc_response(resp_json) else {
+        assert false
+        return
+    }
+    assert resp.ok
+    assert resp.status_code == 100
+
+    let tracker = new_obs_rpc_tracker()
+    let r1 = obs_rpc_register(mut tracker, "GetVersion", 1000, 5000)
+    let r2 = obs_rpc_register(mut tracker, "GetSceneList", 1000, 1000)
+    assert r1 == "req-1"
+    assert r2 == "req-2"
+    assert obs_rpc_complete(mut tracker, resp).is_some()
+    assert obs_rpc_take_completed(mut tracker, "req-1").is_some()
+    let expired = obs_rpc_expire_stale(mut tracker, 2500)
+    assert expired.len() == 1
+    assert expired[0].status_code == 408
+
+    let ev_json = "{\"op\":5,\"d\":{\"eventType\":\"CurrentProgramSceneChanged\",\"eventData\":{\"sceneName\":\"Gaming\"}}}"
+    let .Some(oev) = obs_parse_event(ev_json) else {
+        assert false
+        return
+    }
+    assert oev.event_type == "CurrentProgramSceneChanged"
+
+    let rec = new_obs_reconnect_state(true)
+    assert obs_reconnect_on_failure(mut rec, 0) == 1000
+    assert obs_reconnect_on_failure(mut rec, 1000) == 2000
+    assert obs_reconnect_on_failure(mut rec, 3000) == 4000
+    assert obs_reconnect_on_failure(mut rec, 7000) == 8000
+    assert obs_reconnect_on_failure(mut rec, 15000) == 15000
+    assert !obs_reconnect_should_retry(rec, 20000)
+    assert obs_reconnect_should_retry(rec, 30000)
+    obs_reconnect_on_success(mut rec)
+    assert rec.backoff_ms == 1000
+}
+
+test "obs volume curve migration provider and visibleWhen" {
+    assert obs_fader_pct_to_mul(0.0) == 0.0
+    assert obs_fader_pct_to_mul(100.0) == 1.0
+    let half_mul = obs_fader_pct_to_mul(50.0)
+    assert std.f64.abs(half_mul - 0.125) < 0.0001
+    assert obs_mul_to_fader_pct(0.125) == 50.0
+
+    let legacy = test_settings([
+        ("targetDb", json_f64(0.0)),
+        ("stepDb", json_f64(-2.0)),
+        ("pushAction", json_str("reset_0db")),
+    ])
+    assert obs_resolve_target_pct(legacy) == 100.0
+    assert obs_resolve_step_pct(legacy) == -5.0
+    assert obs_resolve_push_action(legacy) == "reset_100"
+
+    let acts = obs_actions()
+    let found_vol = false
+    for a in acts {
+        if (a.uuid == OBS_ACTION_AUDIO_VOLUME) {
+            found_vol = true
+            let step_vis = pc_plugin.visible_fields(a.settings_schema, test_settings([("mode", json_str("step"))]))
+            let set_vis = pc_plugin.visible_fields(a.settings_schema, test_settings([("mode", json_str("set"))]))
+            let step_has_step = false
+            let step_has_target = false
+            for f in step_vis {
+                if (f.key == "stepPct") { step_has_step = true }
+                if (f.key == "targetPct") { step_has_target = true }
+            }
+            assert step_has_step && !step_has_target
+            let set_has_step = false
+            let set_has_target = false
+            for f in set_vis {
+                if (f.key == "stepPct") { set_has_step = true }
+                if (f.key == "targetPct") { set_has_target = true }
+            }
+            assert !set_has_step && set_has_target
+        }
+    }
+    assert found_vol
+
+    let prov = new_obs_provider_memory()
+    errdefer {
+        provide { pc_tls.TlsSys, std.sys.Host } {
+            obs_provider_close(move prov)
+        }
+    }
+    prov.state.program_scene = "Main"
+    prov.state.scenes = ["Main", "Gaming"]
+    prov.state.inputs = ["Mic/Aux", "Desktop"]
+    prov.state.scene_sources.insert("Main", ["Webcam"])
+    prov.state.source_item_ids.insert("Main\nWebcam", 7)
+    prov.state.source_enabled.insert("Main\nWebcam", true)
+    prov.state.input_volume_pct.insert("Mic/Aux", 50.0)
+
+    assert obs_dynamic_options(prov, OBS_OPTIONS_SCENES, Map.new()).len() == 2
+    assert obs_dynamic_options(prov, OBS_OPTIONS_INPUTS, Map.new()).len() == 2
+    assert obs_dynamic_options(prov, OBS_OPTIONS_SOURCES, test_settings([("sceneName", json_str("Main"))])).len() == 1
+
+    let src_ev = pc_plugin.new_key_event(.KeyDown, "s", OBS_ACTION_TOGGLE_SOURCE, pc_deck.Coordinates { row: 0, col: 0 }, test_settings([("sourceName", json_str("Webcam"))]))
+    let src_reqs = obs_plan_action_requests(prov.state, src_ev)?
+    assert src_reqs.len() == 1
+    assert src_reqs[0].request_type == "SetSceneItemEnabled"
+    assert src_reqs[0].data_json.contains("\"sceneItemEnabled\":false")
+
+    let vol_push = pc_plugin.new_dial_event(.DialPress, "v", OBS_ACTION_AUDIO_VOLUME, 0, 0, test_settings([("inputName", json_str("Mic/Aux")), ("pushAction", json_str("reset_0db"))]))
+    let vol_reqs = obs_plan_action_requests(prov.state, vol_push)?
+    assert vol_reqs[0].request_type == "SetInputVolume"
+    assert vol_reqs[0].data_json.contains("\"inputVolumeMul\":1")
+
+    let vcam_ev = pc_plugin.new_key_event(.KeyDown, "vc", OBS_ACTION_VIRTUAL_CAM, pc_deck.Coordinates { row: 0, col: 0 }, test_settings([("mode", json_str("start"))]))
+    assert obs_plan_action_requests(prov.state, vcam_ev)?[0].request_type == "StartVirtualCam"
+    let hk_ev = pc_plugin.new_key_event(.KeyDown, "hk", OBS_ACTION_TRIGGER_HOTKEY, pc_deck.Coordinates { row: 0, col: 0 }, test_settings([("hotkeyName", json_str("OBSBasic.Screenshot"))]))
+    assert obs_plan_action_requests(prov.state, hk_ev)?[0].request_type == "TriggerHotkeyByName"
+    let ss_ev = pc_plugin.new_key_event(.KeyDown, "ss", OBS_ACTION_SCREENSHOT, pc_deck.Coordinates { row: 0, col: 0 }, test_settings([("imageFilePath", json_str("/tmp/shot.png"))]))
+    assert obs_plan_action_requests(prov.state, ss_ev)?[0].request_type == "SaveSourceScreenshot"
+
+    obs_apply_event(mut prov.state, ObsEvent { event_type: "StreamStateChanged", event_data_json: "{\"outputActive\":true}" })
+    let patch = obs_build_visual_patch(prov.state, true, OBS_ACTION_STREAM, Map.new(), "")
+    assert patch.subtitle == .Some("LIVE")
+    assert patch.state == .Some(1)
+
+    let saved_map = provide { pc_secrets.SecretsSys } {
+        obs_save_connection(mut prov, ObsConnectionConfig { host: "127.0.0.1", port: 4455, auto_connect: true }, "secret-pw", true)?
+    }
+    assert !saved_map.contains("password")
+    assert provide { pc_secrets.SecretsSys } { obs_password(mut prov) } == "secret-pw"
+    provide { pc_tls.TlsSys, std.sys.Host } {
+        obs_provider_close(move prov)
+    }
+}
+
+test "apps validation webhooks media and hotkeys" {
+    let prov = new_apps_provider()
+    apps_apply_global_settings(mut prov, test_settings([
+        ("defaultWorkingDir", json_str("/home/user/apps")),
+        ("defaultHttpTimeoutSec", json_i64(12)),
+    ]))
+
+    let exec_req = prepare_exec_request(prov, test_settings([
+        ("command", json_str("obs")),
+        ("args", json_str("--profile \"Main Studio\" --minimize-to-tray")),
+    ])) catch { _ => { assert false; return } }
+    assert exec_req.working_dir == "/home/user/apps"
+    assert exec_req.args.len() == 3
+    assert exec_req.args[1] == "Main Studio"
+
+    let http_req = prepare_http_request(prov, test_settings([
+        ("method", json_str("put")),
+        ("url", json_str("https://127.0.0.1:8443/hook")),
+        ("headers", json_str("{\"Authorization\":\"Bearer abc\"}")),
+        ("body", json_str("{\"ok\":true}")),
+        ("insecure", json_bool(true)),
+    ])) catch { _ => { assert false; return } }
+    assert http_req.method == "PUT"
+    assert http_req.timeout_ms == 12000
+    assert http_req.insecure_skip_verify
+    assert http_req.headers.len() == 1
+
+    let bad_method = try {
+        let _ = prepare_http_request(prov, test_settings([("method", json_str("NOPE")), ("url", json_str("https://example.com"))]))?
+        false
+    } catch {
+        BuiltinError { .. } => true
+    }
+    assert bad_method
+
+    let bad_url = try {
+        let _ = prepare_http_request(prov, test_settings([("url", json_str("ftp://example.com"))]))?
+        false
+    } catch {
+        BuiltinError { .. } => true
+    }
+    assert bad_url
+
+    let ws_req = prepare_ws_request(test_settings([
+        ("url", json_str("wss://127.0.0.1:9000/ws")),
+        ("message", json_str("{\"ping\":1}")),
+        ("timeoutSec", json_i64(999)),
+    ])) catch { _ => { assert false; return } }
+    assert ws_req.timeout_ms == 60000
+
+    let chord = pc_platform.parse_chord("Ctrl+Shift+M") catch { _ => { assert false; return } }
+    assert chord.format() == "Ctrl+Shift+M"
+    assert pc_platform.parse_media_command("play_pause") == .Some(.PlayPause)
+    assert pc_platform.parse_media_command("mute") == .Some(.VolumeMute)
+    let media_ev = pc_plugin.new_dial_event(.DialRotate, "m", APPS_ACTION_MEDIA, 0, 1, test_settings([("pushAction", json_str("play_pause"))]))
+    assert apps_initial_subtitle(media_ev) == "Push: Play / Pause"
+}
+
+test "soundboard play modes stop all volume and device" {
+    let prov = new_soundboard_provider()
+    let nb = pc_audio.NullBackend.new()
+    let clip = make_test_clip(4800, 440.0)
+
+    let overlap_cfg = test_settings([("mode", json_str("overlap")), ("volume", json_i64(80))])
+    let r1 = soundboard_trigger_clip(mut prov, "pad-1", clip.clone_clip(), overlap_cfg)
+    let r2 = soundboard_trigger_clip(mut prov, "pad-1", clip.clone_clip(), overlap_cfg)
+    assert !r1.stopped && !r2.stopped
+    let (cnt_ov, _) = prov.mixer.active_for_slot("pad-1")
+    assert cnt_ov == 2
+
+    let restart_cfg = test_settings([("mode", json_str("restart"))])
+    let _ = soundboard_trigger_clip(mut prov, "pad-1", clip.clone_clip(), restart_cfg)
+    let (cnt_rs, _) = prov.mixer.active_for_slot("pad-1")
+    assert cnt_rs == 1
+
+    let toggle_cfg = test_settings([("mode", json_str("toggle"))])
+    let t_stop = soundboard_trigger_clip(mut prov, "pad-1", clip.clone_clip(), toggle_cfg)
+    assert t_stop.stopped
+    assert prov.mixer.total_active() == 0
+    let t_start = soundboard_trigger_clip(mut prov, "pad-1", clip.clone_clip(), toggle_cfg)
+    assert !t_start.stopped
+    assert prov.mixer.total_active() == 1
+
+    let hold_cfg = test_settings([("mode", json_str("hold"))])
+    let _ = soundboard_trigger_clip(mut prov, "pad-hold", clip.clone_clip(), hold_cfg)
+    assert prov.mixer.active_for_slot("pad-hold").0 == 1
+    assert soundboard_handle_key_up(mut prov, "pad-hold", hold_cfg)
+    assert prov.mixer.active_for_slot("pad-hold").0 == 0
+
+    let _ = soundboard_trigger_clip(mut prov, "pad-a", clip.clone_clip(), overlap_cfg)
+    let _ = soundboard_trigger_clip(mut prov, "pad-b", clip.clone_clip(), test_settings([("mode", json_str("restart")), ("stopOthers", json_bool(true))]))
+    assert prov.mixer.active_for_slot("pad-b").0 == 1
+    assert prov.mixer.active_for_slot("pad-a").0 == 0
+
+    nb.mixer = std.mem.replace(mut prov.mixer, pc_audio.Mixer.new())
+    let _ = nb.pump_frames(240)
+    assert nb.blocks_written == 1
+    prov.mixer = std.mem.replace(mut nb.mixer, pc_audio.Mixer.new())
+
+    let out = new_outputs()
+    let stop_ev = pc_plugin.new_key_event(.KeyDown, "stop", SOUNDBOARD_ACTION_STOP_ALL, pc_deck.Coordinates { row: 0, col: 0 }, Map.new())
+    assert soundboard_dispatch_control(mut prov, stop_ev, mut out)
+    assert prov.mixer.total_active() == 0
+
+    let rot_ev = pc_plugin.new_dial_event(.DialRotate, "vol", SOUNDBOARD_ACTION_VOLUME, 0, -4, test_settings([("stepPct", json_i64(5))]))
+    assert soundboard_dispatch_control(mut prov, rot_ev, mut out)
+    assert prov.master_volume_pct == 80
+
+    let mute_ev = pc_plugin.new_dial_event(.DialPress, "vol", SOUNDBOARD_ACTION_VOLUME, 0, 0, test_settings([("pushAction", json_str("toggle_mute"))]))
+    assert soundboard_dispatch_control(mut prov, mute_ev, mut out)
+    assert prov.muted
+
+    let reset_ev = pc_plugin.new_dial_event(.DialPress, "vol", SOUNDBOARD_ACTION_VOLUME, 0, 0, test_settings([("pushAction", json_str("reset_100"))]))
+    assert soundboard_dispatch_control(mut prov, reset_ev, mut out)
+    assert !prov.muted && prov.master_volume_pct == 100
+
+    let dev_ev = pc_plugin.new_key_event(.KeyDown, "dev", SOUNDBOARD_ACTION_OUTPUT_DEVICE, pc_deck.Coordinates { row: 0, col: 1 }, test_settings([("outputDevice", json_str("Headphones"))]))
+    assert soundboard_dispatch_control(mut prov, dev_ev, mut out)
+    assert prov.mixer.output_device() == "Headphones"
+
+    assert soundboard_format_remaining(2, 65000) == "1:05 (2x)"
+}

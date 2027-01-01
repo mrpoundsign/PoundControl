@@ -1,0 +1,708 @@
+namespace pc_webdeck
+
+// Cryptographic pairing & WebSocket v2 mutual-authentication helpers.
+// Matches Go `internal/webdeck/auth.go`, browser `static/crypto.js`,
+// and Android/Wear OS `WebDeckCrypto.kt` wire-for-wire:
+//   - RFC 9382 SPAKE2 over Edwards25519 + HKDF-SHA256 + 6-digit SAS confirmation
+//   - Ed25519 host/device identity signatures
+//   - X25519 ephemeral key exchange + HKDF-SHA256 session MAC key derivation
+//   - Monotonic HMAC-SHA256 signed WebSocket frames (`c2s`/`s2c`) & asset URLs
+//   - Sliding-window brute-force rate limiter (5 failures / 60 s per IP)
+
+/// OS keyring key storing the persistent base64 Ed25519 host seed.
+pub const HOST_SECRET_KEY_NAME: str = "webdeck.host.ed25519"
+
+/// Default duration an on-demand PIN/QR pairing window stays open (120 seconds).
+pub const DEFAULT_PAIRING_TTL_MS: u64 = 120_000u64
+
+/// Maximum failed pairing attempts allowed per IP inside the rate-limit window.
+pub const PAIR_FAIL_LIMIT: u64 = 5u64
+
+/// Sliding rate-limit window duration in milliseconds (60 seconds).
+pub const PAIR_FAIL_WINDOW_MS: u64 = 60_000u64
+
+/// Domain error returned by pairing and cryptographic verification operations.
+@derive(std.Eq, std.Show)
+pub struct AuthError {
+    pub message: str
+}
+
+priv fn auth_err(msg: str) -> AuthError {
+    AuthError { message: msg.clone() }
+}
+
+/// Standard Base64 encoding (with `=` padding).
+pub fn base64_std_encode(data: [u8]) -> str {
+    std.enc.base64_str(data, .Standard)
+}
+
+/// Standard Base64 decoding (tolerates surrounding ASCII whitespace and URL-safe alphabet).
+pub fn base64_std_decode(raw: str) -> Vec<u8> fails { AuthError } {
+    let trimmed = raw.trim()
+    if (trimmed.is_empty()) {
+        return []
+    }
+    let norm = std.bytes.Bytes.with_capacity(trimmed.len())
+    for i in 0..trimmed.len() {
+        let b = trimmed.byte(i)
+        if (b == '-') {
+            norm.push_byte('+')
+        } else if (b == '_') {
+            norm.push_byte('/')
+        } else {
+            norm.push_byte(b)
+        }
+    }
+    std.enc.base64_decode_vec_with(norm.view_of(), .Standard, .Lenient) catch {
+        std.Malformed { .. } => fail auth_err("invalid base64 encoding")
+    }
+}
+
+/// Raw URL-safe Base64 encoding (no padding) matching Go `base64.RawURLEncoding`.
+pub fn base64_raw_url_encode(data: [u8]) -> str {
+    std.enc.base64_str(data, .UrlNoPad)
+}
+
+/// Constant-time byte slice equality check.
+pub fn constant_time_equal_bytes(a: [u8], b: [u8]) -> bool {
+    if (a.len() == 0u64 || a.len() != b.len()) {
+        return false
+    }
+    std.crypto.ct_eq(a, b)
+}
+
+/// Constant-time string equality check (matches Go `constantTimeEqual`).
+pub fn constant_time_equal(a: str, b: str) -> bool {
+    if (a.len() == 0u64 || a.len() != b.len()) {
+        return false
+    }
+    let ab = std.bytes.of_str(a)
+    let bb = std.bytes.of_str(b)
+    std.crypto.ct_eq(ab.view_of(), bb.view_of())
+}
+
+/// Format a 32-byte public key into a human-verifiable `XXXX-XXXX-XXXX` fingerprint.
+pub fn public_key_fingerprint(pub_key: [u8]) -> str {
+    let sum = std.crypto.sha256(pub_key)
+    let prefix: [u8; 6] = [sum[0], sum[1], sum[2], sum[3], sum[4], sum[5]]
+    let h = std.enc.hex_str_in(prefix, .Upper)
+    "${h[0..4]}-${h[4..8]}-${h[8..12]}"
+}
+
+/// Return true if `pin` is strictly 6 ASCII decimal digits.
+pub fn is_valid_pin(pin: str) -> bool {
+    if (pin.len() != 6u64) {
+        return false
+    }
+    for i in 0..6u64 {
+        if (!is_ascii_digit(pin.byte(i))) {
+            return false
+        }
+    }
+    true
+}
+
+/// Generate a cryptographically random 6-digit pairing PIN (uniform via rejection sampling).
+pub fn generate_pin() -> str needs { std.sys.Random } fails { AuthError } {
+    // Reject values >= 4_294_000_000 so `% 1_000_000` is strictly unbiased.
+    let limit: u64 = 4_294_000_000u64
+    for _ in 0..64u64 {
+        let raw = std.sys.Random.bytes(4u64) catch {
+            e => fail auth_err("generate PIN RNG failed: $e")
+        }
+        let v = (raw[0].to_u64() << 24)
+            | (raw[1].to_u64() << 16)
+            | (raw[2].to_u64() << 8)
+            | raw[3].to_u64()
+        if (v < limit) {
+            let n = v % 1_000_000u64
+            return format_pin6(n)
+        }
+    }
+    fail auth_err("generate PIN exceeded rejection-sampling limit")
+}
+
+/// Format an integer in `0..999999` as a zero-padded 6-digit string.
+pub fn format_pin6(n: u64) -> str {
+    let clamped = n % 1_000_000u64
+    let out = std.bytes.Bytes.with_capacity(6u64)
+    let div: u64 = 100_000u64
+    let zero_b: u8 = '0'
+    for _ in 0..6u64 {
+        let digit = (clamped / div) % 10u64
+        out.push_byte((zero_b.to_u64() + digit).to_u8())
+        div = if (div > 1u64) { div / 10u64 } else { 1u64 }
+    }
+    out.to_str() ?? "000000"
+}
+
+/// Format an integer in `0..999` as a zero-padded 3-digit string.
+pub fn format_3dig(n: u64) -> str {
+    let v = n % 1000u64
+    let out = std.bytes.Bytes.with_capacity(3u64)
+    let zero_b: u8 = '0'
+    out.push_byte((zero_b.to_u64() + (v / 100u64)).to_u8())
+    out.push_byte((zero_b.to_u64() + ((v / 10u64) % 10u64)).to_u8())
+    out.push_byte((zero_b.to_u64() + (v % 10u64)).to_u8())
+    out.to_str() ?? "000"
+}
+
+/// Generate `num_bytes` of cryptographically random bytes.
+pub fn generate_random_bytes(num_bytes: u64) -> Vec<u8> needs { std.sys.Random } fails { AuthError } {
+    std.sys.Random.bytes(num_bytes) catch {
+        e => fail auth_err("generate random bytes failed: $e")
+    }
+}
+
+/// Generate `num_bytes` random bytes encoded as lowercase hex.
+pub fn generate_random_hex(num_bytes: u64) -> str needs { std.sys.Random } fails { AuthError } {
+    let raw = generate_random_bytes(num_bytes)?
+    std.enc.hex_str_in(raw.view_of(), .Lower)
+}
+
+/// Compute HMAC-SHA256(key, data) as a 32-byte digest.
+pub fn hmac_sha256(key: [u8], data: [u8]) -> [u8; 32] {
+    std.crypto.hmac_sha256(key, data)
+}
+
+/// Compute HKDF-SHA256(ikm, salt, info, out_len) matching Go `crypto/hkdf.Key`.
+pub fn hkdf_sha256(ikm: [u8], salt: [u8], info: [u8], out_len: u64) -> Vec<u8> fails { AuthError } {
+    let prk = std.crypto.hkdf_sha256_extract(salt, ikm)
+    std.crypto.hkdf_sha256_expand(prk, info, out_len) catch {
+        e => fail auth_err("HKDF-SHA256 expand failed: $e")
+    }
+}
+
+/// Convert a byte slice of exact length 32 into `[u8; 32]`.
+pub fn slice_to_arr32(s: [u8]) -> [u8; 32] fails { AuthError } {
+    if (s.len() != 32u64) {
+        fail auth_err("expected 32-byte value, got ${s.len()}")
+    }
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 {
+        out[i] = s[i]
+    }
+    out
+}
+
+/// Convert a byte slice of exact length 64 into `[u8; 64]`.
+pub fn slice_to_arr64(s: [u8]) -> [u8; 64] fails { AuthError } {
+    if (s.len() != 64u64) {
+        fail auth_err("expected 64-byte value, got ${s.len()}")
+    }
+    let out: [u8; 64] = [0u8; 64]
+    for i in 0..64u64 {
+        out[i] = s[i]
+    }
+    out
+}
+
+/// Generate a fresh 32-byte Ed25519 seed.
+pub fn generate_ed25519_seed() -> [u8; 32] needs { std.sys.Random } fails { AuthError } {
+    let raw = generate_random_bytes(32u64)?
+    slice_to_arr32(raw.view_of())?
+}
+
+/// Derive the 32-byte Ed25519 public key from a 32-byte seed.
+pub fn ed25519_public(seed: [u8; 32]) -> [u8; 32] {
+    std.crypto.ed25519_public(seed)
+}
+
+/// Sign `message` with a 32-byte Ed25519 seed.
+pub fn ed25519_sign(seed: [u8; 32], message: [u8]) -> [u8; 64] {
+    std.crypto.ed25519_sign_bytes(seed, message)
+}
+
+/// Verify an Ed25519 signature over `message`.
+pub fn ed25519_verify(pub_key: [u8; 32], message: [u8], signature: [u8]) -> bool {
+    if (signature.len() != 64u64) {
+        return false
+    }
+    std.crypto.ed25519_verify_bytes(pub_key, message, signature) == .Valid
+}
+
+/// Ephemeral X25519 key pair used during the WebSocket v2 handshake.
+@derive(Copy)
+pub struct X25519Keypair {
+    pub priv_key: [u8; 32],
+    pub pub_key: [u8; 32],
+}
+
+/// Generate a fresh ephemeral X25519 keypair.
+pub fn generate_x25519_keypair() -> X25519Keypair needs { std.sys.Random } fails { AuthError } {
+    let raw = generate_random_bytes(32u64)?
+    let priv_key = slice_to_arr32(raw.view_of())?
+    let pub_key = std.crypto.x25519_public(priv_key)
+    X25519Keypair { priv_key, pub_key }
+}
+
+/// Compute X25519 shared secret (rejects low-order peer keys).
+pub fn compute_x25519_shared(priv_key: [u8; 32], peer_pub: [u8]) -> [u8; 32] fails { AuthError } {
+    let peer = slice_to_arr32(peer_pub)?
+    std.crypto.x25519_shared(priv_key, peer) catch {
+        e => fail auth_err("X25519 shared secret failed: $e")
+    }
+}
+
+priv fn push_len_prefixed(mut dst: std.bytes.Bytes, elem: [u8]) {
+    dst.push_u64_le(elem.len())
+    dst.push_bytes(elem)
+}
+
+priv fn random_non_zero_scalar() -> EdScalar needs { std.sys.Random } fails { AuthError } {
+    for _ in 0..16u64 {
+        let raw = generate_random_bytes(64u64)?
+        let uniform = slice_to_arr64(raw.view_of())?
+        let sc = ed_scalar_from_uniform(uniform)
+        if (!ed_scalar_is_zero(sc)) {
+            return sc
+        }
+    }
+    fail auth_err("failed to sample non-zero SPAKE2 scalar")
+}
+
+/// Derive the SPAKE2 password scalar `w` from a 6-digit PIN and pairing `window_id`.
+pub fn derive_spake2_scalar_w(pin: str, window_id: str) -> EdScalar fails { AuthError } {
+    let salt = "poundcontrol-spake2-v1:$window_id"
+    let ikm = std.bytes.of_str(pin)
+    let salt_b = std.bytes.of_str(salt)
+    let info_b = std.bytes.of_str("w")
+    let raw = hkdf_sha256(ikm.view_of(), salt_b.view_of(), info_b.view_of(), 64u64)?
+    let uniform = slice_to_arr64(raw.view_of())?
+    ed_scalar_from_uniform(uniform)
+}
+
+/// Build the length-prefixed SPAKE2 transcript `TT` matching Go `buildSpake2Transcript`.
+pub fn build_spake2_transcript(
+    window_id: str,
+    client_pub: [u8],
+    host_pub: [u8],
+    p_a: [u8],
+    p_b: [u8],
+    k_bytes: [u8],
+    w_bytes: [u8],
+) -> Vec<u8> {
+    let ctx = "poundcontrol-pair-v1:$window_id"
+    let ctx_b = std.bytes.of_str(ctx)
+    let out = std.bytes.Bytes.with_capacity(
+        7u64 * 8u64 + ctx_b.len() + client_pub.len() + host_pub.len()
+            + p_a.len() + p_b.len() + k_bytes.len() + w_bytes.len(),
+    )
+    push_len_prefixed(mut out, ctx_b.view_of())
+    push_len_prefixed(mut out, client_pub)
+    push_len_prefixed(mut out, host_pub)
+    push_len_prefixed(mut out, p_a)
+    push_len_prefixed(mut out, p_b)
+    push_len_prefixed(mut out, k_bytes)
+    push_len_prefixed(mut out, w_bytes)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Derived key material and SAS verification code from a SPAKE2 exchange.
+@derive(std.Eq)
+pub struct Spake2Material {
+    pub p_a: [u8; 32],
+    pub p_b: [u8; 32],
+    pub k_bytes: [u8; 32],
+    pub hash_tt: [u8; 32],
+    pub ke: [u8; 16],
+    pub ka: [u8; 16],
+    pub kc_a: [u8; 32],
+    pub kc_b: [u8; 32],
+    pub c_a: [u8; 32],
+    pub c_b: [u8; 32],
+    pub sas: str,
+}
+
+/// Clone helper for Spake2Material.
+pub fn clone_spake2_material(m: Spake2Material) -> Spake2Material {
+    Spake2Material {
+        p_a: m.p_a,
+        p_b: m.p_b,
+        k_bytes: m.k_bytes,
+        hash_tt: m.hash_tt,
+        ke: m.ke,
+        ka: m.ka,
+        kc_a: m.kc_a,
+        kc_b: m.kc_b,
+        c_a: m.c_a,
+        c_b: m.c_b,
+        sas: m.sas.clone(),
+    }
+}
+
+priv fn finish_spake2_material(
+    window_id: str,
+    client_pub: [u8],
+    host_pub: [u8],
+    p_a: [u8; 32],
+    p_b: [u8; 32],
+    k_bytes: [u8; 32],
+    w: EdScalar,
+) -> Spake2Material fails { AuthError } {
+    let tt = build_spake2_transcript(window_id, client_pub, host_pub, p_a, p_b, k_bytes, w.bytes)
+    let tt_v = tt.view_of()
+    let hash_tt = std.crypto.sha256(tt_v)
+
+    let ke: [u8; 16] = [0u8; 16]
+    let ka: [u8; 16] = [0u8; 16]
+    for i in 0..16u64 {
+        ke[i] = hash_tt[i]
+        ka[i] = hash_tt[i + 16u64]
+    }
+
+    let empty_salt: [u8; 0] = []
+    let conf_info = std.bytes.of_str("ConfirmationKeys")
+    let kc = hkdf_sha256(ka, empty_salt, conf_info.view_of(), 64u64)?
+    let kc_a: [u8; 32] = [0u8; 32]
+    let kc_b: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 {
+        kc_a[i] = kc[i]
+        kc_b[i] = kc[i + 32u64]
+    }
+
+    let sas_info = std.bytes.of_str("PoundControl-SAS-v1")
+    let sas_bytes = hkdf_sha256(ke, empty_salt, sas_info.view_of(), 4u64)?
+    let sas_raw = (sas_bytes[0].to_u64() << 24)
+        | (sas_bytes[1].to_u64() << 16)
+        | (sas_bytes[2].to_u64() << 8)
+        | sas_bytes[3].to_u64()
+    let sas_int = (sas_raw & 0x7fffffffu64) % 1_000_000u64
+    let sas = "${format_3dig(sas_int / 1000u64)}-${format_3dig(sas_int % 1000u64)}"
+
+    let c_a = hmac_sha256(kc_a, tt_v)
+    let c_b = hmac_sha256(kc_b, tt_v)
+
+    Spake2Material {
+        p_a,
+        p_b,
+        k_bytes,
+        hash_tt,
+        ke,
+        ka,
+        kc_a,
+        kc_b,
+        c_a,
+        c_b,
+        sas,
+    }
+}
+
+/// Server-side RFC 9382 SPAKE2 step (`pB = y*G + w*N`, `K = 8*y*(pA - w*M)`).
+pub fn spake2_server_compute(
+    pin: str,
+    window_id: str,
+    client_pub: [u8],
+    host_pub: [u8],
+    p_a_bytes: [u8],
+) -> Spake2Material needs { std.sys.Random } fails { AuthError } {
+    if (client_pub.len() != 32u64 || host_pub.len() != 32u64) {
+        fail auth_err("invalid Ed25519 public key length")
+    }
+    let p_a = slice_to_arr32(p_a_bytes)?
+    let p_a_pt = ed_decode(p_a) catch {
+        EdwardsError { message } => fail auth_err("invalid client SPAKE2 share: $message")
+    }
+    let pt_m = spake2_point_m() catch {
+        EdwardsError { message } => fail auth_err(message)
+    }
+    let pt_n = spake2_point_n() catch {
+        EdwardsError { message } => fail auth_err(message)
+    }
+    let w = derive_spake2_scalar_w(pin, window_id)?
+    let y = random_non_zero_scalar()?
+
+    let p_b_pt = ed_add(ed_scalar_base_mult(y), ed_scalar_mult(w, pt_n))
+    let p_b = ed_encode(p_b_pt)
+
+    let t = ed_sub(p_a_pt, ed_scalar_mult(w, pt_m))
+    let t8 = ed_mult_by_cofactor(t)
+    if (ed_is_identity(t8)) {
+        fail auth_err("client SPAKE2 share in small subgroup")
+    }
+    let k_bytes = ed_encode(ed_scalar_mult(y, t8))
+    finish_spake2_material(window_id, client_pub, host_pub, p_a, p_b, k_bytes, w)?
+}
+
+/// Client-side SPAKE2 handshake state (useful for tests and native clients).
+pub struct Spake2ClientState {
+    pub pin: str,
+    pub window_id: str,
+    pub x: EdScalar,
+    pub w: EdScalar,
+    pub p_a: [u8; 32],
+}
+
+/// Start client-side RFC 9382 SPAKE2 (`pA = x*G + w*M`).
+pub fn spake2_client_start(pin: str, window_id: str) -> Spake2ClientState needs { std.sys.Random } fails { AuthError } {
+    let pt_m = spake2_point_m() catch {
+        EdwardsError { message } => fail auth_err(message)
+    }
+    let w = derive_spake2_scalar_w(pin, window_id)?
+    let x = random_non_zero_scalar()?
+    let p_a_pt = ed_add(ed_scalar_base_mult(x), ed_scalar_mult(w, pt_m))
+    Spake2ClientState {
+        pin: pin.clone(),
+        window_id: window_id.clone(),
+        x,
+        w,
+        p_a: ed_encode(p_a_pt),
+    }
+}
+
+/// Finish client-side RFC 9382 SPAKE2 (`K = 8*x*(pB - w*N)`).
+pub fn spake2_client_finish(
+    st: Spake2ClientState,
+    client_pub: [u8],
+    host_pub: [u8],
+    p_b_bytes: [u8],
+) -> Spake2Material fails { AuthError } {
+    if (client_pub.len() != 32u64 || host_pub.len() != 32u64) {
+        fail auth_err("invalid Ed25519 public key length")
+    }
+    let p_b = slice_to_arr32(p_b_bytes)?
+    let p_b_pt = ed_decode(p_b) catch {
+        EdwardsError { message } => fail auth_err("invalid server SPAKE2 share: $message")
+    }
+    let pt_n = spake2_point_n() catch {
+        EdwardsError { message } => fail auth_err(message)
+    }
+    let t = ed_sub(p_b_pt, ed_scalar_mult(st.w, pt_n))
+    let t8 = ed_mult_by_cofactor(t)
+    if (ed_is_identity(t8)) {
+        fail auth_err("server SPAKE2 share in small subgroup")
+    }
+    let k_bytes = ed_encode(ed_scalar_mult(st.x, t8))
+    finish_spake2_material(st.window_id, client_pub, host_pub, st.p_a, p_b, k_bytes, st.w)?
+}
+
+/// Host signature payload over `hashTT` during pairing verify.
+pub fn pair_host_sig_payload(hash_tt: [u8]) -> Vec<u8> {
+    let prefix = std.bytes.of_str("poundcontrol-pair-host-v1")
+    let out = std.bytes.Bytes.with_capacity(prefix.len() + hash_tt.len())
+    out.push_bytes(prefix.view_of())
+    out.push_bytes(hash_tt)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Client signature payload over `hashTT` during pairing verify.
+pub fn pair_client_sig_payload(hash_tt: [u8]) -> Vec<u8> {
+    let prefix = std.bytes.of_str("poundcontrol-pair-client-v1")
+    let out = std.bytes.Bytes.with_capacity(prefix.len() + hash_tt.len())
+    out.push_bytes(prefix.view_of())
+    out.push_bytes(hash_tt)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// HMAC proof sent by client on `POST /api/pair/confirm`.
+pub fn pair_confirm_mac(kc_a: [u8], attempt_id: str, confirm: bool) -> [u8; 32] {
+    let flag = if (confirm) { "1" } else { "0" }
+    let msg = std.bytes.of_str("confirm:$attempt_id:$flag")
+    hmac_sha256(kc_a, msg.view_of())
+}
+
+/// HMAC proof sent by client in `X-Pair-Proof` on `GET /api/pair/status/{attemptId}`.
+pub fn pair_status_req_mac(kc_a: [u8], attempt_id: str) -> [u8; 32] {
+    let msg = std.bytes.of_str("status:$attempt_id")
+    hmac_sha256(kc_a, msg.view_of())
+}
+
+/// HMAC proof returned by server in pairing status JSON.
+pub fn pair_status_resp_mac(kc_b: [u8], attempt_id: str, status: str, device_id: str) -> [u8; 32] {
+    let msg = std.bytes.of_str("result:$attempt_id:$status:$device_id")
+    hmac_sha256(kc_b, msg.view_of())
+}
+
+/// Build WebSocket v2 handshake transcript 1 (`poundcontrol-ws-v2 || ...`).
+/// Matches Go `buildWSTranscript1` and Android `WebDeckCrypto.buildWSTranscript1`.
+pub fn build_ws_transcript1(
+    host_id: str,
+    device_id: str,
+    host_pub: [u8],
+    client_pub: [u8],
+    server_nonce: [u8],
+    client_nonce: [u8],
+    client_eph_pub: [u8],
+) -> Vec<u8> {
+    let domain = std.bytes.of_str("poundcontrol-ws-v2")
+    let hid = std.bytes.of_str(host_id)
+    let did = std.bytes.of_str(device_id)
+    let out = std.bytes.Bytes.with_capacity(
+        domain.len() + 16u64 + hid.len() + did.len()
+            + host_pub.len() + client_pub.len() + server_nonce.len()
+            + client_nonce.len() + client_eph_pub.len(),
+    )
+    out.push_bytes(domain.view_of())
+    push_len_prefixed(mut out, hid.view_of())
+    push_len_prefixed(mut out, did.view_of())
+    out.push_bytes(host_pub)
+    out.push_bytes(client_pub)
+    out.push_bytes(server_nonce)
+    out.push_bytes(client_nonce)
+    out.push_bytes(client_eph_pub)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Build WebSocket v2 handshake transcript 2 (`t1 || serverEphPub`).
+pub fn build_ws_transcript2(t1: [u8], server_eph_pub: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(t1.len() + server_eph_pub.len())
+    out.push_bytes(t1)
+    out.push_bytes(server_eph_pub)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Derived WebSocket v2 session HMAC keys.
+@derive(Copy, std.Eq)
+pub struct WSSessionKeys {
+    pub client_mac_key: [u8; 32],
+    pub server_mac_key: [u8; 32],
+    pub asset_mac_key: [u8; 32],
+}
+
+/// Derive `clientMacKey`, `serverMacKey`, and `assetMacKey` from X25519 shared secret and `t2`.
+pub fn derive_ws_session_keys(shared_secret: [u8], t2: [u8]) -> WSSessionKeys fails { AuthError } {
+    let salt = std.crypto.sha256(t2)
+    let info = std.bytes.of_str("poundcontrol-ws-keys-v2")
+    let okm = hkdf_sha256(shared_secret, salt, info.view_of(), 96u64)?
+    let ck: [u8; 32] = [0u8; 32]
+    let sk: [u8; 32] = [0u8; 32]
+    let ak: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 {
+        ck[i] = okm[i]
+        sk[i] = okm[i + 32u64]
+        ak[i] = okm[i + 64u64]
+    }
+    WSSessionKeys {
+        client_mac_key: ck,
+        server_mac_key: sk,
+        asset_mac_key: ak,
+    }
+}
+
+/// Compute per-frame HMAC-SHA256 tag over `"<dir>:<seq>:<payload>"`.
+pub fn compute_frame_mac(mac_key: [u8], dir: str, seq: u64, payload: str) -> [u8; 32] {
+    let msg = std.bytes.of_str("$dir:$seq:$payload")
+    hmac_sha256(mac_key, msg.view_of())
+}
+
+/// Compute raw URL-safe base64 HMAC-SHA256 token for `/api/asset/{id}?sid=...&mac=...`.
+pub fn compute_asset_mac(asset_mac_key: [u8], session_id: str, asset_id: str) -> str {
+    let msg = std.bytes.of_str("asset:$session_id:$asset_id")
+    let tag = hmac_sha256(asset_mac_key, msg.view_of())
+    base64_raw_url_encode(tag)
+}
+
+/// Percent-encode a string for URL query/fragment parameters (matches Go `url.QueryEscape`).
+pub fn url_query_escape(s: str) -> str {
+    let hex = "0123456789ABCDEF"
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let unreserved = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '-' || b == '_' || b == '.' || b == '~'
+        if (unreserved) {
+            out.push_byte(b)
+        } else if (b == ' ') {
+            out.push_byte('+')
+        } else {
+            out.push_byte('%')
+            out.push_byte(hex.byte((b >> 4).to_u64()))
+            out.push_byte(hex.byte((b & 0x0fu8).to_u64()))
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// Decode `%XX` percent-escapes in a URL path/query string.
+pub fn url_unescape(s: str, plus_as_space: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0u64
+    while (i < s.len()) {
+        let b = s.byte(i)
+        if (plus_as_space && b == '+') {
+            out.push_byte(' ')
+            i += 1u64
+        } else if (b == '%' && i + 2u64 < s.len()) {
+            let hi = std.enc.hex_nibble(s.byte(i + 1u64))
+            let lo = std.enc.hex_nibble(s.byte(i + 2u64))
+            if (hi is .Some(h) && lo is .Some(l)) {
+                out.push_byte((h << 4) | l)
+                i += 3u64
+            } else {
+                out.push_byte(b)
+                i += 1u64
+            }
+        } else {
+            out.push_byte(b)
+            i += 1u64
+        }
+    }
+    out.to_str() ?? s.clone()
+}
+
+/// Build the QR / browser pairing URL matching Go `Status().PairURL`:
+/// `http://<ip>:<port>/#pair=<pin>&fp=<hostFp>`.
+pub fn format_pair_url(access_url: str, pin: str, host_fp: str) -> str {
+    let base = if (access_url.ends_with("/")) { access_url.clone() } else { "$access_url/" }
+    if (pin.trim().is_empty()) {
+        return base
+    }
+    "${base}#pair=${url_query_escape(pin.trim())}&fp=${url_query_escape(host_fp.trim())}"
+}
+
+/// Sliding-window pairing failure rate limiter (5 failures / 60s per client IP).
+pub struct PairRateLimiter {
+    pub fails: Map<str, Vec<u64>>,
+    pub limit: u64,
+    pub window_ms: u64,
+}
+
+/// Construct a new PairRateLimiter with default PoundControl limits (5 fails / 60 s).
+pub fn new_pair_rate_limiter() -> PairRateLimiter {
+    PairRateLimiter {
+        fails: Map.new(),
+        limit: PAIR_FAIL_LIMIT,
+        window_ms: PAIR_FAIL_WINDOW_MS,
+    }
+}
+
+priv fn prune_timestamps(list: Vec<u64>, now_ms: u64, window_ms: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for ts in list {
+        if (now_ms >= ts && (now_ms - ts) < window_ms) {
+            out.push(ts)
+        } else if (ts > now_ms) {
+            out.push(ts)
+        }
+    }
+    out
+}
+
+/// Return `true` if `ip` is below the failure limit inside the active sliding window.
+pub fn PairRateLimiter.allow(mut l: PairRateLimiter, ip: str, now_ms: u64) -> bool {
+    let .Some(existing) = l.fails.remove(ip) else {
+        return true
+    }
+    let filtered = prune_timestamps(existing, now_ms, l.window_ms)
+    if (filtered.is_empty()) {
+        return true
+    }
+    let allowed = filtered.len() < l.limit
+    l.fails.insert(ip.clone(), filtered)
+    allowed
+}
+
+/// Record a failed pairing attempt timestamp for `ip`.
+pub fn PairRateLimiter.record_failure(mut l: PairRateLimiter, ip: str, now_ms: u64) {
+    let existing = l.fails.remove(ip) ?? []
+    let filtered = prune_timestamps(existing, now_ms, l.window_ms)
+    filtered.push(now_ms)
+    l.fails.insert(ip.clone(), filtered)
+}
+
+/// Clear recorded failures for `ip` (called after successful PIN verification).
+pub fn PairRateLimiter.clear(mut l: PairRateLimiter, ip: str) {
+    let _ = l.fails.remove(ip)
+}

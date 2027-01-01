@@ -1,0 +1,243 @@
+namespace pc_plugin
+
+// Declarative inspector schema types, conditional visibility rules (`visibleWhen` / `visible_when`),
+// dynamic options, and Property Inspector session descriptors.
+
+pub const SECTION_GENERAL: str = "General"
+pub const SECTION_APPEARANCE: str = "Appearance"
+pub const SECTION_TRIGGER: str = "Trigger"
+pub const SECTION_ADVANCED: str = "Advanced"
+
+/// UI control type used to render a declarative setting field in the native Inspector.
+@derive(std.Eq, Copy, std.Show, std.Json)
+pub enum FieldType {
+    @std.Json(rename: "text")
+    Text,
+    @std.Json(rename: "multiline")
+    Multiline,
+    @std.Json(rename: "password")
+    Password,
+    @std.Json(rename: "number")
+    Number,
+    @std.Json(rename: "bool")
+    Bool,
+    @std.Json(rename: "select")
+    Select,
+    @std.Json(rename: "dynamicSelect")
+    DynamicSelect,
+    @std.Json(rename: "color")
+    Color,
+    @std.Json(rename: "image")
+    Image,
+    @std.Json(rename: "file")
+    File,
+    @std.Json(rename: "hotkey")
+    Hotkey,
+    @std.Json(rename: "info")
+    Info,
+    @std.Json(rename: "link")
+    Link,
+    @std.Json(rename: "button")
+    Button,
+}
+
+/// Labeled choice for a `Select`, `DynamicSelect`, or live `optionsKey` setting.
+@derive(std.Eq, std.Show, std.Json)
+pub struct SelectOption {
+    pub label: str,
+    pub value: str,
+}
+
+/// Convenience constructor for dynamic option choices.
+pub fn dynamic_option(label: str, value: str) -> SelectOption {
+    SelectOption { label: label.clone(), value: value.clone() }
+}
+
+/// Conditional rule controlling when a SettingField is visible and active (v0.2.1).
+@derive(std.Eq, std.Show, std.Json)
+pub struct FieldCondition {
+    pub key: str,
+    @std.Json(omit_empty)
+    pub equals: str,
+    @std.Json(rename: "in", omit_empty)
+    pub in_values: Vec<str>,
+}
+
+/// Deep-clone a FieldCondition.
+pub fn clone_condition(c: FieldCondition) -> FieldCondition {
+    let vals: Vec<str> = []
+    for v in c.in_values {
+        vals.push(v.clone())
+    }
+    FieldCondition {
+        key: c.key.clone(),
+        equals: c.equals.clone(),
+        in_values: vals,
+    }
+}
+
+/// Declarative configurable property of an action for automatic inspector rendering.
+@derive(std.Eq, std.Show, std.Json)
+pub struct SettingField {
+    pub key: str,
+    pub label: str,
+    @std.Json(rename: "type")
+    pub field_type: FieldType,
+    @std.Json(omit_empty)
+    pub section: str,
+    @std.Json(rename: "default", omit_empty)
+    pub default_value: Option<std.json.Value>,
+    @std.Json(omit_empty)
+    pub placeholder: str,
+    @std.Json(omit_empty)
+    pub help: str,
+    @std.Json(omit_empty)
+    pub options: Vec<SelectOption>,
+    @std.Json(rename: "optionsKey", omit_empty)
+    pub options_key: str,
+    @std.Json(rename: "fileExtensions", omit_empty)
+    pub file_extensions: Vec<str>,
+    @std.Json(default)
+    pub required: bool,
+    @std.Json(rename: "visibleWhen", alias: "visible_when", omit_empty)
+    pub visible_when: Option<FieldCondition>,
+}
+
+/// Construct a basic SettingField with sensible empty defaults.
+pub fn new_setting_field(key: str, label: str, field_type: FieldType) -> SettingField {
+    SettingField {
+        key: key.clone(),
+        label: label.clone(),
+        field_type,
+        section: "",
+        default_value: .None,
+        placeholder: "",
+        help: "",
+        options: [],
+        options_key: "",
+        file_extensions: [],
+        required: false,
+        visible_when: .None,
+    }
+}
+
+/// Deep-clone a SettingField.
+pub fn clone_setting_field(f: SettingField) -> SettingField {
+    let opts: Vec<SelectOption> = []
+    for o in f.options {
+        opts.push(SelectOption { label: o.label.clone(), value: o.value.clone() })
+    }
+    let exts: Vec<str> = []
+    for e in f.file_extensions {
+        exts.push(e.clone())
+    }
+    let def_val: Option<std.json.Value> = match f.default_value {
+        .Some(v) => .Some(v.clone()),
+        .None => .None,
+    }
+    let cond: Option<FieldCondition> = match f.visible_when {
+        .Some(c) => .Some(clone_condition(c)),
+        .None => .None,
+    }
+    SettingField {
+        key: f.key.clone(),
+        label: f.label.clone(),
+        field_type: f.field_type,
+        section: f.section.clone(),
+        default_value: def_val,
+        placeholder: f.placeholder.clone(),
+        help: f.help.clone(),
+        options: opts,
+        options_key: f.options_key.clone(),
+        file_extensions: exts,
+        required: f.required,
+        visible_when: cond,
+    }
+}
+
+priv fn ascii_lower_str(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if (b >= 'A' && b <= 'Z') {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => s.clone() }
+}
+
+/// Map `raw` (case-insensitively) to a canonical inspector section (`General`, `Appearance`,
+/// `Trigger`, `Advanced`) when matched; otherwise return `(trimmed, false)`.
+pub fn normalize_section(raw: str) -> (str, bool) {
+    let trimmed = raw.trim()
+    let lower = ascii_lower_str(trimmed)
+    if (lower.is_empty() || lower == "general") {
+        return (SECTION_GENERAL, true)
+    }
+    if (lower == "appearance") {
+        return (SECTION_APPEARANCE, true)
+    }
+    if (lower == "trigger") {
+        return (SECTION_TRIGGER, true)
+    }
+    if (lower == "advanced") {
+        return (SECTION_ADVANCED, true)
+    }
+    (trimmed, false)
+}
+
+priv fn json_value_to_condition_str(v: std.json.Value) -> str {
+    match v {
+        .Null => "",
+        .Bool { value } => if (value) { "true" } else { "false" },
+        .Number { value } => value.text.clone(),
+        .Str { value } => value.clone(),
+        _ => std.json.encode(v),
+    }
+}
+
+/// Evaluate a `FieldCondition` against the current slot settings map.
+/// If `cond.key` is missing from settings, falls back to empty string `""`.
+pub fn evaluate_condition(cond: FieldCondition, settings: Map<str, std.json.Value>) -> bool {
+    let actual = match settings.lookup(cond.key) {
+        .Some(v) => json_value_to_condition_str(v),
+        .None => "",
+    }
+    if (!cond.in_values.is_empty()) {
+        for expected in cond.in_values {
+            if (actual == expected) {
+                return true
+            }
+        }
+        return false
+    }
+    actual == cond.equals
+}
+
+/// Return true if `field` should be visible given `settings` and its optional `visible_when` rule.
+pub fn is_field_visible(field: SettingField, settings: Map<str, std.json.Value>) -> bool {
+    let .Some(cond) = field.visible_when else {
+        return true
+    }
+    evaluate_condition(cond, settings)
+}
+
+/// Filter a settings schema down to fields currently visible under `settings`.
+pub fn visible_fields(schema: Vec<SettingField>, settings: Map<str, std.json.Value>) -> Vec<SettingField> {
+    let out: Vec<SettingField> = []
+    for f in schema {
+        if (is_field_visible(f, settings)) {
+            out.push(clone_setting_field(f))
+        }
+    }
+    out
+}
+
+/// HTML/WebView Property Inspector endpoint descriptor for a bound slot or dial.
+@derive(std.Eq, std.Show, std.Json)
+pub struct PropertyInspectorSession {
+    pub title: str,
+    pub url: str,
+}

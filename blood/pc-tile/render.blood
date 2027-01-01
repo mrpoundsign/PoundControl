@@ -1,0 +1,534 @@
+namespace pc_tile
+
+// Tile compositor: renders configurable-size (default 144x144) SVG tiles and RGBA/PNG buffers,
+// supporting borderless `full_bleed_art` (no outer color glow or double border), background color,
+// centered icon/image, wrapped title/subtitle with alignment/color, active/pressed/state indicator,
+// badge pill, and bounded image cache.
+
+/// Vertical title alignment on a deck tile.
+@derive(Copy, Eq, Show)
+pub enum TextAlign {
+    Top
+    Middle
+    Bottom
+}
+
+/// Self-contained tile visual specification.
+/// Wave 2/3 callers map fields from `pc_plugin.TileVisual` / `pc_deck.Button` into this struct.
+@derive(Eq)
+pub struct TileSpec {
+    pub size: u64 = 144,
+    pub background: str = "#111318",
+    pub accent_color: str = "#38BDF8",
+    pub full_bleed_art: bool = false,
+    pub active: bool = false,
+    pub pressed: bool = false,
+    pub state_label: str = "",
+    pub icon_uri: str = "",
+    pub title: str = "",
+    pub subtitle: str = "",
+    pub title_color: str = "#FFFFFF",
+    pub subtitle_color: str = "#CBD5E1",
+    pub title_align: TextAlign = .Bottom,
+    pub title_size: u64 = 0,
+    pub badge_text: str = "",
+    pub badge_color: str = "#38BDF8",
+}
+
+pub fn default_tile_spec() -> TileSpec {
+    TileSpec {}
+}
+
+/// Bounded FIFO cache for decoded tile images keyed by `(uri, size)`.
+pub struct TileCache {
+    max_entries: u64,
+    keys: Vec<str>,
+    items: Vec<RgbaBuffer>,
+}
+
+pub fn tile_cache_new(max_entries: u64) -> TileCache {
+    let cap = if max_entries == 0 { 128 } else { max_entries }
+    TileCache {
+        max_entries: cap,
+        keys: Vec.with_capacity<str>(cap),
+        items: Vec.with_capacity<RgbaBuffer>(cap),
+    }
+}
+
+fn cache_key(uri: str, size: u64) -> str {
+    "$size:$uri"
+}
+
+pub fn TileCache.len(c: TileCache) -> u64 {
+    c.keys.len()
+}
+
+pub fn TileCache.get(c: TileCache, uri: str, size: u64) -> Option<RgbaBuffer> {
+    let target = if size == 0 { DEFAULT_TILE_SIZE } else { size }
+    let key = cache_key(uri, target)
+    for i in 0..c.keys.len() {
+        if c.keys[i] == key {
+            return .Some(c.items[i].clone())
+        }
+    }
+    .None
+}
+
+pub fn TileCache.put(mut c: TileCache, uri: str, size: u64, buf: RgbaBuffer) {
+    let target = if size == 0 { DEFAULT_TILE_SIZE } else { size }
+    let key = cache_key(uri, target)
+    for i in 0..c.keys.len() {
+        if c.keys[i] == key {
+            c.items[i] = buf.clone()
+            return
+        }
+    }
+    if c.keys.len() >= c.max_entries {
+        let new_keys: Vec<str> = Vec.with_capacity<str>(c.max_entries)
+        let new_items: Vec<RgbaBuffer> = Vec.with_capacity<RgbaBuffer>(c.max_entries)
+        for i in 1..c.keys.len() {
+            new_keys.push(c.keys[i].clone())
+            new_items.push(c.items[i].clone())
+        }
+        c.keys = new_keys
+        c.items = new_items
+    }
+    c.keys.push(key)
+    c.items.push(buf.clone())
+}
+
+pub fn TileCache.get_or_decode(mut c: TileCache, uri: str, size: u64) -> RgbaBuffer needs { std.sys.Fs } fails { TileError } {
+    let target = if size == 0 { DEFAULT_TILE_SIZE } else { size }
+    if c.get(uri, target) is .Some(hit) {
+        return hit
+    }
+    let decoded = decode_image(uri, target)?
+    c.put(uri, target, decoded)
+    decoded
+}
+
+/// Word-wraps `text` into at most `max_lines` lines of at most `max_chars` characters each.
+pub fn wrap_text(text: str, max_chars: u64, max_lines: u64) -> Vec<str> {
+    let trimmed = text.trim()
+    if trimmed.is_empty() || max_chars == 0 || max_lines == 0 {
+        return []
+    }
+    let words = trimmed.split(" ")
+    let lines: Vec<str> = []
+    let current = ""
+    for i in 0..words.len() {
+        let w = words[i].trim()
+        if w.is_empty() {
+            continue
+        }
+        if current.is_empty() {
+            current = w
+        } else if current.len() + 1 + w.len() <= max_chars {
+            current.push(" ")
+            current.push(w)
+        } else {
+            lines.push(current)
+            if lines.len() >= max_lines {
+                return lines
+            }
+            current = w
+        }
+    }
+    if !current.is_empty() && lines.len() < max_lines {
+        lines.push(current)
+    }
+    lines
+}
+
+fn resolved_size(spec: TileSpec) -> u64 {
+    if spec.size == 0 { DEFAULT_TILE_SIZE } else { spec.size }
+}
+
+/// Renders a tile as an SVG document string.
+/// When `spec.full_bleed_art` is true, renders borderless edge-to-edge art without
+/// outer color glow or double borders (matching PoundControl AGENTS.md).
+pub fn render_tile_svg(spec: TileSpec) -> str {
+    let s = resolved_size(spec)
+    let bg = normalize_hex_color(spec.background) ?? "#111318"
+    let accent = normalize_hex_color(spec.accent_color) ?? "#38BDF8"
+    let title_col = normalize_hex_color(spec.title_color) ?? "#FFFFFF"
+    let sub_col = normalize_hex_color(spec.subtitle_color) ?? "#CBD5E1"
+    let badge_col = normalize_hex_color(spec.badge_color) ?? accent
+    let icon_trimmed = spec.icon_uri.trim()
+
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_str("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"$s\" height=\"$s\" viewBox=\"0 0 $s $s\">")
+
+    if spec.full_bleed_art {
+        // Full-bleed art: edge-to-edge, no outer glow, no double border.
+        out.push_str("<rect x=\"0\" y=\"0\" width=\"$s\" height=\"$s\" fill=\"$bg\"/>")
+        if !icon_trimmed.is_empty() {
+            let href = xml_escape(icon_trimmed)
+            out.push_str("<image href=\"$href\" x=\"0\" y=\"0\" width=\"$s\" height=\"$s\" preserveAspectRatio=\"xMidYMid slice\"/>")
+        }
+        if spec.pressed {
+            out.push_str("<rect x=\"0\" y=\"0\" width=\"$s\" height=\"$s\" fill=\"#000000\" fill-opacity=\"0.28\"/>")
+        }
+    } else {
+        let radius = std.num.max(8, s / 8)
+        let border_col = if spec.active { accent } else { "#272A34" }
+        let border_w: u64 = if spec.active { 3 } else { 2 }
+        out.push_str("<rect x=\"1\" y=\"1\" width=\"${s - 2}\" height=\"${s - 2}\" rx=\"$radius\" ry=\"$radius\" fill=\"$bg\" stroke=\"$border_col\" stroke-width=\"$border_w\"/>")
+        if spec.pressed {
+            out.push_str("<rect x=\"2\" y=\"2\" width=\"${s - 4}\" height=\"${s - 4}\" rx=\"${radius - 1}\" ry=\"${radius - 1}\" fill=\"#FFFFFF\" fill-opacity=\"0.08\"/>")
+        }
+        if !icon_trimmed.is_empty() {
+            let has_text = !spec.title.trim().is_empty() || !spec.subtitle.trim().is_empty()
+            let icon_box = if has_text { s * 48 / 100 } else { s * 62 / 100 }
+            let icon_x = (s - icon_box) / 2
+            let icon_y = if !has_text {
+                (s - icon_box) / 2
+            } else {
+                match spec.title_align {
+                    .Top => s - icon_box - s * 10 / 100,
+                    .Middle => (s - icon_box) / 2,
+                    .Bottom => s * 12 / 100,
+                }
+            }
+            let href = xml_escape(icon_trimmed)
+            out.push_str("<image href=\"$href\" x=\"$icon_x\" y=\"$icon_y\" width=\"$icon_box\" height=\"$icon_box\" preserveAspectRatio=\"xMidYMid meet\"/>")
+        }
+        if spec.active {
+            let bar_w = s * 46 / 100
+            let bar_x = (s - bar_w) / 2
+            let bar_y = s - 8
+            out.push_str("<rect x=\"$bar_x\" y=\"$bar_y\" width=\"$bar_w\" height=\"4\" rx=\"2\" ry=\"2\" fill=\"$accent\"/>")
+        }
+    }
+
+    // Badge pill (top-right)
+    let badge = spec.badge_text.trim()
+    if !badge.is_empty() {
+        let b_esc = xml_escape(badge)
+        let bw = std.num.min(s - 12, std.num.max(24, badge.len() * 8 + 12))
+        let bx = s - bw - 8
+        out.push_str("<rect x=\"$bx\" y=\"8\" width=\"$bw\" height=\"20\" rx=\"10\" ry=\"10\" fill=\"$badge_col\"/>")
+        out.push_str("<text x=\"${bx + bw / 2}\" y=\"22\" font-size=\"11\" font-weight=\"bold\" fill=\"#0A0A0C\" text-anchor=\"middle\">$b_esc</text>")
+    }
+
+    // State indicator label (top-left pill)
+    let state_txt = spec.state_label.trim()
+    if !state_txt.is_empty() {
+        let st_esc = xml_escape(state_txt)
+        let dot_col = if spec.active { "#4ADE80" } else { "#94A3B8" }
+        out.push_str("<circle cx=\"14\" cy=\"16\" r=\"4\" fill=\"$dot_col\"/>")
+        out.push_str("<text x=\"22\" y=\"20\" font-size=\"10\" font-weight=\"bold\" fill=\"#E2E8F0\" text-anchor=\"start\">$st_esc</text>")
+    }
+
+    // Wrapped title & subtitle
+    let font_sz = if spec.title_size > 0 { spec.title_size } else { std.num.max(10, s * 11 / 100) }
+    let max_chars = std.num.max(6, (s - 16) / (font_sz * 6 / 10 + 1))
+    let lines = wrap_text(spec.title, max_chars, 2)
+    let sub_trimmed = spec.subtitle.trim()
+    let line_h = font_sz + 3
+    let total_text_h = lines.len() * line_h + if sub_trimmed.is_empty() { 0 } else { font_sz + 2 }
+    let base_y = match spec.title_align {
+        .Top => font_sz + 14,
+        .Middle => (s - total_text_h) / 2 + font_sz,
+        .Bottom => s - total_text_h - 10 + font_sz,
+    }
+    let cx = s / 2
+    for i in 0..lines.len() {
+        let ly = base_y + i * line_h
+        let esc = xml_escape(lines[i])
+        out.push_str("<text x=\"$cx\" y=\"$ly\" font-size=\"$font_sz\" font-weight=\"bold\" fill=\"$title_col\" text-anchor=\"middle\">$esc</text>")
+    }
+    if !sub_trimmed.is_empty() {
+        let sub_sz = std.num.max(8, font_sz * 78 / 100)
+        let sub_y = base_y + lines.len() * line_h
+        let sub_esc = xml_escape(sub_trimmed)
+        out.push_str("<text x=\"$cx\" y=\"$sub_y\" font-size=\"$sub_sz\" fill=\"$sub_col\" text-anchor=\"middle\">$sub_esc</text>")
+    }
+
+    out.push_str("</svg>")
+    out.to_str() catch { std.Malformed { .. } => "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"$s\" height=\"$s\"></svg>" }
+}
+
+/// Renders a tile SVG encoded as a `data:image/svg+xml;base64,...` URI.
+pub fn render_tile_svg_data_uri(spec: TileSpec) -> str {
+    encode_svg_data_uri(render_tile_svg(spec))
+}
+
+fn fill_rect_rgba(mut buf: RgbaBuffer, x0: u64, y0: u64, w: u64, h: u64, col: RgbaColor) {
+    let x1 = std.num.min(buf.width, x0 + w)
+    let y1 = std.num.min(buf.height, y0 + h)
+    for y in y0..y1 {
+        for x in x0..x1 {
+            buf.blend_pixel(x, y, col)
+        }
+    }
+}
+
+fn inside_rounded_rect(x: u64, y: u64, w: u64, h: u64, r: u64) -> bool {
+    if x >= w || y >= h {
+        return false
+    }
+    if r == 0 {
+        return true
+    }
+    let rx = if x < r {
+        r - x
+    } else if x >= w - r {
+        x - (w - r - 1)
+    } else {
+        0
+    }
+    let ry = if y < r {
+        r - y
+    } else if y >= h - r {
+        y - (h - r - 1)
+    } else {
+        0
+    }
+    if rx == 0 || ry == 0 {
+        return true
+    }
+    rx * rx + ry * ry <= r * r
+}
+
+fn draw_rounded_card(mut buf: RgbaBuffer, radius: u64, fill: RgbaColor, border: RgbaColor, border_w: u64) {
+    let w = buf.width
+    let h = buf.height
+    let inner_r = if radius > border_w { radius - border_w } else { 0 }
+    for y in 0..h {
+        for x in 0..w {
+            if !inside_rounded_rect(x, y, w, h, radius) {
+                continue
+            }
+            let in_inner = x >= border_w && y >= border_w &&
+                x + border_w < w && y + border_w < h &&
+                inside_rounded_rect(x - border_w, y - border_w, w - border_w * 2, h - border_w * 2, inner_r)
+            if in_inner {
+                buf.set_pixel(x, y, fill)
+            } else {
+                buf.set_pixel(x, y, border)
+            }
+        }
+    }
+}
+
+fn draw_rounded_pill(mut buf: RgbaBuffer, x0: u64, y0: u64, w: u64, h: u64, col: RgbaColor) {
+    let r = h / 2
+    for y in 0..h {
+        for x in 0..w {
+            if inside_rounded_rect(x, y, w, h, r) {
+                buf.blend_pixel(x0 + x, y0 + y, col)
+            }
+        }
+    }
+}
+
+fn blit_scaled_rgba(mut dst: RgbaBuffer, src: RgbaBuffer, dx0: u64, dy0: u64, dw: u64, dh: u64) {
+    if src.width == 0 || src.height == 0 || dw == 0 || dh == 0 {
+        return
+    }
+    for y in 0..dh {
+        let sy = (y * src.height) / dh
+        for x in 0..dw {
+            let sx = (x * src.width) / dw
+            let c = src.get_pixel(sx, sy)
+            dst.blend_pixel(dx0 + x, dy0 + y, c)
+        }
+    }
+}
+
+// Compact 5x7 uppercase/ASCII bitmap glyph rows (each row uses lowest 5 bits, MSB = left pixel).
+fn glyph_row(ch: u8, row: u64) -> u8 {
+    let c = if ch >= 97 && ch <= 122 { ch - 32 } else { ch }
+    let rows: [u8; 7] = match c {
+        65 => [14, 17, 17, 31, 17, 17, 17], // A
+        66 => [30, 17, 17, 30, 17, 17, 30], // B
+        67 => [14, 17, 16, 16, 16, 17, 14], // C
+        68 => [28, 18, 17, 17, 17, 18, 28], // D
+        69 => [31, 16, 16, 30, 16, 16, 31], // E
+        70 => [31, 16, 16, 30, 16, 16, 16], // F
+        71 => [14, 17, 16, 23, 17, 17, 15], // G
+        72 => [17, 17, 17, 31, 17, 17, 17], // H
+        73 => [14, 4, 4, 4, 4, 4, 14],      // I
+        74 => [7, 2, 2, 2, 2, 18, 12],      // J
+        75 => [17, 18, 20, 24, 20, 18, 17], // K
+        76 => [16, 16, 16, 16, 16, 16, 31], // L
+        77 => [17, 27, 21, 21, 17, 17, 17], // M
+        78 => [17, 25, 21, 19, 17, 17, 17], // N
+        79 => [14, 17, 17, 17, 17, 17, 14], // O
+        80 => [30, 17, 17, 30, 16, 16, 16], // P
+        81 => [14, 17, 17, 17, 21, 18, 13], // Q
+        82 => [30, 17, 17, 30, 20, 18, 17], // R
+        83 => [15, 16, 16, 14, 1, 1, 30],   // S
+        84 => [31, 4, 4, 4, 4, 4, 4],       // T
+        85 => [17, 17, 17, 17, 17, 17, 14], // U
+        86 => [17, 17, 17, 17, 17, 10, 4],  // V
+        87 => [17, 17, 17, 21, 21, 27, 17], // W
+        88 => [17, 17, 10, 4, 10, 17, 17],  // X
+        89 => [17, 17, 10, 4, 4, 4, 4],     // Y
+        90 => [31, 1, 2, 4, 8, 16, 31],     // Z
+        48 => [14, 17, 19, 21, 25, 17, 14], // 0
+        49 => [4, 12, 4, 4, 4, 4, 14],      // 1
+        50 => [14, 17, 1, 2, 4, 8, 31],     // 2
+        51 => [30, 1, 1, 14, 1, 1, 30],     // 3
+        52 => [2, 6, 10, 18, 31, 2, 2],     // 4
+        53 => [31, 16, 30, 1, 1, 17, 14],   // 5
+        54 => [6, 8, 16, 30, 17, 17, 14],   // 6
+        55 => [31, 1, 2, 4, 8, 8, 8],       // 7
+        56 => [14, 17, 17, 14, 17, 17, 14], // 8
+        57 => [14, 17, 17, 15, 1, 2, 12],   // 9
+        45 => [0, 0, 0, 14, 0, 0, 0],       // -
+        43 => [0, 4, 4, 31, 4, 4, 0],       // +
+        46 => [0, 0, 0, 0, 0, 12, 12],      // .
+        58 => [0, 12, 12, 0, 12, 12, 0],    // :
+        47 => [1, 2, 2, 4, 8, 8, 16],       // /
+        33 => [4, 4, 4, 4, 4, 0, 4],        // !
+        63 => [14, 17, 1, 2, 4, 0, 4],      // ?
+        37 => [25, 25, 2, 4, 8, 19, 19],    // %
+        _ => [0, 0, 0, 0, 0, 0, 0],
+    }
+    if row < 7 { rows[row] } else { 0 }
+}
+
+fn draw_text_centered(mut buf: RgbaBuffer, text: str, cx: u64, y0: u64, scale: u64, col: RgbaColor) {
+    if text.is_empty() || scale == 0 {
+        return
+    }
+    let char_adv = 6 * scale
+    let total_w = text.len() * char_adv - scale
+    let x0 = if cx > total_w / 2 { cx - total_w / 2 } else { 0 }
+    for ci in 0..text.len() {
+        let ch = text.byte(ci)
+        let gx = x0 + ci * char_adv
+        for row in 0..7 {
+            let bits = glyph_row(ch, row)
+            for col_i in 0..5 {
+                let shift = (4 - col_i).to_u8()
+                if ((bits >> shift) & 1) == 1 {
+                    fill_rect_rgba(mut buf, gx + col_i * scale, y0 + row * scale, scale, scale, col)
+                }
+            }
+        }
+    }
+}
+
+/// Renders a tile into a straight-alpha RGBA8 pixel buffer.
+/// When `spec.full_bleed_art` is true, renders edge-to-edge art without outer color glow
+/// or double border.
+pub fn render_tile_rgba(spec: TileSpec, icon_opt: Option<RgbaBuffer>) -> RgbaBuffer {
+    let s = resolved_size(spec)
+    let bg = parse_color_rgba(spec.background) ?? RgbaColor { r: 17, g: 19, b: 24, a: 255 }
+    let accent = parse_color_rgba(spec.accent_color) ?? RgbaColor { r: 56, g: 189, b: 248, a: 255 }
+    let title_col = parse_color_rgba(spec.title_color) ?? RgbaColor { r: 255, g: 255, b: 255, a: 255 }
+    let sub_col = parse_color_rgba(spec.subtitle_color) ?? RgbaColor { r: 203, g: 213, b: 225, a: 255 }
+    let badge_col = parse_color_rgba(spec.badge_color) ?? accent
+
+    let buf = if spec.full_bleed_art {
+        // Full-bleed art: solid edge-to-edge canvas, zero outer glow or double border.
+        rgba_buffer_new(s, s, bg)
+    } else {
+        let canvas = rgba_buffer_new(s, s, RgbaColor { r: 0, g: 0, b: 0, a: 0 })
+        let border = if spec.active { accent } else { RgbaColor { r: 39, g: 42, b: 52, a: 255 } }
+        let border_w: u64 = if spec.active { 3 } else { 2 }
+        let radius = std.num.max(8, s / 8)
+        draw_rounded_card(mut canvas, radius, bg, border, border_w)
+        canvas
+    }
+
+    if icon_opt is .Some(icon_buf) {
+        if spec.full_bleed_art {
+            let sq = crop_square(icon_buf)
+            blit_scaled_rgba(mut buf, sq, 0, 0, s, s)
+        } else {
+            let has_text = !spec.title.trim().is_empty() || !spec.subtitle.trim().is_empty()
+            let box_size = if has_text { s * 48 / 100 } else { s * 62 / 100 }
+            let scale_w = icon_buf.width
+            let scale_h = icon_buf.height
+            if scale_w > 0 && scale_h > 0 {
+                let (dw, dh) = if scale_w >= scale_h {
+                    (box_size, std.num.max(1, box_size * scale_h / scale_w))
+                } else {
+                    (std.num.max(1, box_size * scale_w / scale_h), box_size)
+                }
+                let dx = (s - dw) / 2
+                let dy = if !has_text {
+                    (s - dh) / 2
+                } else {
+                    match spec.title_align {
+                        .Top => s - dh - s * 10 / 100,
+                        .Middle => (s - dh) / 2,
+                        .Bottom => s * 12 / 100,
+                    }
+                }
+                blit_scaled_rgba(mut buf, icon_buf, dx, dy, dw, dh)
+            }
+        }
+    }
+
+    if spec.pressed {
+        let overlay = if spec.full_bleed_art {
+            RgbaColor { r: 0, g: 0, b: 0, a: 72 }
+        } else {
+            RgbaColor { r: 255, g: 255, b: 255, a: 22 }
+        }
+        fill_rect_rgba(mut buf, 0, 0, s, s, overlay)
+    }
+
+    if !spec.full_bleed_art && spec.active {
+        let bar_w = s * 46 / 100
+        let bar_x = (s - bar_w) / 2
+        let bar_y = if s > 8 { s - 8 } else { 0 }
+        draw_rounded_pill(mut buf, bar_x, bar_y, bar_w, 4, accent)
+    }
+
+    // Active/inactive state dot (top-left) when state_label is present
+    if !spec.state_label.trim().is_empty() {
+        let dot_col = if spec.active {
+            RgbaColor { r: 74, g: 222, b: 128, a: 255 }
+        } else {
+            RgbaColor { r: 148, g: 163, b: 184, a: 255 }
+        }
+        draw_rounded_pill(mut buf, 10, 10, 10, 10, dot_col)
+    }
+
+    // Badge pill (top-right)
+    let badge = spec.badge_text.trim()
+    if !badge.is_empty() {
+        let bw = std.num.min(s - 12, std.num.max(22, badge.len() * 6 + 12))
+        let bx = s - bw - 8
+        draw_rounded_pill(mut buf, bx, 8, bw, 16, badge_col)
+        draw_text_centered(mut buf, badge, bx + bw / 2, 12, 1, RgbaColor { r: 10, g: 10, b: 12, a: 255 })
+    }
+
+    // Title & subtitle overlays using built-in 5x7 bitmap glyphs
+    let scale = if spec.title_size >= 18 { 2 } else { 1 }
+    let max_chars = std.num.max(4, (s - 16) / (6 * scale))
+    let lines = wrap_text(spec.title, max_chars, 2)
+    let sub = spec.subtitle.trim()
+    let line_h = 7 * scale + 3
+    let total_h = lines.len() * line_h + if sub.is_empty() { 0 } else { 9 }
+    let base_y = match spec.title_align {
+        .Top => 14,
+        .Middle => (s - total_h) / 2,
+        .Bottom => if s > total_h + 12 { s - total_h - 12 } else { 4 },
+    }
+    for i in 0..lines.len() {
+        draw_text_centered(mut buf, lines[i], s / 2, base_y + i * line_h, scale, title_col)
+    }
+    if !sub.is_empty() {
+        draw_text_centered(mut buf, sub, s / 2, base_y + lines.len() * line_h, 1, sub_col)
+    }
+    buf
+}
+
+/// Renders a tile directly to PNG bytes.
+pub fn render_tile_png(spec: TileSpec, icon_opt: Option<RgbaBuffer>) -> Vec<u8> fails { TileError } {
+    let rgba = render_tile_rgba(spec, icon_opt)
+    encode_png(rgba)?
+}
+
+/// Renders a tile directly to a `data:image/png;base64,...` URI.
+pub fn render_tile_png_data_uri(spec: TileSpec, icon_opt: Option<RgbaBuffer>) -> str fails { TileError } {
+    let png = render_tile_png(spec, icon_opt)?
+    encode_png_data_uri(png.view_of())
+}

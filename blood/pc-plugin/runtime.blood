@@ -1,0 +1,226 @@
+namespace pc_plugin
+
+// Runtime events, visual patches, resolved tile visuals, and dispatch routing types.
+
+/// Lifecycle or user-input event dispatched to a plugin action instance.
+@derive(std.Eq, Copy, std.Show, std.Json)
+pub enum EventType {
+    @std.Json(rename: "willAppear")
+    WillAppear,
+    @std.Json(rename: "willDisappear")
+    WillDisappear,
+    @std.Json(rename: "keyDown")
+    KeyDown,
+    @std.Json(rename: "keyUp")
+    KeyUp,
+    @std.Json(rename: "dialRotate")
+    DialRotate,
+    @std.Json(rename: "dialPress")
+    DialPress,
+    @std.Json(rename: "didReceiveSettings")
+    SettingsChanged,
+}
+
+/// Canonical wire string for EventType.
+pub fn event_type_str(t: EventType) -> str {
+    match t {
+        .WillAppear => "willAppear",
+        .WillDisappear => "willDisappear",
+        .KeyDown => "keyDown",
+        .KeyUp => "keyUp",
+        .DialRotate => "dialRotate",
+        .DialPress => "dialPress",
+        .SettingsChanged => "didReceiveSettings",
+    }
+}
+
+/// Inbound deck input or lifecycle notification for an action instance.
+@derive(std.Eq, std.Show, std.Json)
+pub struct ActionEvent {
+    @std.Json(rename: "event")
+    pub event_type: EventType,
+    pub context: str,
+    @std.Json(rename: "action")
+    pub action_uuid: str,
+    pub controller: pc_deck.ControllerType,
+    pub coordinates: pc_deck.Coordinates,
+    @std.Json(rename: "dialIndex", default)
+    pub dial_index: i64,
+    @std.Json(omit_empty)
+    pub settings: Map<str, std.json.Value>,
+    @std.Json(default)
+    pub state: i64,
+    @std.Json(default)
+    pub ticks: i64,
+}
+
+/// Construct a keypad ActionEvent.
+pub fn new_key_event(
+    event_type: EventType,
+    context: str,
+    action_uuid: str,
+    coords: pc_deck.Coordinates,
+    settings: Map<str, std.json.Value>,
+) -> ActionEvent {
+    ActionEvent {
+        event_type,
+        context: context.clone(),
+        action_uuid: action_uuid.clone(),
+        controller: .Keypad,
+        coordinates: coords,
+        dial_index: 0,
+        settings: pc_deck.clone_json_map(settings),
+        state: 0,
+        ticks: 0,
+    }
+}
+
+/// Construct a rotary encoder dial ActionEvent.
+pub fn new_dial_event(
+    event_type: EventType,
+    context: str,
+    action_uuid: str,
+    dial_index: i64,
+    ticks: i64,
+    settings: Map<str, std.json.Value>,
+) -> ActionEvent {
+    ActionEvent {
+        event_type,
+        context: context.clone(),
+        action_uuid: action_uuid.clone(),
+        controller: .Encoder,
+        coordinates: pc_deck.Coordinates { row: 0, col: 0 },
+        dial_index,
+        settings: pc_deck.clone_json_map(settings),
+        state: 0,
+        ticks,
+    }
+}
+
+/// Partial visual update pushed from a plugin to an active slot or dial.
+/// `None` leaves the corresponding property unchanged; `Some("")` clears/restores.
+@derive(std.Eq, std.Show, std.Json)
+pub struct VisualPatch {
+    @std.Json(omit_empty)
+    pub title: Option<str>,
+    @std.Json(omit_empty)
+    pub subtitle: Option<str>,
+    @std.Json(omit_empty)
+    pub color: Option<str>,
+    @std.Json(rename: "backgroundColor", omit_empty)
+    pub background_color: Option<str>,
+    @std.Json(rename: "image", omit_empty)
+    pub image_uri: Option<str>,
+    @std.Json(omit_empty)
+    pub badge: Option<str>,
+    @std.Json(rename: "fullBleedArt", alias: "full_bleed_art", omit_empty)
+    pub full_bleed_art: Option<bool>,
+    @std.Json(omit_empty)
+    pub state: Option<i64>,
+    @std.Json(omit_empty)
+    pub feedback: Map<str, std.json.Value>,
+    @std.Json(omit_empty)
+    pub flash: str,
+}
+
+/// Return an empty VisualPatch that leaves all tile properties untouched.
+pub fn empty_visual_patch() -> VisualPatch {
+    VisualPatch {
+        title: .None,
+        subtitle: .None,
+        color: .None,
+        background_color: .None,
+        image_uri: .None,
+        badge: .None,
+        full_bleed_art: .None,
+        state: .None,
+        feedback: Map.new(),
+        flash: "",
+    }
+}
+
+/// Resolved visual state for rendering a deck tile or dial strip.
+@derive(std.Eq, std.Show, std.Json)
+pub struct TileVisual {
+    @std.Json(omit_empty)
+    pub title: str,
+    @std.Json(omit_empty)
+    pub subtitle: str,
+    @std.Json(omit_empty)
+    pub color: str,
+    @std.Json(rename: "backgroundColor", omit_empty)
+    pub background_color: str,
+    @std.Json(rename: "image", omit_empty)
+    pub image_uri: str,
+    @std.Json(omit_empty)
+    pub badge: str,
+    @std.Json(rename: "fullBleedArt", alias: "full_bleed_art", default)
+    pub full_bleed_art: bool,
+    @std.Json(default)
+    pub state: i64,
+    @std.Json(omit_empty)
+    pub feedback: Map<str, std.json.Value>,
+    @std.Json(omit_empty)
+    pub flash: str,
+}
+
+/// Return a blank default TileVisual.
+pub fn default_tile_visual() -> TileVisual {
+    TileVisual {
+        title: "",
+        subtitle: "",
+        color: "",
+        background_color: "",
+        image_uri: "",
+        badge: "",
+        full_bleed_art: false,
+        state: 0,
+        feedback: Map.new(),
+        flash: "",
+    }
+}
+
+/// Apply a partial VisualPatch onto a resolved TileVisual in place.
+pub fn apply_visual_patch(mut target: TileVisual, patch: VisualPatch) {
+    if patch.title is .Some(v) {
+        target.title = v.clone()
+    }
+    if patch.subtitle is .Some(v) {
+        target.subtitle = v.clone()
+    }
+    if patch.color is .Some(v) {
+        target.color = v.clone()
+    }
+    if patch.background_color is .Some(v) {
+        target.background_color = v.clone()
+    }
+    if patch.image_uri is .Some(v) {
+        target.image_uri = v.clone()
+    }
+    if patch.badge is .Some(v) {
+        target.badge = v.clone()
+    }
+    if patch.full_bleed_art is .Some(v) {
+        target.full_bleed_art = v
+    }
+    if patch.state is .Some(v) {
+        target.state = v
+    }
+    patch.feedback.for_each { k, v =>
+        target.feedback.insert(k.clone(), v.clone())
+    }
+    if (!patch.flash.is_empty()) {
+        target.flash = patch.flash.clone()
+    }
+}
+
+/// Routing target returned by Registry when dispatching an ActionEvent.
+@derive(std.Eq, std.Show)
+pub struct ActionRoute {
+    pub provider_id: str,
+    pub provider_kind: ProviderKind,
+    pub plugin_uuid: str,
+    pub plugin_name: str,
+    pub action: ActionDescriptor,
+    pub enabled: bool,
+}

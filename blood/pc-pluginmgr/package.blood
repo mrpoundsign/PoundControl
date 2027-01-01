@@ -1,0 +1,13 @@
+Package {
+    name: "pc_pluginmgr"
+    version: "0.3.0"
+    deps: [
+        Dep { name: "pc-tls", source: .Path { path: "../pc-tls" }, allow_ffi: true }
+        Dep { name: "pc-deck", source: .Path { path: "../pc-deck" } }
+        Dep { name: "pc-plugin", source: .Path { path: "../pc-plugin" } }
+        Dep { name: "pc-wasm", source: .Path { path: "../pc-wasm" }, allow_ffi: true }
+        Dep { name: "pc-sdplugin", source: .Path { path: "../pc-sdplugin" } }
+        Dep { name: "zip", source: .Blood }
+        Dep { name: "crypto", source: .Blood }
+    ]
+}

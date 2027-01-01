@@ -1,0 +1,457 @@
+namespace pc_builtin
+
+// Unified entry point for PoundControl's four built-in plugin providers:
+//   1. Core Navigation & Actions (pages, folders, profiles, multi-actions, delay, counter)
+//   2. OBS Studio (WebSocket v5 client, scenes, sources, audio/dial, stream/record/replay/vcam/hotkey/screenshot)
+//   3. App & System Control (launch app/script, open URL, HTTP/WS webhooks, hotkeys, text macros, media, clipboard)
+//   4. Soundboard (play pad, stop all, master volume/mute dial, output device selection via pc-audio)
+
+pub const VERSION: str = "0.3.0"
+
+pub fn version() -> str {
+    VERSION
+}
+
+/// Unified error returned by built-in plugin dispatch, validation, and connection helpers.
+@derive(std.Eq, std.Show)
+pub struct BuiltinError {
+    pub message: str
+}
+
+pub fn builtin_err(message: str) -> BuiltinError {
+    BuiltinError { message: message.clone() }
+}
+
+/// Queued visual patch emitted by a built-in provider for a deck slot or dial context.
+@derive(std.Eq, std.Show)
+pub struct VisualUpdate {
+    pub context: str,
+    pub patch: pc_plugin.VisualPatch,
+}
+
+/// Side-effect outputs collected from pure/dispatch calls so callers (or tests) can apply them uniformly.
+pub struct BuiltinOutputs {
+    pub visuals: Vec<VisualUpdate>,
+    pub logs: Vec<(str, str)>,
+    pub global_settings_updates: Vec<(str, Map<str, std.json.Value>)>,
+    pub pending_delays_ms: Vec<i64>,
+    pub deck_changed: bool,
+    pub config_dirty: bool,
+}
+
+pub fn new_outputs() -> BuiltinOutputs {
+    BuiltinOutputs {
+        visuals: [],
+        logs: [],
+        global_settings_updates: [],
+        pending_delays_ms: [],
+        deck_changed: false,
+        config_dirty: false,
+    }
+}
+
+pub fn push_visual(mut out: BuiltinOutputs, context: str, patch: pc_plugin.VisualPatch) {
+    out.visuals.push(VisualUpdate { context: context.clone(), patch: patch.clone() })
+}
+
+pub fn push_log(mut out: BuiltinOutputs, plugin_uuid: str, message: str) {
+    out.logs.push((plugin_uuid.clone(), message.clone()))
+}
+
+pub fn push_global_settings(
+    mut out: BuiltinOutputs,
+    plugin_uuid: str,
+    settings: Map<str, std.json.Value>,
+) {
+    out.global_settings_updates.push((plugin_uuid.clone(), pc_deck.clone_json_map(settings)))
+    out.config_dirty = true
+}
+
+// --- Shared JSON & Settings Helpers ---
+
+pub fn json_str(s: str) -> std.json.Value {
+    .Str { value: s.clone() }
+}
+
+pub fn json_bool(b: bool) -> std.json.Value {
+    .Bool { value: b }
+}
+
+pub fn json_i64(n: i64) -> std.json.Value {
+    std.json.Value.from_f64(n.to_f64())
+}
+
+pub fn json_f64(f: f64) -> std.json.Value {
+    std.json.Value.from_f64(f)
+}
+
+pub fn setting_str_raw(settings: Map<str, std.json.Value>, key: str) -> str {
+    let .Some(v) = settings.lookup(key) else {
+        return ""
+    }
+    match v {
+        .Null => "",
+        .Str { value } => value.clone(),
+        .Bool { value } => if (value) { "true" } else { "false" },
+        .Number { value } => value.text.clone(),
+        _ => std.json.encode(v),
+    }
+}
+
+pub fn setting_str(settings: Map<str, std.json.Value>, key: str, default_val: str) -> str {
+    let raw = setting_str_raw(settings, key).trim()
+    if (raw.is_empty()) { default_val.clone() } else { raw }
+}
+
+pub fn setting_bool(settings: Map<str, std.json.Value>, key: str, default_val: bool) -> bool {
+    let .Some(v) = settings.lookup(key) else {
+        return default_val
+    }
+    match v {
+        .Bool { value } => value,
+        .Str { value } => {
+            let low = ascii_lower(value.trim())
+            if (low == "true" || low == "1" || low == "yes" || low == "on") {
+                true
+            } else if (low == "false" || low == "0" || low == "no" || low == "off") {
+                false
+            } else {
+                default_val
+            }
+        },
+        .Number { value } => {
+            let f = std.num.parse_f64(value.text.trim()) catch { std.Malformed { .. } => return default_val }
+            f != 0.0
+        },
+        _ => default_val,
+    }
+}
+
+pub fn setting_f64(settings: Map<str, std.json.Value>, key: str, default_val: f64) -> f64 {
+    let .Some(v) = settings.lookup(key) else {
+        return default_val
+    }
+    match v {
+        .Number { value } => {
+            let f = std.num.parse_f64(value.text.trim()) catch { std.Malformed { .. } => return default_val }
+            if (std.f64.is_nan(f) || std.f64.is_infinite(f)) { default_val } else { f }
+        },
+        .Str { value } => {
+            let t = value.trim()
+            if (t.is_empty()) { return default_val }
+            let f = std.num.parse_f64(t) catch { std.Malformed { .. } => return default_val }
+            if (std.f64.is_nan(f) || std.f64.is_infinite(f)) { default_val } else { f }
+        },
+        _ => default_val,
+    }
+}
+
+pub fn setting_i64(settings: Map<str, std.json.Value>, key: str, default_val: i64) -> i64 {
+    let .Some(v) = settings.lookup(key) else {
+        return default_val
+    }
+    match v {
+        .Number { value } => {
+            let t = value.text.trim()
+            if (t.contains(".") || t.contains("e") || t.contains("E")) {
+                let f = std.num.parse_f64(t) catch { std.Malformed { .. } => return default_val }
+                if (std.f64.is_nan(f) || std.f64.is_infinite(f)) { default_val } else { f.to_i64() }
+            } else {
+                std.num.parse_i64(t) catch {
+                    std.Malformed { .. } => default_val
+                    std.Overflow { .. } => default_val
+                }
+            }
+        },
+        .Str { value } => {
+            let t = value.trim()
+            if (t.is_empty()) { return default_val }
+            if (t.contains(".") || t.contains("e") || t.contains("E")) {
+                let f = std.num.parse_f64(t) catch { std.Malformed { .. } => return default_val }
+                if (std.f64.is_nan(f) || std.f64.is_infinite(f)) { default_val } else { f.to_i64() }
+            } else {
+                std.num.parse_i64(t) catch {
+                    std.Malformed { .. } => default_val
+                    std.Overflow { .. } => default_val
+                }
+            }
+        },
+        _ => default_val,
+    }
+}
+
+pub fn ascii_lower(s: str) -> str {
+    pc_platform.ascii_lower_str(s)
+}
+
+pub fn clamp_i64(v: i64, lo: i64, hi: i64) -> i64 {
+    if (v < lo) { lo } else if (v > hi) { hi } else { v }
+}
+
+pub fn abs_i64(v: i64) -> i64 {
+    if (v < 0) { -v } else { v }
+}
+
+pub fn make_select_option(label: str, value: str) -> pc_plugin.SelectOption {
+    pc_plugin.SelectOption { label: label.clone(), value: value.clone() }
+}
+
+pub fn make_field_eq(key: str, equals: str) -> pc_plugin.FieldCondition {
+    pc_plugin.FieldCondition {
+        key: key.clone(),
+        equals: equals.clone(),
+        in_values: [],
+    }
+}
+
+pub fn make_visual_patch(
+    subtitle: Option<str>,
+    color: Option<str>,
+    bg_color: Option<str>,
+    state: Option<i64>,
+    flash: str,
+) -> pc_plugin.VisualPatch {
+    pc_plugin.VisualPatch {
+        title: .None,
+        subtitle: subtitle.clone(),
+        color: color.clone(),
+        background_color: bg_color.clone(),
+        image_uri: .None,
+        badge: .None,
+        full_bleed_art: .None,
+        state,
+        feedback: Map.new(),
+        flash: flash.clone(),
+    }
+}
+
+pub fn flash_patch(flash: str) -> pc_plugin.VisualPatch {
+    make_visual_patch(.None, .None, .None, .None, flash)
+}
+
+pub fn json_quote_str(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len() + 4)
+    std.json.push_str(mut b, s)
+    b.to_str() ?? "\"\""
+}
+
+pub fn json_bool_lit(v: bool) -> str {
+    if (v) { "true" } else { "false" }
+}
+
+pub fn cur_str_or(c: std.json.Cursor, key: str, fallback: str) -> str {
+    try { c.str_or(key, fallback)? } catch { std.json.Bad { .. } => fallback.clone() }
+}
+
+pub fn cur_bool_or(c: std.json.Cursor, key: str, fallback: bool) -> bool {
+    try { c.bool_or(key, fallback)? } catch { std.json.Bad { .. } => fallback }
+}
+
+pub fn cur_i64_or(c: std.json.Cursor, key: str, fallback: i64) -> i64 {
+    try { c.i64_or(key, fallback)? } catch { std.json.Bad { .. } => fallback }
+}
+
+pub fn cur_f64_or(c: std.json.Cursor, key: str, fallback: f64) -> f64 {
+    try { c.f64_or(key, fallback)? } catch { std.json.Bad { .. } => fallback }
+}
+
+// --- Unified Built-in State & Registry Integration ---
+
+/// Combined runtime state for all four built-in PoundControl plugin providers.
+pub struct BuiltinState {
+    pub core: CoreProvider,
+    pub obs: ObsProvider,
+    pub apps: AppsProvider,
+    pub soundboard: SoundboardProvider,
+}
+
+/// Construct all four built-in providers using the given secret store (for OBS WebSocket password)
+/// and an initially idle Soundboard mixer.
+pub fn new_builtin_state(move secrets: pc_secrets.KeyringStore) -> BuiltinState {
+    BuiltinState {
+        core: new_core_provider(),
+        obs: new_obs_provider(move secrets),
+        apps: new_apps_provider(),
+        soundboard: new_soundboard_provider(),
+    }
+}
+
+/// Construct built-in providers backed purely by an in-memory secret store (safe for tests).
+pub fn new_builtin_state_memory() -> BuiltinState {
+    new_builtin_state(pc_secrets.KeyringStore.with_memory(pc_secrets.SERVICE_NAME))
+}
+
+/// Cleanly consume and close built-in runtime state (releasing any active OBS WebSocket handle).
+pub fn builtin_state_close(move state: BuiltinState) needs { pc_tls.TlsSys, std.sys.Net } {
+    obs_provider_close(move state.obs)
+}
+
+/// Snapshot of runtime status across the four built-in plugins for `pc-app` / studio UI.
+@derive(std.Eq, std.Show)
+pub struct BuiltinStatus {
+    pub obs: ObsClientStatus,
+    pub soundboard_active_voices: u64,
+    pub soundboard_volume_pct: i64,
+    pub soundboard_muted: bool,
+    pub soundboard_device: str,
+    pub core_counter_count: u64,
+    pub registered_action_count: u64,
+}
+
+pub fn builtin_status_summary(state: BuiltinState) -> BuiltinStatus {
+    let total_actions =
+        core_actions().len() + obs_actions().len() + apps_actions().len() + soundboard_actions().len()
+    BuiltinStatus {
+        obs: state.obs.status.clone(),
+        soundboard_active_voices: state.soundboard.mixer.total_active(),
+        soundboard_volume_pct: state.soundboard.master_volume_pct,
+        soundboard_muted: state.soundboard.muted,
+        soundboard_device: state.soundboard.mixer.output_device(),
+        core_counter_count: state.core.counters.len(),
+        registered_action_count: total_actions,
+    }
+}
+
+/// Return manifests for all four built-in plugins (Core, OBS, Apps, Soundboard).
+pub fn all_builtin_manifests() -> Vec<pc_plugin.Manifest> {
+    [
+        core_manifest(),
+        obs_manifest(),
+        apps_manifest(),
+        soundboard_manifest(),
+    ]
+}
+
+/// Return all action descriptors across the four built-in plugins.
+pub fn all_builtin_actions() -> Vec<pc_plugin.ActionDescriptor> {
+    let out: Vec<pc_plugin.ActionDescriptor> = []
+    for a in core_actions() {
+        out.push(a.clone())
+    }
+    for a in obs_actions() {
+        out.push(a.clone())
+    }
+    for a in apps_actions() {
+        out.push(a.clone())
+    }
+    for a in soundboard_actions() {
+        out.push(a.clone())
+    }
+    out
+}
+
+/// Register all four built-in plugin providers into a `pc_plugin.Registry`.
+pub fn register_all_builtins(mut reg: pc_plugin.Registry) fails { pc_plugin.PluginError } {
+    let cm = core_manifest()
+    pc_plugin.register_provider(
+        mut reg,
+        CORE_PLUGIN_UUID,
+        cm.name.clone(),
+        .Builtin,
+        [cm],
+        core_actions(),
+    )?
+
+    let om = obs_manifest()
+    pc_plugin.register_provider(
+        mut reg,
+        OBS_PLUGIN_UUID,
+        om.name.clone(),
+        .Builtin,
+        [om],
+        obs_actions(),
+    )?
+
+    let am = apps_manifest()
+    pc_plugin.register_provider(
+        mut reg,
+        APPS_PLUGIN_UUID,
+        am.name.clone(),
+        .Builtin,
+        [am],
+        apps_actions(),
+    )?
+
+    let sm = soundboard_manifest()
+    pc_plugin.register_provider(
+        mut reg,
+        SOUNDBOARD_PLUGIN_UUID,
+        sm.name.clone(),
+        .Builtin,
+        [sm],
+        soundboard_actions(),
+    )?
+}
+
+/// Query dynamic inspector select options across built-in providers (`obs.scenes`, `obs.inputs`,
+/// `obs.sources`, `soundboard.outputDevices`).
+pub fn builtin_dynamic_options(
+    state: BuiltinState,
+    options_key: str,
+    current_settings: Map<str, std.json.Value>,
+) -> Vec<pc_plugin.SelectOption> needs { pc_audio.WinAudioSys } {
+    if (options_key.starts_with("obs.")) {
+        return obs_dynamic_options(state.obs, options_key, current_settings)
+    }
+    if (options_key == SOUNDBOARD_OPTIONS_KEY_OUTPUT_DEVICES) {
+        return soundboard_dynamic_options_live()
+    }
+    []
+}
+
+/// Determine which built-in plugin UUID owns `action_uuid`, if any.
+pub fn builtin_owner_for_action(action_uuid: str) -> Option<str> {
+    if (action_uuid.starts_with(CORE_PLUGIN_UUID)) {
+        return .Some(CORE_PLUGIN_UUID)
+    }
+    if (action_uuid.starts_with(OBS_PLUGIN_UUID)) {
+        return .Some(OBS_PLUGIN_UUID)
+    }
+    if (action_uuid.starts_with(APPS_PLUGIN_UUID)) {
+        return .Some(APPS_PLUGIN_UUID)
+    }
+    if (action_uuid.starts_with(SOUNDBOARD_PLUGIN_UUID)) {
+        return .Some(SOUNDBOARD_PLUGIN_UUID)
+    }
+    .None
+}
+
+/// Unified event dispatcher routing any built-in `ActionEvent` (including recursive Multi-Action
+/// steps) to Core, OBS, Apps, or Soundboard. Returns `true` if handled as a built-in action.
+pub fn dispatch_builtin_event(
+    mut state: BuiltinState,
+    mut deck_model: pc_deck.DeckModel,
+    ev: pc_plugin.ActionEvent,
+    mut out: BuiltinOutputs,
+    depth: i64,
+) -> bool needs {
+    pc_tls.TlsSys,
+    pc_audio.AudioCodecSys,
+    pc_platform.PlatformDriverSys,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Clock,
+    std.sys.Process,
+} fails { BuiltinError } {
+    let .Some(owner) = builtin_owner_for_action(ev.action_uuid) else {
+        return false
+    }
+    if (owner == CORE_PLUGIN_UUID) {
+        dispatch_core_event(mut state, mut deck_model, ev, mut out, depth)?
+        return true
+    }
+    if (owner == OBS_PLUGIN_UUID) {
+        obs_dispatch_live(mut state.obs, ev, mut out)?
+        return true
+    }
+    if (owner == APPS_PLUGIN_UUID) {
+        apps_dispatch_live(state.apps, ev, mut out)?
+        return true
+    }
+    if (owner == SOUNDBOARD_PLUGIN_UUID) {
+        soundboard_dispatch_live(mut state.soundboard, ev, mut out)?
+        return true
+    }
+    false
+}

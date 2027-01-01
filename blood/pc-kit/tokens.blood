@@ -1,0 +1,378 @@
+namespace pc_kit
+
+// PoundControl Obsidian Slate Design Tokens — matching internal/ui/theme.go
+// and docs/screenshots/*.png hex-for-hex.
+
+// Base Obsidian Slate surfaces
+pub fn obsidian_deep() -> ui.Color { ui.Color.from_rgb(0x020203u32, 1.0) }
+pub fn bg() -> ui.Color { ui.Color.from_rgb(0x0A0A0Cu32, 1.0) }
+pub fn header_surface() -> ui.Color { ui.Color.from_rgb(0x0F1115u32, 1.0) }
+pub fn panel_bg() -> ui.Color { ui.Color.from_rgb(0x0F1115u32, 1.0) }
+pub fn inset() -> ui.Color { ui.Color.from_rgb(0x0F1115u32, 1.0) }
+pub fn card_bg() -> ui.Color { ui.Color.from_rgb(0x12151Bu32, 1.0) }
+pub fn surface() -> ui.Color { ui.Color.from_rgb(0x141416u32, 1.0) }
+pub fn subtle_bg() -> ui.Color { ui.Color.from_rgb(0x181C24u32, 1.0) }
+pub fn card_elevated() -> ui.Color { ui.Color.from_rgb(0x1E293Bu32, 1.0) }
+pub fn input_bg() -> ui.Color { ui.Color.from_rgb(0x1E293Bu32, 1.0) }
+
+// Interactive button surfaces
+pub fn btn_bg() -> ui.Color { ui.Color.from_rgb(0x1E293Bu32, 1.0) }
+pub fn btn_hover() -> ui.Color { ui.Color.from_rgb(0x293548u32, 1.0) }
+pub fn btn_pressed() -> ui.Color { ui.Color.from_rgb(0x141A24u32, 1.0) }
+pub fn btn_disabled() -> ui.Color { ui.Color.from_rgb(0x14161Cu32, 1.0) }
+
+// Borders
+pub fn border_subtle() -> ui.Color { ui.Color.from_rgb(0x1F2735u32, 1.0) }
+pub fn border() -> ui.Color { ui.Color.from_rgb(0x2D3748u32, 1.0) }
+pub fn border_strong() -> ui.Color { ui.Color.from_rgb(0x475569u32, 1.0) }
+
+// Typography colors — Chrome White primary
+pub fn fg() -> ui.Color { ui.Color.from_rgb(0xFFFFFFu32, 1.0) }
+pub fn fg_secondary() -> ui.Color { ui.Color.from_rgb(0x94A3B8u32, 1.0) }
+pub fn muted() -> ui.Color { ui.Color.from_rgb(0x64748Bu32, 1.0) }
+pub fn disabled_fg() -> ui.Color { ui.Color.from_rgb(0xAAB8CAu32, 1.0) }
+pub fn fg_on_primary() -> ui.Color { ui.Color.from_rgb(0x0A0A0Cu32, 1.0) }
+
+// Accent — Electric Sky Blue
+pub fn primary() -> ui.Color { ui.Color.from_rgb(0x38BDF8u32, 1.0) }
+pub fn sky() -> ui.Color { ui.Color.from_rgb(0x38BDF8u32, 1.0) }
+pub fn primary_hover() -> ui.Color { ui.Color.from_rgb(0x56CCF9u32, 1.0) }
+pub fn primary_pressed() -> ui.Color { ui.Color.from_rgb(0x0284C7u32, 1.0) }
+pub fn deep_sky() -> ui.Color { ui.Color.from_rgb(0x0284C7u32, 1.0) }
+pub fn primary_tint() -> ui.Color { ui.Color.from_rgb(0x102436u32, 1.0) }
+pub fn selection_tint() -> ui.Color { ui.Color.srgb(56u8, 189u8, 248u8, 0.25) }
+
+// Semantic colors
+pub fn success() -> ui.Color { ui.Color.from_rgb(0x22C55Eu32, 1.0) }
+pub fn success_bg() -> ui.Color { ui.Color.from_rgb(0x112C1Eu32, 1.0) }
+pub fn success_border() -> ui.Color { ui.Color.from_rgb(0x16A34Au32, 1.0) }
+
+pub fn warning() -> ui.Color { ui.Color.from_rgb(0xFBBF24u32, 1.0) }
+pub fn warning_hover() -> ui.Color { ui.Color.from_rgb(0xFCD34Du32, 1.0) }
+pub fn warning_bg() -> ui.Color { ui.Color.from_rgb(0x30240Eu32, 1.0) }
+pub fn warning_border() -> ui.Color { ui.Color.from_rgb(0xD97706u32, 1.0) }
+
+pub fn error() -> ui.Color { ui.Color.from_rgb(0xEF4444u32, 1.0) }
+pub fn error_hover() -> ui.Color { ui.Color.from_rgb(0xF87171u32, 1.0) }
+pub fn error_pressed() -> ui.Color { ui.Color.from_rgb(0xB91C1Cu32, 1.0) }
+pub fn error_bg() -> ui.Color { ui.Color.from_rgb(0x361418u32, 1.0) }
+pub fn error_border() -> ui.Color { ui.Color.from_rgb(0x991B1Bu32, 1.0) }
+
+pub fn info_bg() -> ui.Color { ui.Color.from_rgb(0x102436u32, 1.0) }
+pub fn info_border() -> ui.Color { ui.Color.from_rgb(0x0284C7u32, 1.0) }
+
+pub fn purple() -> ui.Color { ui.Color.from_rgb(0xA855F7u32, 1.0) }
+pub fn purple_bg() -> ui.Color { ui.Color.from_rgb(0x2E1A47u32, 1.0) }
+pub fn purple_border() -> ui.Color { ui.Color.from_rgb(0x7E22CEu32, 1.0) }
+
+pub fn teal() -> ui.Color { ui.Color.from_rgb(0x14B8A6u32, 1.0) }
+pub fn teal_bg() -> ui.Color { ui.Color.from_rgb(0x0D3B3Eu32, 1.0) }
+pub fn teal_border() -> ui.Color { ui.Color.from_rgb(0x0F766Eu32, 1.0) }
+
+pub fn orange() -> ui.Color { ui.Color.from_rgb(0xF97316u32, 1.0) }
+pub fn pink() -> ui.Color { ui.Color.from_rgb(0xEC4899u32, 1.0) }
+
+// Overlays & chrome
+pub fn hover_overlay() -> ui.Color { ui.Color.srgb(255u8, 255u8, 255u8, 0.10) }
+pub fn scrollbar() -> ui.Color { ui.Color.srgb(71u8, 85u8, 105u8, 0.70) }
+pub fn scrim() -> ui.Color { ui.Color.srgb(2u8, 2u8, 3u8, 0.76) }
+pub fn shadow_color() -> ui.Color { ui.Color.srgb(0u8, 0u8, 0u8, 0.48) }
+
+// Spacing & radius scale (points)
+pub const SPACE_XS: f32 = 4.0
+pub const SPACE_SM: f32 = 8.0
+pub const SPACE_MD: f32 = 12.0
+pub const SPACE_LG: f32 = 16.0
+pub const SPACE_XL: f32 = 24.0
+
+pub const RADIUS_SM: f32 = 6.0
+pub const RADIUS_MD: f32 = 8.0
+pub const RADIUS_TILE: f32 = 9.0
+pub const RADIUS_LG: f32 = 10.0
+pub const RADIUS_MODAL: f32 = 12.0
+pub const RADIUS_PILL: f32 = 99.0
+
+// Color math & hex helpers (matching internal/ui/widgets.go & tile_visuals.go)
+@derive(Copy, Eq, Show)
+pub struct Rgb {
+    pub r: u8
+    pub g: u8
+    pub b: u8
+}
+
+pub fn Rgb.to_color(c: Rgb) -> ui.Color {
+    ui.Color.srgb(c.r, c.g, c.b, 1.0)
+}
+
+pub fn Rgb.to_color_alpha(c: Rgb, alpha: f32) -> ui.Color {
+    ui.Color.srgb(c.r, c.g, c.b, ui.clamp01(alpha))
+}
+
+pub fn Rgb.to_hex(c: Rgb) -> str {
+    let hex_digits = "0123456789ABCDEF"
+    let out = std.bytes.Bytes.with_capacity(7u64)
+    out.push_byte(35u8)
+    out.push_byte(hex_digits.byte((c.r >> 4).to_u64()))
+    out.push_byte(hex_digits.byte((c.r & 0x0Fu8).to_u64()))
+    out.push_byte(hex_digits.byte((c.g >> 4).to_u64()))
+    out.push_byte(hex_digits.byte((c.g & 0x0Fu8).to_u64()))
+    out.push_byte(hex_digits.byte((c.b >> 4).to_u64()))
+    out.push_byte(hex_digits.byte((c.b & 0x0Fu8).to_u64()))
+    out.to_str() ?? "#000000"
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    if (b >= 48u8 && b <= 57u8) { .Some(b - 48u8) }
+    else if (b >= 65u8 && b <= 70u8) { .Some(b - 55u8) }
+    else if (b >= 97u8 && b <= 102u8) { .Some(b - 87u8) }
+    else { .None }
+}
+
+/// Parse `#RRGGBB` or `RRGGBB` into an `Rgb`, returning `fallback` on invalid input.
+pub fn parse_hex_rgb(hex: str, fallback: Rgb) -> Rgb {
+    let trimmed = hex.trim()
+    let off: u64 = if (trimmed.starts_with("#")) { 1u64 } else { 0u64 }
+    if (trimmed.len() != off + 6u64) { return fallback }
+    let .Some(r0) = hex_nibble(trimmed.byte(off)) else { return fallback }
+    let .Some(r1) = hex_nibble(trimmed.byte(off + 1u64)) else { return fallback }
+    let .Some(g0) = hex_nibble(trimmed.byte(off + 2u64)) else { return fallback }
+    let .Some(g1) = hex_nibble(trimmed.byte(off + 3u64)) else { return fallback }
+    let .Some(b0) = hex_nibble(trimmed.byte(off + 4u64)) else { return fallback }
+    let .Some(b1) = hex_nibble(trimmed.byte(off + 5u64)) else { return fallback }
+    Rgb {
+        r: (r0 << 4) | r1
+        g: (g0 << 4) | g1
+        b: (b0 << 4) | b1
+    }
+}
+
+/// Parse `#RRGGBB` or `RRGGBB` into an opaque `ui.Color`, returning `fallback` on invalid input.
+pub fn parse_hex_color(hex: str, fallback: ui.Color) -> ui.Color {
+    let trimmed = hex.trim()
+    let off: u64 = if (trimmed.starts_with("#")) { 1u64 } else { 0u64 }
+    if (trimmed.len() != off + 6u64) { return fallback }
+    let .Some(r0) = hex_nibble(trimmed.byte(off)) else { return fallback }
+    let .Some(r1) = hex_nibble(trimmed.byte(off + 1u64)) else { return fallback }
+    let .Some(g0) = hex_nibble(trimmed.byte(off + 2u64)) else { return fallback }
+    let .Some(g1) = hex_nibble(trimmed.byte(off + 3u64)) else { return fallback }
+    let .Some(b0) = hex_nibble(trimmed.byte(off + 4u64)) else { return fallback }
+    let .Some(b1) = hex_nibble(trimmed.byte(off + 5u64)) else { return fallback }
+    ui.Color.srgb((r0 << 4) | r1, (g0 << 4) | g1, (b0 << 4) | b1, 1.0)
+}
+
+/// True when the color has noticeable saturation (channel spread >= 48).
+pub fn is_chromatic(c: Rgb) -> bool {
+    let hi = std.num.max<u8>(c.r, std.num.max<u8>(c.g, c.b))
+    let lo = std.num.min<u8>(c.r, std.num.min<u8>(c.g, c.b))
+    (hi - lo) >= 48u8
+}
+
+/// Linearly blend `base` towards `overlay` by factor `t` clamped to [0, 1].
+pub fn blend_rgb(base: Rgb, overlay: Rgb, t: f32) -> Rgb {
+    let k = ui.clamp01(t).to_f64()
+    let inv = 1.0 - k
+    Rgb {
+        r: std.f64.round(base.r.to_f64() * inv + overlay.r.to_f64() * k).to_u8()
+        g: std.f64.round(base.g.to_f64() * inv + overlay.g.to_f64() * k).to_u8()
+        b: std.f64.round(base.b.to_f64() * inv + overlay.b.to_f64() * k).to_u8()
+    }
+}
+
+fn srgb_channel_lum(c: u8) -> f64 {
+    let v = c.to_f64() / 255.0
+    if (v <= 0.04045) { v / 12.92 }
+    else { std.f64.pow((v + 0.055) / 1.055, 2.4) }
+}
+
+/// WCAG relative luminance of an sRGB color.
+pub fn relative_luminance(c: Rgb) -> f64 {
+    0.2126 * srgb_channel_lum(c.r) + 0.7152 * srgb_channel_lum(c.g) + 0.0722 * srgb_channel_lum(c.b)
+}
+
+/// WCAG contrast ratio between two sRGB colors (1.0 .. 21.0).
+pub fn contrast_ratio(a: Rgb, b: Rgb) -> f64 {
+    let la = relative_luminance(a)
+    let lb = relative_luminance(b)
+    let hi = std.num.max<f64>(la, lb)
+    let lo = std.num.min<f64>(la, lb)
+    (hi + 0.05) / (lo + 0.05)
+}
+
+/// Returns Obsidian Slate (`#0A0A0C`) or Chrome White (`#FFFFFF`) for best legibility on `bg_col`.
+pub fn contrast_fg(bg_col: Rgb) -> ui.Color {
+    let obsidian = Rgb { r: 10u8, g: 10u8, b: 12u8 }
+    let white = Rgb { r: 255u8, g: 255u8, b: 255u8 }
+    if (contrast_ratio(bg_col, obsidian) > contrast_ratio(bg_col, white)) {
+        bg()
+    } else {
+        fg()
+    }
+}
+
+/// Default PoundControl Studio accent swatch palette.
+pub fn default_swatches() -> Vec<str> {
+    [
+        "#38BDF8"
+        "#0284C7"
+        "#22C55E"
+        "#14B8A6"
+        "#A855F7"
+        "#EC4899"
+        "#EF4444"
+        "#F97316"
+        "#FBBF24"
+        "#94A3B8"
+        "#475569"
+        "#FFFFFF"
+    ]
+}
+
+// Typography scale
+pub fn font_heading() -> ui.Font { ui.Font.sized(18.0, ui.FACE_SEMIBOLD) }
+pub fn font_section_title() -> ui.Font { ui.Font.sized(14.5, ui.FACE_SEMIBOLD) }
+pub fn font_title() -> ui.Font { ui.Font.sized(13.0, ui.FACE_SEMIBOLD) }
+pub fn font_body() -> ui.Font { ui.Font.sized(12.5, ui.FACE_REGULAR) }
+pub fn font_label() -> ui.Font { ui.Font.sized(12.0, ui.FACE_MEDIUM) }
+pub fn font_muted() -> ui.Font { ui.Font.sized(11.5, ui.FACE_REGULAR) }
+pub fn font_caption() -> ui.Font { ui.Font.sized(10.5, ui.FACE_REGULAR) }
+pub fn font_badge() -> ui.Font {
+    ui.Font {
+        scale: 10.5 / 13.0
+        face: ui.FACE_BOLD
+        size_pt: 10.5
+        explicit_face: true
+        line_height: 15.0
+        trim_line_height: false
+    }
+}
+pub fn font_tile_title() -> ui.Font { ui.Font.sized(12.0, ui.FACE_BOLD) }
+pub fn font_tile_sub() -> ui.Font { ui.Font.sized(11.5, ui.FACE_BOLD) }
+pub fn font_mono() -> ui.Font {
+    ui.Font { size_pt: 11.5, face: ui.FACE_REGULAR, tabular_digits: true }
+}
+pub fn font_pin() -> ui.Font {
+    ui.Font { size_pt: 26.0, face: ui.FACE_SEMIBOLD, tabular_digits: true }
+}
+
+// Reusable text style constructors
+pub fn st_heading<Msg>(mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style { font: font_heading(), color: .Some(fg()) })
+}
+
+pub fn st_section_title<Msg>(mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style { font: font_section_title(), color: .Some(fg()) })
+}
+
+pub fn st_title<Msg>(mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style { font: font_title(), color: .Some(fg()) })
+}
+
+pub fn st_body<Msg>(mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style { font: font_body(), color: .Some(fg()) })
+}
+
+pub fn st_secondary<Msg>(mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style { font: font_body(), color: .Some(fg_secondary()) })
+}
+
+pub fn st_label<Msg>(mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style { font: font_label(), color: .Some(fg_secondary()) })
+}
+
+pub fn st_muted<Msg>(mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style { font: font_muted(), color: .Some(muted()) })
+}
+
+pub fn st_caption<Msg>(mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style { font: font_caption(), color: .Some(fg_secondary()) })
+}
+
+pub fn st_badge<Msg>(mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style { font: font_badge(), color: .Some(fg()) })
+}
+
+pub fn st_primary<Msg>(mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style { font: font_label(), color: .Some(primary()) })
+}
+
+pub fn st_success<Msg>(mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style { font: font_label(), color: .Some(success()) })
+}
+
+pub fn st_warning<Msg>(mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style { font: font_label(), color: .Some(warning()) })
+}
+
+pub fn st_error<Msg>(mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style { font: font_label(), color: .Some(error()) })
+}
+
+pub fn st_mono<Msg>(mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style { font: font_mono(), color: .Some(fg_secondary()) })
+}
+
+pub fn st_mono_muted<Msg>(mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style { font: font_mono(), color: .Some(muted()) })
+}
+
+// Reusable container style constructors
+pub fn st_panel<Msg>(mut v: ui.View<Msg>, pad: f32) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(panel_bg())
+        border_w: 1.0
+        border: .Some(border_subtle())
+        radius: RADIUS_MD
+        pad: ui.Insets.all(pad)
+    })
+}
+
+pub fn st_card<Msg>(mut v: ui.View<Msg>, pad: f32) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(card_bg())
+        border_w: 1.0
+        border: .Some(border())
+        radius: RADIUS_LG
+        corners: .Squircle
+        pad: ui.Insets.all(pad)
+        shadow_blur: 12.0
+        shadow_dy: 3.0
+        shadow_alpha: 0.24
+        clip_children: false
+    })
+}
+
+pub fn st_card_elevated<Msg>(mut v: ui.View<Msg>, pad: f32) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(card_elevated())
+        border_w: 1.0
+        border: .Some(border_strong())
+        radius: RADIUS_LG
+        corners: .Squircle
+        pad: ui.Insets.all(pad)
+        shadow_blur: 18.0
+        shadow_dy: 5.0
+        shadow_alpha: 0.34
+        clip_children: false
+    })
+}
+
+pub fn st_surface<Msg>(mut v: ui.View<Msg>, pad: f32) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(surface())
+        border_w: 1.0
+        border: .Some(border_subtle())
+        radius: RADIUS_MD
+        pad: ui.Insets.all(pad)
+    })
+}
+
+pub fn st_input<Msg>(mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(input_bg())
+        border_w: 1.0
+        border: .Some(border())
+        radius: RADIUS_SM
+        pad: ui.Insets.xy(10.0, 5.5)
+        color: .Some(fg())
+    })
+}

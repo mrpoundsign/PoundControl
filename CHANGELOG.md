@@ -2,6 +2,21 @@
 
 ## [Unreleased]
 
+## v0.3.0 — 2026-12-31
+
+### Added
+- **Native Blood Desktop Rewrite (`blood/`)**: Rewrote the PoundControl Desktop Studio and core runtime natively in Blood (`v0.0.26`, pinned in `blood/workspace.blood`) across 15 workspace packages (`pc-deck`, `pc-plugin`, `pc-secrets`, `pc-tls`, `pc-tile`, `pc-audio`, `pc-platform`, `pc-builtin`, `pc-wasm`, `pc-sdplugin`, `pc-pluginmgr`, `pc-webdeck`, `pc-app`, `pc-kit`, `pc-desktop`) with GPU-accelerated `pkg/ui` rendering (D3D12/DirectWrite on Windows, Vulkan on Linux, Metal on macOS).
+- **Obsidian Slate Studio & Floating Pop-Out Pad (`pc-desktop`, `pc-kit`)**: Added a dedicated floating OS Pop-Out Pad window, GPU-backed custom plugin/catalog/action/tile icon textures, 2× supersampled Windows GDI SVG `<text>` overlay compositing, framed full-tile artwork mode for hidden-title/WASM tiles, master-detail declarative Plugin Config forms, and a redesigned `Settings -> General` layout with custom color palette swatches.
+- **Windows Tray, Icons & Minimized Startup (`pc-platform`, `pc-desktop`)**: Embedded `assets/icon.png` for the Windows system tray, titlebar, and taskbar icons, with close-to-tray interception and `--minimized` startup support.
+- **OBS Hydration, Multi-Viewport WASM & Keyring Secrets (`pc-builtin`, `pc-wasm`, `pc-app`)**: Added live OBS WebSocket v5 slot visual hydration (`GetSceneItemList`, `GetInputVolume`, `GetInputMute`), live color/`hideTitle` precedence parity, multi-viewport WASM `WillAppear` notifications (including WebDeck clients on non-desktop profiles), and OS keyring secret hydration.
+- **LAN Web Deck Server (`pc-webdeck`)**: Added a non-blocking HTTP/WebSocket touch deck server (`SPAKE2 + Ed25519`) with embedded PWA assets, `HEAD` support, outbound-route LAN IPv4 discovery, persistent Ed25519 host identity, and independent per-device viewports.
+
+### Changed
+- **Cut Over Build, Installer & CI/Release Pipelines to Blood**: Removed the legacy Go/Fyne desktop packages (`cmd/poundcontrol/`, `pkg/`, legacy `internal/*`), slimmed `go.mod` down to the Windows Guided Setup Installer (`cmd/installer/`) and WASI example plugin (`examples/wasm-pomodoro/`), and updated `build.sh`, `build.ps1`, `.githooks/pre-commit`, and GitHub Actions (`ci.yml`, `release.yml`) to build, test, smoke-test, and package the native Blood binaries across Linux, Windows, and macOS alongside `PoundControl-Setup.exe` and the Android/Wear OS APKs.
+
+### Fixed
+- **WebDeck & Android Independent Viewport / Follow Studio Persistence (`pc-webdeck`, `pc-app`)**: Pinned empty or deleted `PairedDevice.profileId` values on first connect/snapshot so `Follow Studio: Off` clients no longer track Studio profile switches, captured Studio's active profile/page/folder when toggling Follow Studio from On to Off, fixed double-popping nested folders on `closeFolder`, and flushed remote viewport mutations to disk across restarts.
+
 ## v0.2.1 — 2026-12-24
 
 ### Added

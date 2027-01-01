@@ -1,0 +1,2075 @@
+namespace pc_webdeck
+
+// LAN HTTP/1.1 + RFC 6455 WebSocket touch deck server, pairing state machine,
+// mutual-auth WS v2 handshake, independent per-device viewport restoration,
+// authenticated asset proxy, and injectable Property Inspector proxy hook.
+//
+// Route parity with Go `internal/webdeck/server.go`:
+//   GET  /                              (index.html + strict CSP)
+//   GET  /index.html                    (index.html + strict CSP)
+//   GET  /styles.css                    (text/css)
+//   GET  /crypto.js                     (application/javascript)
+//   GET  /app.js                        (application/javascript)
+//   GET  /manifest.webmanifest          (application/manifest+json)
+//   GET  /icon.png                      (image/png)
+//   GET  /api/pair/info                 (host identity + pairing window state)
+//   POST /api/pair/start                (SPAKE2 server share)
+//   POST /api/pair/verify               (cA + Ed25519 clientSig -> cB + hostSig + SAS)
+//   POST /api/pair/confirm              (client SAS confirm MAC)
+//   GET  /api/pair/status/{attemptId}   (X-Pair-Proof polling)
+//   GET  /api/asset/{id}?sid=...&mac=.. (HMAC-authenticated local asset)
+//   GET  /api/info                      (server status JSON alias)
+//   GET  /api/devices                   (paired device status list JSON)
+//   POST /api/pair                      (open temporary pairing window on local request)
+//   GET  /api/snapshot                  (authenticated snapshot JSON)
+//   *    /api/pi/{...}                  (Property Inspector proxy hook)
+//   GET  /ws                            (RFC 6455 upgrade + WS v2 mutual auth)
+
+/// Maximum cached local assets before oldest entry is evicted (FIFO).
+pub const MAX_ASSET_CACHE_ITEMS: u64 = 256u64
+
+/// Maximum concurrent pending SPAKE2 pairing attempts retained.
+pub const MAX_PENDING_PAIR_ATTEMPTS: u64 = 4u64
+
+/// Maximum HTTP header size read from a client socket (64 KiB).
+pub const MAX_HTTP_HEADER_BYTES: u64 = 65_536u64
+
+/// Maximum HTTP request body size for pairing JSON payloads (4 KiB).
+pub const MAX_PAIR_BODY_BYTES: u64 = 4_096u64
+
+/// Maximum WebSocket payload size accepted from clients (1 MiB).
+pub const MAX_WS_PAYLOAD_BYTES: u64 = 1_048_576u64
+
+/// Summary of one paired device combined with live connection state.
+@derive(std.Eq, std.Show, std.Json)
+pub struct DeviceStatus {
+    pub id: str,
+    pub name: str,
+    pub fingerprint: str,
+    @std.Json(rename: "pairedAt")
+    pub paired_at: str,
+    @std.Json(rename: "lastSeen", omit_empty)
+    pub last_seen: str,
+    pub connected: bool,
+    @std.Json(rename: "profileId", omit_empty)
+    pub profile_id: str,
+    @std.Json(rename: "profileName", omit_empty)
+    pub profile_name: str,
+    @std.Json(rename: "followHost", default)
+    pub follow_host: bool,
+}
+
+/// Active SPAKE2-verified pairing request awaiting dual-screen SAS confirmation.
+@derive(std.Eq, std.Show, std.Json)
+pub struct PendingPairInfo {
+    @std.Json(rename: "attemptId")
+    pub attempt_id: str,
+    @std.Json(rename: "deviceName")
+    pub device_name: str,
+    @std.Json(rename: "remoteAddr")
+    pub remote_addr: str,
+    @std.Json(rename: "clientFingerprint")
+    pub client_fingerprint: str,
+    pub sas: str,
+    @std.Json(rename: "hostApproved")
+    pub host_approved: bool,
+    @std.Json(rename: "clientConfirmed")
+    pub client_confirmed: bool,
+    @std.Json(rename: "expiresAtMs")
+    pub expires_at_ms: u64,
+}
+
+/// Runtime status snapshot of the web deck server.
+@derive(std.Eq, std.Show, std.Json)
+pub struct ServerStatus {
+    pub running: bool,
+    @std.Json(rename: "listenAddr", omit_empty)
+    pub listen_addr: str,
+    pub port: i64,
+    @std.Json(rename: "bindMode")
+    pub bind_mode: BindMode,
+    @std.Json(rename: "accessUrl", omit_empty)
+    pub access_url: str,
+    @std.Json(rename: "pairUrl", omit_empty)
+    pub pair_url: str,
+    @std.Json(rename: "hostId")
+    pub host_id: str,
+    @std.Json(rename: "hostName")
+    pub host_name: str,
+    @std.Json(rename: "hostFingerprint")
+    pub host_fingerprint: str,
+    @std.Json(rename: "pairingOpen")
+    pub pairing_open: bool,
+    @std.Json(rename: "pairingExpiresAtMs", default)
+    pub pairing_expires_at_ms: u64,
+    @std.Json(omit_empty)
+    pub pin: str,
+    @std.Json(rename: "connectedClients")
+    pub connected_clients: u64,
+    @std.Json(rename: "pairedDevices")
+    pub paired_devices: u64,
+    @std.Json(omit_empty)
+    pub devices: Vec<DeviceStatus>,
+    @std.Json(rename: "pendingPair", omit_empty)
+    pub pending_pair: Option<PendingPairInfo>,
+    @std.Json(rename: "lastError", omit_empty)
+    pub last_error: str,
+}
+
+/// Parsed inbound HTTP/1.1 request.
+@derive(std.Eq)
+pub struct HttpRequest {
+    pub method: str,
+    pub raw_target: str,
+    pub path: str,
+    pub query: str,
+    pub headers: Vec<HttpHeader>,
+    pub body: Vec<u8>,
+    pub remote_ip: str,
+}
+
+/// Outbound HTTP/1.1 response.
+@derive(std.Eq)
+pub struct HttpResponse {
+    pub status: u16,
+    pub reason: str,
+    pub headers: Vec<HttpHeader>,
+    pub body: Vec<u8>,
+}
+
+/// Helper to read a header value case-insensitively.
+pub fn HttpRequest.header(req: HttpRequest, name: str) -> Option<str> {
+    let want = ascii_lower(name)
+    for h in req.headers {
+        if (ascii_lower(h.name) == want) {
+            return .Some(h.value.clone())
+        }
+    }
+    .None
+}
+
+/// Helper to extract a URL query parameter (percent-decoded).
+pub fn HttpRequest.query_param(req: HttpRequest, key: str) -> Option<str> {
+    if (req.query.is_empty()) {
+        return .None
+    }
+    let parts = req.query.split("&")
+    for part in parts {
+        if (part.is_empty()) {
+            continue
+        }
+        match cut_once(part, "=") {
+            .Some((k, v)) => {
+                if (url_unescape(k, true) == key) {
+                    return .Some(url_unescape(v, true))
+                }
+            },
+            .None => {
+                if (url_unescape(part, true) == key) {
+                    return .Some("")
+                }
+            },
+        }
+    }
+    .None
+}
+
+/// Build an HTTP response with default security headers.
+pub fn http_response(status: u16, reason: str, content_type: str, is_html: bool, move body: Vec<u8>) -> HttpResponse {
+    let headers = security_headers(is_html)
+    if (!content_type.is_empty()) {
+        headers.push(HttpHeader { name: "Content-Type", value: content_type.clone() })
+    }
+    HttpResponse {
+        status,
+        reason: reason.clone(),
+        headers,
+        body: move body,
+    }
+}
+
+/// Build a JSON HTTP response (`Cache-Control: no-store`).
+pub fn http_json(status: u16, reason: str, json_body: str) -> HttpResponse {
+    let resp = http_response(status, reason, "application/json; charset=utf-8", false, move std.bytes.of_str(json_body))
+    resp.headers.push(HttpHeader { name: "Cache-Control", value: "no-store" })
+    resp
+}
+
+/// Build a plain-text error HTTP response.
+pub fn http_text_error(status: u16, reason: str, msg: str) -> HttpResponse {
+    http_response(status, reason, "text/plain; charset=utf-8", false, move std.bytes.of_str(msg))
+}
+
+/// Add a header to an HttpResponse (builder helper).
+pub fn HttpResponse.with_header(move resp: HttpResponse, name: str, value: str) -> HttpResponse {
+    resp.headers.push(HttpHeader { name: name.clone(), value: value.clone() })
+    resp
+}
+
+/// Serialize an HttpResponse into wire HTTP/1.1 bytes (always includes `Content-Length`).
+pub fn encode_http_response(resp: HttpResponse) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(256u64 + resp.body.len())
+    out.push_str("HTTP/1.1 ${resp.status} ${resp.reason}\r\n")
+    let has_cl = false
+    for h in resp.headers {
+        if (ascii_lower(h.name) == "content-length") {
+            has_cl = true
+        }
+        out.push_str("${h.name}: ${h.value}\r\n")
+    }
+    if (!has_cl) {
+        out.push_str("Content-Length: ${resp.body.len()}\r\n")
+    }
+    out.push_str("Connection: close\r\n\r\n")
+    out.push_bytes(resp.body.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Parse an HTTP/1.1 request from raw bytes (returns `Err` if malformed or incomplete).
+pub fn parse_http_request(raw: [u8], remote_ip: str) -> Result<HttpRequest, str> {
+    let raw_str = std.text.from_utf8_slice(raw) catch {
+        std.Malformed { .. } => return .Err("request headers are not valid UTF-8")
+    }
+    let .Some((head, body_part)) = cut_once(raw_str, "\r\n\r\n") else {
+        return .Err("incomplete HTTP request headers")
+    }
+    let lines = head.split("\r\n")
+    if (lines.is_empty()) {
+        return .Err("empty HTTP request")
+    }
+    let req_parts = lines[0].split(" ")
+    if (req_parts.len() < 2u64) {
+        return .Err("malformed HTTP request line")
+    }
+    let method = ascii_upper(req_parts[0].trim())
+    let raw_target = req_parts[1].trim()
+    let (path, query) = match cut_once(raw_target, "?") {
+        .Some((p, q)) => (p, q),
+        .None => (raw_target.clone(), ""),
+    }
+    let headers: Vec<HttpHeader> = []
+    for i in 1..lines.len() {
+        let line = lines[i]
+        if (line.is_empty()) {
+            continue
+        }
+        if cut_once(line, ":") is .Some((k, v)) {
+            headers.push(HttpHeader { name: k.trim(), value: v.trim() })
+        }
+    }
+    let body_bytes = std.bytes.of_str(body_part)
+    .Ok(HttpRequest {
+        method,
+        raw_target,
+        path,
+        query,
+        headers,
+        body: body_bytes,
+        remote_ip: remote_ip.clone(),
+    })
+}
+
+/// Check same-origin CSRF policy for HTTP API requests (mirrors Go `isSameOriginRequest`).
+pub fn is_same_origin_request(req: HttpRequest) -> bool {
+    if req.header("Sec-Fetch-Site") is .Some(site) {
+        let s = ascii_lower(site.trim())
+        if (!s.is_empty() && s != "same-origin" && s != "none") {
+            return false
+        }
+    }
+    if req.header("Origin") is .Some(origin) {
+        let host = req.header("Host") ?? ""
+        if (!origin.trim().is_empty() && !same_origin_host(origin, host)) {
+            return false
+        }
+    }
+    true
+}
+
+/// Check same-origin policy for WebSocket upgrade requests (mirrors Go `isSameOriginWebSocket`).
+pub fn is_same_origin_ws(req: HttpRequest) -> bool {
+    let origin = req.header("Origin") ?? ""
+    if (origin.trim().is_empty()) {
+        return is_same_origin_request(req)
+    }
+    let host = req.header("Host") ?? ""
+    same_origin_host(origin, host)
+}
+
+/// Return true if request looks like a valid RFC 6455 WebSocket upgrade.
+pub fn is_ws_upgrade_request(req: HttpRequest) -> bool {
+    let upg = ascii_lower((req.header("Upgrade") ?? "").trim())
+    let key = (req.header("Sec-WebSocket-Key") ?? "").trim()
+    req.method == "GET" && upg == "websocket" && !key.is_empty()
+}
+
+/// Build the HTTP 101 Switching Protocols response for a valid WebSocket upgrade request.
+pub fn build_ws_upgrade_response(req: HttpRequest) -> Result<HttpResponse, str> {
+    if (!is_same_origin_ws(req)) {
+        return .Err("forbidden websocket origin")
+    }
+    if (!is_ws_upgrade_request(req)) {
+        return .Err("websocket upgrade required")
+    }
+    let client_key = (req.header("Sec-WebSocket-Key") ?? "").trim()
+    let accept = http.websocket_accept_key(client_key)
+    if (accept.is_empty()) {
+        return .Err("invalid Sec-WebSocket-Key")
+    }
+    let headers: Vec<HttpHeader> = [
+        HttpHeader { name: "Upgrade", value: "websocket" },
+        HttpHeader { name: "Connection", value: "Upgrade" },
+        HttpHeader { name: "Sec-WebSocket-Accept", value: accept },
+        HttpHeader { name: "X-Content-Type-Options", value: "nosniff" },
+    ]
+    .Ok(HttpResponse {
+        status: 101u16,
+        reason: "Switching Protocols",
+        headers,
+        body: [],
+    })
+}
+
+/// Encode a `101 Switching Protocols` response without `Content-Length` or `Connection: close`.
+pub fn encode_ws_upgrade_response(resp: HttpResponse) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_str("HTTP/1.1 ${resp.status} ${resp.reason}\r\n")
+    for h in resp.headers {
+        out.push_str("${h.name}: ${h.value}\r\n")
+    }
+    out.push_str("\r\n")
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// In-memory cached local asset entry mapped under `/api/asset/{id}`.
+@derive(std.Eq, std.Show)
+pub struct AssetEntry {
+    pub file_path: str,
+    pub content_type: str,
+    pub inline_bytes: Option<Vec<u8>>,
+}
+
+/// Active temporary pairing window.
+@derive(std.Eq, std.Show)
+pub struct ActivePairingWindow {
+    pub id: str,
+    pub pin: str,
+    pub expires_at_ms: u64,
+}
+
+/// Pending SPAKE2 pairing attempt.
+pub struct PendingPairAttempt {
+    pub attempt_id: str,
+    pub window_id: str,
+    pub remote_ip: str,
+    pub device_name: str,
+    pub client_pub: [u8; 32],
+    pub client_fingerprint: str,
+    pub state: str,
+    pub spake: Spake2Material,
+    pub host_approved: bool,
+    pub client_confirmed: bool,
+    pub enrolled_device_id: str,
+    pub expires_at_ms: u64,
+}
+
+/// Active mutually authenticated WebSocket session with independent viewport state.
+pub struct WSSession {
+    pub session_id: str,
+    pub device_id: str,
+    pub client_mac_key: [u8; 32],
+    pub server_mac_key: [u8; 32],
+    pub asset_mac_key: [u8; 32],
+    pub tx_seq: u64,
+    pub rx_seq: u64,
+    pub ephemeral: bool,
+    pub viewport: DeviceViewport,
+}
+
+/// Result of processing a WebSocket command inside `WebDeckServer`.
+@derive(std.Eq, std.Show)
+pub enum CommandOutcome {
+    ReplyJson(str),
+    DispatchAction(ClientCommand),
+    Revoked(str),
+    Error(str),
+    Noop,
+}
+
+/// Error JSON helper matching Go `writeJSON`.
+priv fn json_err(msg: str) -> str {
+    let m: Map<str, str> = Map.new()
+    m.insert("error", msg.clone())
+    std.json.encode(m)
+}
+
+/// JSON request structs for pairing endpoints.
+@derive(std.Json)
+struct PairStartReq {
+    @std.Json(rename: "windowId")
+    pub window_id: str,
+    @std.Json(rename: "deviceName", default)
+    pub device_name: str,
+    @std.Json(rename: "clientPublicKey")
+    pub client_public_key: str,
+    @std.Json(rename: "pA")
+    pub p_a: str,
+}
+
+@derive(std.Json)
+struct PairVerifyReq {
+    @std.Json(rename: "attemptId")
+    pub attempt_id: str,
+    @std.Json(rename: "cA")
+    pub c_a: str,
+    @std.Json(rename: "clientSig")
+    pub client_sig: str,
+}
+
+@derive(std.Json)
+struct PairConfirmReq {
+    @std.Json(rename: "attemptId")
+    pub attempt_id: str,
+    pub confirm: bool,
+    pub mac: str,
+}
+
+@derive(std.Json)
+struct PairInfoResp {
+    @std.Json(rename: "hostId")
+    pub host_id: str,
+    @std.Json(rename: "hostName")
+    pub host_name: str,
+    @std.Json(rename: "hostPublicKey")
+    pub host_public_key: str,
+    @std.Json(rename: "hostFingerprint")
+    pub host_fingerprint: str,
+    @std.Json(rename: "pairingOpen")
+    pub pairing_open: bool,
+    @std.Json(rename: "windowId", omit_empty)
+    pub window_id: str,
+    @std.Json(rename: "expiresAtMs", default)
+    pub expires_at_ms: u64,
+}
+
+@derive(std.Json)
+struct PairStartResp {
+    @std.Json(rename: "attemptId")
+    pub attempt_id: str,
+    @std.Json(rename: "pB")
+    pub p_b: str,
+    @std.Json(rename: "expiresAtMs")
+    pub expires_at_ms: u64,
+}
+
+@derive(std.Json)
+struct PairVerifyResp {
+    @std.Json(rename: "cB")
+    pub c_b: str,
+    @std.Json(rename: "hostSig")
+    pub host_sig: str,
+    pub sas: str,
+    pub status: str,
+}
+
+@derive(std.Json)
+struct PairStatusResp {
+    @std.Json(rename: "attemptId")
+    pub attempt_id: str,
+    pub status: str,
+    @std.Json(rename: "hostApproved")
+    pub host_approved: bool,
+    @std.Json(rename: "clientConfirmed")
+    pub client_confirmed: bool,
+    @std.Json(rename: "deviceId")
+    pub device_id: str,
+    pub mac: str,
+}
+
+/// Optional injectable hook used by `pc-app` to forward `/api/pi/*` Property Inspector
+/// bridge requests without coupling `pc-webdeck` to `pc-sdplugin` or `pc-wasm`.
+pub struct PiProxyResult {
+    pub handled: bool,
+    pub response: HttpResponse,
+}
+
+/// Core Web Deck server state machine & HTTP/WebSocket protocol engine.
+pub struct WebDeckServer {
+    pub cfg: Config,
+    pub host_name: str,
+    pub host_seed: [u8; 32],
+    pub host_pub: [u8; 32],
+    pub host_fp: str,
+    pub static_store: StaticAssetStore,
+    pub running: bool,
+    pub listen_addr: str,
+    pub bound_port: i64,
+    pub last_error: str,
+    pub pair_window: Option<ActivePairingWindow>,
+    pub pending_attempts: Map<str, PendingPairAttempt>,
+    pub attempt_order: Vec<str>,
+    pub limiter: PairRateLimiter,
+    pub sessions: Map<str, WSSession>,
+    pub assets: Map<str, AssetEntry>,
+    pub asset_order: Vec<str>,
+    pub last_snapshot: ClientSnapshot,
+    pub pi_enabled: bool,
+}
+
+/// Construct a new `WebDeckServer` with a generated Ed25519 host identity (or provided seed).
+pub fn new_webdeck_server(
+    cfg: Config,
+    host_name: str,
+    static_dir: str,
+    host_seed_opt: Option<[u8; 32]>,
+) -> WebDeckServer needs { std.sys.Random } fails { AuthError } {
+    let norm = normalize_config(cfg)
+    let seed = match host_seed_opt {
+        .Some(s) => s,
+        .None => generate_ed25519_seed()?,
+    }
+    let pub_key = ed25519_public(seed)
+    let pub_b64 = base64_std_encode(pub_key)
+    let fp = public_key_fingerprint(pub_key)
+    if (norm.host_id.is_empty()) {
+        norm.host_id = generate_random_hex(16u64)?
+    }
+    norm.host_public_key = pub_b64
+    let eff_name = if (host_name.trim().is_empty()) {
+        "PoundControl Studio"
+    } else {
+        host_name.trim()
+    }
+    WebDeckServer {
+        cfg: norm,
+        host_name: eff_name,
+        host_seed: seed,
+        host_pub: pub_key,
+        host_fp: fp,
+        static_store: new_static_asset_store(static_dir),
+        running: false,
+        listen_addr: "",
+        bound_port: 0,
+        last_error: "",
+        pair_window: .None,
+        pending_attempts: Map.new(),
+        attempt_order: [],
+        limiter: new_pair_rate_limiter(),
+        sessions: Map.new(),
+        assets: Map.new(),
+        asset_order: [],
+        last_snapshot: empty_client_snapshot(),
+        pi_enabled: false,
+    }
+}
+
+/// Update the latest baseline ClientSnapshot served on `/api/snapshot` and initial WS connect.
+pub fn WebDeckServer.set_snapshot(mut s: WebDeckServer, snap: ClientSnapshot) {
+    s.last_snapshot = clone_client_snapshot(snap)
+}
+
+/// Open a temporary 6-digit PIN / QR pairing window expiring at `now_ms + ttl_ms`.
+pub fn WebDeckServer.open_pairing_window(
+    mut s: WebDeckServer,
+    now_ms: u64,
+    ttl_ms: u64,
+) -> ActivePairingWindow needs { std.sys.Random } fails { AuthError } {
+    s.close_pairing_window()
+    let eff_ttl = if (ttl_ms == 0u64) { DEFAULT_PAIRING_TTL_MS } else { ttl_ms }
+    let pin = generate_pin()?
+    let win_id = generate_random_hex(16u64)?
+    let win = ActivePairingWindow {
+        id: win_id.clone(),
+        pin: pin.clone(),
+        expires_at_ms: now_ms + eff_ttl,
+    }
+    s.pair_window = .Some(ActivePairingWindow {
+        id: win_id,
+        pin,
+        expires_at_ms: now_ms + eff_ttl,
+    })
+    win
+}
+
+/// Close any active pairing window and expire pending attempts belonging to it.
+pub fn WebDeckServer.close_pairing_window(mut s: WebDeckServer) {
+    let .Some(win) = std.mem.take(mut s.pair_window) else {
+        return
+    }
+    for id in s.attempt_order {
+        if s.pending_attempts.remove(id) is .Some(att) {
+            if (att.window_id == win.id && (att.state == "started" || att.state == "awaiting_confirmation")) {
+                att.state = "expired"
+            }
+            s.pending_attempts.insert(id.clone(), att)
+        }
+    }
+}
+
+/// Find a paired device by ID.
+pub fn WebDeckServer.lookup_device(s: WebDeckServer, device_id: str) -> Option<PairedDevice> {
+    let trimmed = device_id.trim()
+    if (trimmed.is_empty()) {
+        return .None
+    }
+    for d in s.cfg.devices {
+        if (d.id == trimmed) {
+            return .Some(clone_paired_device(d))
+        }
+    }
+    .None
+}
+
+/// Restore a paired device's independent viewport upon WebSocket reconnect.
+/// If the device has no saved profile and does not follow host, falls back to `host_default_profile_id`.
+pub fn WebDeckServer.restore_viewport_for_device(
+    s: WebDeckServer,
+    device_id: str,
+    host_default_profile_id: str,
+) -> DeviceViewport {
+    if s.lookup_device(device_id) is .Some(dev) {
+        let vp = device_viewport(dev)
+        if (!vp.follow_host && vp.profile_id.is_empty() && !host_default_profile_id.trim().is_empty()) {
+            vp.profile_id = host_default_profile_id.trim()
+        }
+        return vp
+    }
+    DeviceViewport {
+        profile_id: host_default_profile_id.trim(),
+        page_index: 0,
+        folder_stack: [],
+        follow_host: false,
+    }
+}
+
+/// Persist an updated independent viewport back onto the paired device record.
+pub fn WebDeckServer.save_device_viewport(
+    mut s: WebDeckServer,
+    device_id: str,
+    vp: DeviceViewport,
+) -> bool {
+    let trimmed = device_id.trim()
+    if (trimmed.is_empty()) {
+        return false
+    }
+    let changed = false
+    for i in 0..s.cfg.devices.len() {
+        if (s.cfg.devices[i].id == trimmed) {
+            let dev = clone_paired_device(s.cfg.devices[i])
+            if (apply_device_viewport(mut dev, vp)) {
+                s.cfg.devices[i] = dev
+                changed = true
+            }
+            break
+        }
+    }
+    changed
+}
+
+/// Sync a live WebSocket session's cached viewport after controller dispatch.
+pub fn WebDeckServer.sync_session_viewport(mut s: WebDeckServer, session_id: str, vp: DeviceViewport) {
+    if s.sessions.remove(session_id) is .Some(sess) {
+        sess.viewport = clone_device_viewport(vp)
+        s.sessions.insert(session_id.clone(), sess)
+    }
+}
+
+/// Enroll or update a paired device from an approved pairing attempt.
+priv fn enroll_attempt(mut s: WebDeckServer, move att: PendingPairAttempt, now_iso: str) -> str needs { std.sys.Random } fails { AuthError } {
+    let pub_b64 = base64_std_encode(att.client_pub)
+    let replaced = false
+    let dev_id = ""
+    for i in 0..s.cfg.devices.len() {
+        if (s.cfg.devices[i].public_key == pub_b64) {
+            s.cfg.devices[i].name = att.device_name.clone()
+            s.cfg.devices[i].last_seen = now_iso.clone()
+            dev_id = s.cfg.devices[i].id.clone()
+            replaced = true
+            break
+        }
+    }
+    if (!replaced) {
+        dev_id = generate_random_hex(16u64)?
+        s.cfg.devices.push(PairedDevice {
+            id: dev_id.clone(),
+            name: att.device_name.clone(),
+            public_key: pub_b64,
+            fingerprint: att.client_fingerprint.clone(),
+            paired_at: now_iso.clone(),
+            last_seen: now_iso.clone(),
+            profile_id: "",
+            page_index: 0,
+            folder_stack: [],
+            follow_host: false,
+        })
+        if (s.cfg.devices.len() > MAX_PAIRED_DEVICES) {
+            let trimmed_devs: Vec<PairedDevice> = []
+            let start = s.cfg.devices.len() - MAX_PAIRED_DEVICES
+            for i in start..s.cfg.devices.len() {
+                trimmed_devs.push(clone_paired_device(s.cfg.devices[i]))
+            }
+            s.cfg.devices = trimmed_devs
+        }
+    }
+    att.state = "approved"
+    att.enrolled_device_id = dev_id.clone()
+    let att_id = att.attempt_id.clone()
+    s.pending_attempts.insert(att_id, move att)
+    s.close_pairing_window()
+    dev_id
+}
+
+/// Record desktop user approval or denial for an active SAS pairing attempt.
+pub fn WebDeckServer.resolve_pending_pair(
+    mut s: WebDeckServer,
+    attempt_id: str,
+    approve: bool,
+    now_ms: u64,
+    now_iso: str,
+) -> Result<str, str> needs { std.sys.Random } {
+    let .Some(att) = s.pending_attempts.remove(attempt_id) else {
+        return .Err("pairing attempt not found")
+    }
+    if (now_ms >= att.expires_at_ms || att.state == "expired" || att.state == "denied") {
+        if (att.state == "started" || att.state == "awaiting_confirmation") {
+            att.state = "expired"
+        }
+        s.pending_attempts.insert(attempt_id.clone(), att)
+        return .Err("pairing attempt is no longer active")
+    }
+    if (att.state == "approved") {
+        let dev_id = att.enrolled_device_id.clone()
+        s.pending_attempts.insert(attempt_id.clone(), att)
+        return .Ok(dev_id)
+    }
+    if (!approve) {
+        att.state = "denied"
+        s.pending_attempts.insert(attempt_id.clone(), att)
+        return .Ok("")
+    }
+    att.host_approved = true
+    if (!att.client_confirmed) {
+        s.pending_attempts.insert(attempt_id.clone(), att)
+        return .Ok("")
+    }
+    let dev_id = enroll_attempt(mut s, move att, now_iso) catch {
+        AuthError { message } => return .Err(message)
+    }
+    .Ok(dev_id)
+}
+
+/// Revoke a single paired device and drop all active sessions belonging to it.
+pub fn WebDeckServer.revoke_device(mut s: WebDeckServer, device_id: str) -> bool {
+    let trimmed = device_id.trim()
+    if (trimmed.is_empty()) {
+        return false
+    }
+    let next: Vec<PairedDevice> = []
+    let found = false
+    for d in s.cfg.devices {
+        if (d.id == trimmed) {
+            found = true
+        } else {
+            next.push(clone_paired_device(d))
+        }
+    }
+    if (!found) {
+        return false
+    }
+    s.cfg.devices = next
+    let kill_ids: Vec<str> = []
+    s.sessions.for_each { sid, sess =>
+        if (sess.device_id == trimmed) {
+            kill_ids.push(sid.clone())
+        }
+    }
+    for sid in kill_ids {
+        let _ = s.sessions.remove(sid)
+    }
+    true
+}
+
+/// Revoke all paired devices and terminate all active sessions.
+pub fn WebDeckServer.revoke_all_devices(mut s: WebDeckServer) {
+    s.cfg.devices = []
+    s.sessions = Map.new()
+}
+
+/// Register a local asset path (or inline bytes for tests) under `/api/asset/{id}` with FIFO eviction.
+pub fn WebDeckServer.register_asset(
+    mut s: WebDeckServer,
+    file_path: str,
+    content_type: str,
+    move inline_bytes: Option<Vec<u8>>,
+) -> str {
+    let key_src = std.bytes.of_str(file_path)
+    let digest = std.crypto.sha256(key_src.view_of())
+    let id_bytes: [u8; 12] = [
+        digest[0], digest[1], digest[2], digest[3], digest[4], digest[5],
+        digest[6], digest[7], digest[8], digest[9], digest[10], digest[11],
+    ]
+    let id = std.enc.hex_str_in(id_bytes, .Lower)
+    if (!s.assets.contains(id)) {
+        if (s.asset_order.len() >= MAX_ASSET_CACHE_ITEMS) {
+            let evict = s.asset_order[0].clone()
+            let next_order: Vec<str> = []
+            for i in 1..s.asset_order.len() {
+                next_order.push(s.asset_order[i].clone())
+            }
+            s.asset_order = next_order
+            let _ = s.assets.remove(evict)
+        }
+        s.assets.insert(id.clone(), AssetEntry {
+            file_path: file_path.clone(),
+            content_type: content_type.clone(),
+            inline_bytes: move inline_bytes,
+        })
+        s.asset_order.push(id.clone())
+    }
+    "$ASSET_PREFIX$id"
+}
+
+/// Return current server status snapshot.
+pub fn WebDeckServer.status(s: WebDeckServer, now_ms: u64, addrs: [InterfaceAddress]) -> ServerStatus {
+    let port = if (s.running && s.bound_port > 0) { s.bound_port } else { s.cfg.port }
+    let host = select_display_host(s.cfg.bind_mode, s.cfg.preferred_host, addrs)
+    let access_url = "http://$host:$port/"
+    let pairing_open = false
+    let pairing_expires = 0u64
+    let pin = ""
+    if s.pair_window is .Some(win) {
+        if (now_ms < win.expires_at_ms) {
+            pairing_open = true
+            pairing_expires = win.expires_at_ms
+            pin = win.pin.clone()
+        }
+    }
+    let pair_url = if (pairing_open) {
+        format_pair_url(access_url, pin, s.host_fp)
+    } else {
+        access_url.clone()
+    }
+
+    let connected_by_dev: Set<str> = Set.new()
+    s.sessions.for_each { _, sess =>
+        let _ = connected_by_dev.insert(sess.device_id.clone())
+    }
+    let dev_statuses: Vec<DeviceStatus> = []
+    for d in s.cfg.devices {
+        dev_statuses.push(DeviceStatus {
+            id: d.id.clone(),
+            name: d.name.clone(),
+            fingerprint: d.fingerprint.clone(),
+            paired_at: d.paired_at.clone(),
+            last_seen: d.last_seen.clone(),
+            connected: connected_by_dev.contains(d.id),
+            profile_id: d.profile_id.clone(),
+            profile_name: if (d.follow_host) { "Follow Studio" } else { "" },
+            follow_host: d.follow_host,
+        })
+    }
+
+    let pending: Option<PendingPairInfo> = .None
+    let idx = s.attempt_order.len()
+    while (idx > 0u64) {
+        idx -= 1u64
+        let aid = s.attempt_order[idx].clone()
+        if s.pending_attempts.get_view(aid) is .Some(att) {
+            if (att.state == "awaiting_confirmation" && now_ms < att.expires_at_ms) {
+                pending = .Some(PendingPairInfo {
+                    attempt_id: att.attempt_id.clone(),
+                    device_name: att.device_name.clone(),
+                    remote_addr: att.remote_ip.clone(),
+                    client_fingerprint: att.client_fingerprint.clone(),
+                    sas: att.spake.sas.clone(),
+                    host_approved: att.host_approved,
+                    client_confirmed: att.client_confirmed,
+                    expires_at_ms: att.expires_at_ms,
+                })
+                break
+            }
+        }
+    }
+
+    ServerStatus {
+        running: s.running,
+        listen_addr: s.listen_addr.clone(),
+        port,
+        bind_mode: s.cfg.bind_mode,
+        access_url,
+        pair_url,
+        host_id: s.cfg.host_id.clone(),
+        host_name: s.host_name.clone(),
+        host_fingerprint: s.host_fp.clone(),
+        pairing_open,
+        pairing_expires_at_ms: pairing_expires,
+        pin,
+        connected_clients: s.sessions.len(),
+        paired_devices: dev_statuses.len(),
+        devices: dev_statuses,
+        pending_pair: pending,
+        last_error: s.last_error.clone(),
+    }
+}
+
+priv fn store_pending_attempt(mut s: WebDeckServer, move att: PendingPairAttempt) {
+    let aid = att.attempt_id.clone()
+    s.pending_attempts.insert(aid.clone(), move att)
+    s.attempt_order.push(aid)
+    while (s.attempt_order.len() > MAX_PENDING_PAIR_ATTEMPTS) {
+        let evict_idx = 0u64
+        for i in 0..s.attempt_order.len() {
+            let cid = s.attempt_order[i].clone()
+            let awaiting = if s.pending_attempts.get_view(cid) is .Some(prev) {
+                prev.state == "awaiting_confirmation"
+            } else {
+                false
+            }
+            if (!awaiting) {
+                evict_idx = i
+                break
+            }
+        }
+        let evict_id = s.attempt_order[evict_idx].clone()
+        let _ = s.pending_attempts.remove(evict_id)
+        let next_order: Vec<str> = []
+        for i in 0..s.attempt_order.len() {
+            if (i != evict_idx) {
+                next_order.push(s.attempt_order[i].clone())
+            }
+        }
+        s.attempt_order = next_order
+    }
+}
+
+priv fn build_pair_status_json(att: PendingPairAttempt) -> str {
+    let dev_id = if (att.state == "approved") { att.enrolled_device_id.clone() } else { "" }
+    let mac = pair_status_resp_mac(att.spake.kc_b, att.attempt_id, att.state, dev_id)
+    std.json.encode(PairStatusResp {
+        attempt_id: att.attempt_id.clone(),
+        status: att.state.clone(),
+        host_approved: att.host_approved,
+        client_confirmed: att.client_confirmed,
+        device_id: dev_id,
+        mac: base64_std_encode(mac),
+    })
+}
+
+/// Dispatch an HTTP request against all PoundControl web deck routes.
+pub fn WebDeckServer.dispatch_http(
+    mut s: WebDeckServer,
+    req: HttpRequest,
+    now_ms: u64,
+    now_iso: str,
+) -> HttpResponse needs { std.sys.Fs, std.sys.Random } {
+    if ((req.method == "GET" || req.method == "HEAD") && (req.path == "/" || req.path == "/index.html"
+        || req.path == "/styles.css" || req.path == "/crypto.js"
+        || req.path == "/app.js" || req.path == "/manifest.webmanifest"
+        || req.path == "/icon.png")) {
+        let resp = handle_static_asset(s, req.raw_target)
+        if (req.method == "HEAD") {
+            let body_len = resp.body.len()
+            resp.headers.push(HttpHeader { name: "Content-Length", value: "$body_len" })
+            resp.body = []
+        }
+        return resp
+    }
+
+    if ((req.method == "GET" || req.method == "HEAD") && req.path == "/api/pair/info") {
+        let resp = PairInfoResp {
+            host_id: s.cfg.host_id.clone(),
+            host_name: s.host_name.clone(),
+            host_public_key: s.cfg.host_public_key.clone(),
+            host_fingerprint: s.host_fp.clone(),
+            pairing_open: false,
+            window_id: "",
+            expires_at_ms: 0u64,
+        }
+        if s.pair_window is .Some(win) {
+            if (now_ms < win.expires_at_ms) {
+                resp.pairing_open = true
+                resp.window_id = win.id.clone()
+                resp.expires_at_ms = win.expires_at_ms
+            }
+        }
+        let hresp = http_json(200u16, "OK", std.json.encode(resp))
+        if (req.method == "HEAD") {
+            let body_len = hresp.body.len()
+            hresp.headers.push(HttpHeader { name: "Content-Length", value: "$body_len" })
+            hresp.body = []
+        }
+        return hresp
+    }
+
+    if (req.method == "POST" && req.path == "/api/pair/start") {
+        return handle_pair_start(mut s, req, now_ms)
+    }
+
+    if (req.method == "POST" && req.path == "/api/pair/verify") {
+        return handle_pair_verify(mut s, req, now_ms)
+    }
+
+    if (req.method == "POST" && req.path == "/api/pair/confirm") {
+        return handle_pair_confirm(mut s, req, now_ms, now_iso)
+    }
+
+    if (req.method == "GET" && req.path.starts_with("/api/pair/status/")) {
+        let attempt_id = req.path[17..req.path.len()].trim()
+        return handle_pair_status(mut s, req, attempt_id, now_ms)
+    }
+
+    if (req.method == "GET" && req.path.starts_with(ASSET_PREFIX)) {
+        let asset_id = req.path[ASSET_PREFIX.len()..req.path.len()].trim()
+        return handle_asset(s, req, asset_id)
+    }
+
+    if (req.method == "GET" && req.path == "/api/info") {
+        let st = s.status(now_ms, [])
+        // Never leak the active pairing PIN over unauthenticated /api/info.
+        st.pin = ""
+        return http_json(200u16, "OK", std.json.encode(st))
+    }
+
+    if (req.method == "GET" && req.path == "/api/devices") {
+        let st = s.status(now_ms, [])
+        return http_json(200u16, "OK", std.json.encode(st.devices))
+    }
+
+    if (req.method == "POST" && req.path == "/api/pair") {
+        if (!is_same_origin_request(req)) {
+            return http_text_error(403u16, "Forbidden", "forbidden origin")
+        }
+        let win = s.open_pairing_window(now_ms, DEFAULT_PAIRING_TTL_MS) catch {
+            AuthError { message } => return http_json(500u16, "Internal Server Error", json_err(message))
+        }
+        let m: Map<str, str> = Map.new()
+        m.insert("windowId", win.id)
+        m.insert("pin", win.pin)
+        return http_json(200u16, "OK", std.json.encode(m))
+    }
+
+    if (req.method == "GET" && req.path == "/api/snapshot") {
+        let sid = (req.query_param("sid") ?? (req.header("X-Session-Id") ?? "")).trim()
+        let mac = (req.query_param("mac") ?? (req.header("X-Session-Mac") ?? "")).trim()
+        let .Some(sess) = s.sessions.get_view(sid) else {
+            return http_json(401u16, "Unauthorized", json_err("unauthorized"))
+        }
+        let expected = compute_asset_mac(sess.asset_mac_key, sid, "snapshot")
+        if (!constant_time_equal(mac, expected)) {
+            return http_json(401u16, "Unauthorized", json_err("unauthorized"))
+        }
+        let signed = sign_snapshot_assets(s.last_snapshot, sid, sess.asset_mac_key)
+        return http_json(200u16, "OK", std.json.encode(signed))
+    }
+
+    if (req.path.starts_with("/api/pi/")) {
+        if (!s.pi_enabled) {
+            return http_json(503u16, "Service Unavailable", json_err("property inspector bridge unavailable"))
+        }
+        return http_json(404u16, "Not Found", json_err("unknown property inspector route"))
+    }
+
+    // Check traversal attempts on unknown paths.
+    if (req.path.contains("..") || req.path.contains("\\") || req.path.contains("\0")) {
+        return http_text_error(403u16, "Forbidden", "forbidden path")
+    }
+    let decoded = url_unescape(req.path, false)
+    if (decoded.contains("..") || decoded.contains("\\") || decoded.contains("\0")) {
+        return http_text_error(403u16, "Forbidden", "forbidden path")
+    }
+
+    http_text_error(404u16, "Not Found", "not found")
+}
+
+priv fn handle_static_asset(s: WebDeckServer, raw_target: str) -> HttpResponse needs { std.sys.Fs } {
+    let asset = s.static_store.load(raw_target) catch {
+        AssetError.ForbiddenPath { .. } => return http_text_error(403u16, "Forbidden", "forbidden path"),
+        AssetError.NotFound { .. } => return http_text_error(404u16, "Not Found", "not found"),
+        AssetError.IoFailed { detail } => return http_text_error(500u16, "Internal Server Error", detail),
+    }
+    let resp = http_response(200u16, "OK", asset.content_type, asset.is_html, move asset.body)
+    resp.headers.push(HttpHeader { name: "Cache-Control", value: asset.cache_control })
+    resp
+}
+
+priv fn handle_pair_start(
+    mut s: WebDeckServer,
+    req: HttpRequest,
+    now_ms: u64,
+) -> HttpResponse needs { std.sys.Random } {
+    if (!is_same_origin_request(req)) {
+        return http_text_error(403u16, "Forbidden", "forbidden origin")
+    }
+    if (!s.limiter.allow(req.remote_ip, now_ms)) {
+        return http_json(429u16, "Too Many Requests", json_err("Too many failed pairing attempts. Please wait 60 seconds and try again."))
+    }
+    if (req.body.len() > MAX_PAIR_BODY_BYTES) {
+        return http_json(400u16, "Bad Request", json_err("Payload too large"))
+    }
+    let body_str = std.text.from_utf8_slice(req.body.view_of()) catch {
+        std.Malformed { .. } => return http_json(400u16, "Bad Request", json_err("Invalid UTF-8 payload"))
+    }
+    let parsed = std.json.decode<PairStartReq>(body_str) catch {
+        std.json.Bad { .. } => return http_json(400u16, "Bad Request", json_err("Invalid JSON payload"))
+    }
+    let client_pub_vec = base64_std_decode(parsed.client_public_key) catch {
+        AuthError { .. } => return http_json(400u16, "Bad Request", json_err("Invalid client public key"))
+    }
+    let client_pub = slice_to_arr32(client_pub_vec.view_of()) catch {
+        AuthError { .. } => return http_json(400u16, "Bad Request", json_err("Invalid client public key"))
+    }
+    let p_a_vec = base64_std_decode(parsed.p_a) catch {
+        AuthError { .. } => return http_json(400u16, "Bad Request", json_err("Invalid SPAKE2 client share"))
+    }
+    if (p_a_vec.len() != 32u64) {
+        return http_json(400u16, "Bad Request", json_err("Invalid SPAKE2 client share"))
+    }
+
+    let .Some(win) = s.pair_window else {
+        return http_json(409u16, "Conflict", json_err("Pairing is closed on PoundControl desktop. Click Pair New Device first."))
+    }
+    if (now_ms >= win.expires_at_ms) {
+        s.close_pairing_window()
+        return http_json(409u16, "Conflict", json_err("Pairing is closed on PoundControl desktop. Click Pair New Device first."))
+    }
+    if (!constant_time_equal(parsed.window_id.trim(), win.id)) {
+        return http_json(409u16, "Conflict", json_err("Pairing window expired or rotated. Refresh and try again."))
+    }
+
+    let mat = spake2_server_compute(win.pin, win.id, client_pub, s.host_pub, p_a_vec.view_of()) catch {
+        AuthError { .. } => {
+            s.limiter.record_failure(req.remote_ip, now_ms)
+            return http_json(400u16, "Bad Request", json_err("Invalid SPAKE2 share"))
+        }
+    }
+    let attempt_id = generate_random_hex(16u64) catch {
+        AuthError { .. } => return http_json(500u16, "Internal Server Error", json_err("Failed to create pairing attempt"))
+    }
+    let p_b_b64 = base64_std_encode(mat.p_b)
+    let att = PendingPairAttempt {
+        attempt_id: attempt_id.clone(),
+        window_id: win.id.clone(),
+        remote_ip: req.remote_ip.clone(),
+        device_name: sanitize_device_name(parsed.device_name),
+        client_pub,
+        client_fingerprint: public_key_fingerprint(client_pub),
+        state: "started",
+        spake: mat,
+        host_approved: false,
+        client_confirmed: false,
+        enrolled_device_id: "",
+        expires_at_ms: win.expires_at_ms,
+    }
+    store_pending_attempt(mut s, move att)
+    http_json(200u16, "OK", std.json.encode(PairStartResp {
+        attempt_id,
+        p_b: p_b_b64,
+        expires_at_ms: win.expires_at_ms,
+    }))
+}
+
+priv fn handle_pair_verify(
+    mut s: WebDeckServer,
+    req: HttpRequest,
+    now_ms: u64,
+) -> HttpResponse {
+    if (!is_same_origin_request(req)) {
+        return http_text_error(403u16, "Forbidden", "forbidden origin")
+    }
+    if (!s.limiter.allow(req.remote_ip, now_ms)) {
+        return http_json(429u16, "Too Many Requests", json_err("Too many failed pairing attempts. Please wait 60 seconds and try again."))
+    }
+    let body_str = std.text.from_utf8_slice(req.body.view_of()) catch {
+        std.Malformed { .. } => return http_json(400u16, "Bad Request", json_err("Invalid UTF-8 payload"))
+    }
+    let parsed = std.json.decode<PairVerifyReq>(body_str) catch {
+        std.json.Bad { .. } => return http_json(400u16, "Bad Request", json_err("Invalid JSON payload"))
+    }
+    let c_a_bytes = base64_std_decode(parsed.c_a) catch {
+        AuthError { .. } => return http_json(400u16, "Bad Request", json_err("Invalid confirmation tag"))
+    }
+    let sig_bytes = base64_std_decode(parsed.client_sig) catch {
+        AuthError { .. } => return http_json(400u16, "Bad Request", json_err("Invalid client signature"))
+    }
+    if (sig_bytes.len() != 64u64) {
+        return http_json(400u16, "Bad Request", json_err("Invalid client signature"))
+    }
+
+    let attempt_id = parsed.attempt_id.trim()
+    let .Some(att) = s.pending_attempts.remove(attempt_id) else {
+        return http_json(409u16, "Conflict", json_err("Pairing attempt expired. Please try again."))
+    }
+    let win_ok = match s.pair_window {
+        .Some(win) => win.id == att.window_id && now_ms < att.expires_at_ms,
+        .None => false,
+    }
+    if (att.state != "started" || !win_ok) {
+        s.pending_attempts.insert(attempt_id.clone(), att)
+        return http_json(409u16, "Conflict", json_err("Pairing attempt expired. Please try again."))
+    }
+
+    let c_a_ok = constant_time_equal_bytes(c_a_bytes.view_of(), att.spake.c_a)
+    let client_payload = pair_client_sig_payload(att.spake.hash_tt)
+    let sig_ok = ed25519_verify(att.client_pub, client_payload.view_of(), sig_bytes.view_of())
+    if (!c_a_ok || !sig_ok) {
+        s.limiter.record_failure(req.remote_ip, now_ms)
+        return http_json(401u16, "Unauthorized", json_err("Invalid pairing PIN"))
+    }
+
+    att.state = "awaiting_confirmation"
+    let c_b_b64 = base64_std_encode(att.spake.c_b)
+    let host_payload = pair_host_sig_payload(att.spake.hash_tt)
+    let host_sig = ed25519_sign(s.host_seed, host_payload.view_of())
+    let sas = att.spake.sas.clone()
+    s.pending_attempts.insert(attempt_id.clone(), att)
+    s.limiter.clear(req.remote_ip)
+
+    http_json(200u16, "OK", std.json.encode(PairVerifyResp {
+        c_b: c_b_b64,
+        host_sig: base64_std_encode(host_sig),
+        sas,
+        status: "awaiting_confirmation",
+    }))
+}
+
+priv fn handle_pair_confirm(
+    mut s: WebDeckServer,
+    req: HttpRequest,
+    now_ms: u64,
+    now_iso: str,
+) -> HttpResponse needs { std.sys.Random } {
+    if (!is_same_origin_request(req)) {
+        return http_text_error(403u16, "Forbidden", "forbidden origin")
+    }
+    let body_str = std.text.from_utf8_slice(req.body.view_of()) catch {
+        std.Malformed { .. } => return http_json(400u16, "Bad Request", json_err("Invalid UTF-8 payload"))
+    }
+    let parsed = std.json.decode<PairConfirmReq>(body_str) catch {
+        std.json.Bad { .. } => return http_json(400u16, "Bad Request", json_err("Invalid JSON payload"))
+    }
+    let mac_bytes = base64_std_decode(parsed.mac) catch {
+        AuthError { .. } => return http_json(400u16, "Bad Request", json_err("Invalid MAC encoding"))
+    }
+    let attempt_id = parsed.attempt_id.trim()
+    let .Some(att) = s.pending_attempts.remove(attempt_id) else {
+        return http_json(404u16, "Not Found", json_err("Pairing attempt not found"))
+    }
+    let expected = pair_confirm_mac(att.spake.kc_a, attempt_id, parsed.confirm)
+    if (!constant_time_equal_bytes(mac_bytes.view_of(), expected)) {
+        s.pending_attempts.insert(attempt_id.clone(), att)
+        return http_json(401u16, "Unauthorized", json_err("Invalid pairing proof"))
+    }
+
+    if (now_ms < att.expires_at_ms && (att.state == "awaiting_confirmation" || att.state == "approved")) {
+        if (!parsed.confirm) {
+            att.state = "denied"
+            let body = build_pair_status_json(att)
+            s.pending_attempts.insert(attempt_id.clone(), att)
+            return http_json(200u16, "OK", body)
+        }
+        att.client_confirmed = true
+        if (att.host_approved && att.state != "approved") {
+            let _ = enroll_attempt(mut s, move att, now_iso) catch {
+                AuthError { .. } => return http_json(500u16, "Internal Server Error", json_err("Failed to persist paired device"))
+            }
+            if s.pending_attempts.get_view(attempt_id) is .Some(enrolled) {
+                return http_json(200u16, "OK", build_pair_status_json(enrolled))
+            }
+            return http_json(500u16, "Internal Server Error", json_err("Failed to read enrolled device"))
+        }
+    } else if (now_ms >= att.expires_at_ms && att.state == "awaiting_confirmation") {
+        att.state = "expired"
+    }
+
+    let resp_json = build_pair_status_json(att)
+    s.pending_attempts.insert(attempt_id.clone(), att)
+    http_json(200u16, "OK", resp_json)
+}
+
+priv fn handle_pair_status(
+    mut s: WebDeckServer,
+    req: HttpRequest,
+    attempt_id: str,
+    now_ms: u64,
+) -> HttpResponse {
+    let proof_b64 = (req.header("X-Pair-Proof") ?? "").trim()
+    let proof_bytes = base64_std_decode(proof_b64) catch {
+        AuthError { .. } => return http_json(401u16, "Unauthorized", json_err("Missing or invalid pairing proof"))
+    }
+    if (attempt_id.is_empty()) {
+        return http_json(401u16, "Unauthorized", json_err("Missing or invalid pairing proof"))
+    }
+    let .Some(att) = s.pending_attempts.remove(attempt_id) else {
+        return http_json(401u16, "Unauthorized", json_err("Unauthorized pairing status request"))
+    }
+    let expected = pair_status_req_mac(att.spake.kc_a, attempt_id)
+    if (!constant_time_equal_bytes(proof_bytes.view_of(), expected)) {
+        s.pending_attempts.insert(attempt_id.clone(), att)
+        return http_json(401u16, "Unauthorized", json_err("Unauthorized pairing status request"))
+    }
+    if (now_ms >= att.expires_at_ms && (att.state == "started" || att.state == "awaiting_confirmation")) {
+        att.state = "expired"
+    }
+    let body = build_pair_status_json(att)
+    s.pending_attempts.insert(attempt_id.clone(), att)
+    http_json(200u16, "OK", body)
+}
+
+priv fn handle_asset(
+    s: WebDeckServer,
+    req: HttpRequest,
+    asset_id: str,
+) -> HttpResponse needs { std.sys.Fs } {
+    if (asset_id.is_empty() || asset_id.contains("..") || asset_id.contains("/") || asset_id.contains("\\")) {
+        return http_text_error(404u16, "Not Found", "not found")
+    }
+    let sid = (req.query_param("sid") ?? "").trim()
+    let mac = (req.query_param("mac") ?? "").trim()
+    if (sid.is_empty() || mac.is_empty()) {
+        return http_text_error(401u16, "Unauthorized", "unauthorized")
+    }
+    let .Some(sess) = s.sessions.get_view(sid) else {
+        return http_text_error(401u16, "Unauthorized", "unauthorized")
+    }
+    let expected = compute_asset_mac(sess.asset_mac_key, sid, asset_id)
+    if (!constant_time_equal(mac, expected)) {
+        return http_text_error(401u16, "Unauthorized", "unauthorized")
+    }
+    let .Some(entry) = s.assets.get_view(asset_id) else {
+        return http_text_error(404u16, "Not Found", "not found")
+    }
+    let body = match entry.inline_bytes {
+        .Some(b) => b.clone(),
+        .None => std.sys.Fs.read(entry.file_path) catch {
+            std.sys.IoError { .. } => return http_text_error(404u16, "Not Found", "not found")
+        },
+    }
+    let resp = http_response(200u16, "OK", entry.content_type, false, move body)
+    resp.headers.push(HttpHeader { name: "Cache-Control", value: "private, max-age=300" })
+    if (entry.content_type == "image/svg+xml") {
+        resp.headers.push(HttpHeader { name: "Content-Security-Policy", value: SVG_CSP_HEADER })
+    }
+    resp
+}
+
+/// Start WS v2 mutual authentication by generating a fresh server nonce and `auth_hello` JSON.
+pub fn WebDeckServer.create_ws_auth_hello(
+    s: WebDeckServer,
+) -> (WSAuthHello, [u8; 32]) needs { std.sys.Random } fails { AuthError } {
+    let nonce_vec = generate_random_bytes(32u64)?
+    let server_nonce = slice_to_arr32(nonce_vec.view_of())?
+    let hello = WSAuthHello {
+        r#type: "auth_hello",
+        host_id: s.cfg.host_id.clone(),
+        host_name: s.host_name.clone(),
+        host_public_key: s.cfg.host_public_key.clone(),
+        server_nonce: base64_std_encode(server_nonce),
+    }
+    (hello, server_nonce)
+}
+
+/// Complete WS v2 mutual authentication after receiving client `auth_response` JSON.
+/// Registers the authenticated session and restores the device's independent viewport.
+pub fn WebDeckServer.complete_ws_auth(
+    mut s: WebDeckServer,
+    server_nonce: [u8; 32],
+    raw_response: str,
+    host_default_profile_id: str,
+    now_iso: str,
+) -> Result<(WSAuthOK, str), str> needs { std.sys.Random } {
+    let resp = std.json.decode<WSAuthResponse>(raw_response) catch {
+        _ => return .Err("invalid auth_response payload")
+    }
+    if (resp.r#type != "auth_response") {
+        return .Err("invalid auth_response payload")
+    }
+    let dev_id = resp.device_id.trim()
+    let .Some(dev) = s.lookup_device(dev_id) else {
+        return .Err("device is not paired or access was revoked")
+    }
+    let client_pub_vec = base64_std_decode(dev.public_key) catch {
+        _ => return .Err("stored device public key invalid")
+    }
+    let client_pub = slice_to_arr32(client_pub_vec.view_of()) catch {
+        _ => return .Err("stored device public key invalid")
+    }
+    let client_nonce = base64_std_decode(resp.client_nonce) catch {
+        _ => return .Err("invalid client nonce")
+    }
+    if (client_nonce.len() != 32u64) {
+        return .Err("invalid client nonce")
+    }
+    let client_eph_pub = base64_std_decode(resp.client_eph_pub) catch {
+        _ => return .Err("invalid client ephemeral key")
+    }
+    if (client_eph_pub.len() != 32u64) {
+        return .Err("invalid client ephemeral key")
+    }
+    let client_sig = base64_std_decode(resp.client_sig) catch {
+        _ => return .Err("invalid client signature")
+    }
+    if (client_sig.len() != 64u64) {
+        return .Err("invalid client signature")
+    }
+
+    let t1 = build_ws_transcript1(
+        s.cfg.host_id,
+        dev.id,
+        s.host_pub,
+        client_pub,
+        server_nonce,
+        client_nonce.view_of(),
+        client_eph_pub.view_of(),
+    )
+    if (!ed25519_verify(client_pub, t1.view_of(), client_sig.view_of())) {
+        return .Err("client mutual signature verification failed")
+    }
+
+    let server_eph = generate_x25519_keypair() catch {
+        AuthError { message } => return .Err(message)
+    }
+    let shared = compute_x25519_shared(server_eph.priv_key, client_eph_pub.view_of()) catch {
+        AuthError { message } => return .Err(message)
+    }
+    let t2 = build_ws_transcript2(t1.view_of(), server_eph.pub_key)
+    let host_sig = ed25519_sign(s.host_seed, t2.view_of())
+    let session_id = generate_random_hex(16u64) catch {
+        AuthError { message } => return .Err(message)
+    }
+    let keys = derive_ws_session_keys(shared, t2.view_of()) catch {
+        AuthError { message } => return .Err(message)
+    }
+
+    // Restore independent per-device viewport across reconnects and pin empty initial profile.
+    let restored_vp = s.restore_viewport_for_device(dev.id, host_default_profile_id)
+    let pin_initial = !restored_vp.follow_host && dev.profile_id.trim().is_empty() && !restored_vp.profile_id.is_empty()
+    for i in 0..s.cfg.devices.len() {
+        if (s.cfg.devices[i].id == dev.id) {
+            s.cfg.devices[i].last_seen = now_iso.clone()
+            if (pin_initial) {
+                s.cfg.devices[i].profile_id = restored_vp.profile_id.clone()
+            }
+            break
+        }
+    }
+
+    s.sessions.insert(session_id.clone(), WSSession {
+        session_id: session_id.clone(),
+        device_id: dev.id,
+        client_mac_key: keys.client_mac_key,
+        server_mac_key: keys.server_mac_key,
+        asset_mac_key: keys.asset_mac_key,
+        tx_seq: 0u64,
+        rx_seq: 0u64,
+        ephemeral: false,
+        viewport: restored_vp,
+    })
+
+    let ok_msg = WSAuthOK {
+        r#type: "auth_ok",
+        session_id: session_id.clone(),
+        server_eph_pub: base64_std_encode(server_eph.pub_key),
+        host_sig: base64_std_encode(host_sig),
+    }
+    .Ok((ok_msg, session_id))
+}
+
+/// Encode an authenticated server JSON payload into a signed `WSSignedFrame` JSON string.
+pub fn WebDeckServer.encode_signed_frame(mut s: WebDeckServer, session_id: str, payload: str) -> Result<str, str> {
+    let .Some(sess) = s.sessions.remove(session_id) else {
+        return .Err("session not found")
+    }
+    sess.tx_seq += 1u64
+    let seq = sess.tx_seq
+    let mac = compute_frame_mac(sess.server_mac_key, "s2c", seq, payload)
+    s.sessions.insert(session_id.clone(), sess)
+    .Ok(std.json.encode(WSSignedFrame {
+        seq,
+        payload: payload.clone(),
+        mac: base64_std_encode(mac),
+    }))
+}
+
+/// Verify and process an inbound signed client WebSocket frame (enforces monotonic seq & HMAC-SHA256).
+pub fn WebDeckServer.handle_signed_client_frame(
+    mut s: WebDeckServer,
+    session_id: str,
+    raw_frame: str,
+) -> CommandOutcome {
+    let frame = std.json.decode<WSSignedFrame>(raw_frame) catch {
+        std.json.Bad { .. } => return .Revoked("Invalid signed frame JSON.")
+    }
+    let mac_bytes = base64_std_decode(frame.mac) catch {
+        AuthError { .. } => return .Revoked("Invalid frame signature or replay detected.")
+    }
+    let .Some(sess) = s.sessions.remove(session_id) else {
+        return .Revoked("Device session no longer active.")
+    }
+    let expected = compute_frame_mac(sess.client_mac_key, "c2s", frame.seq, frame.payload)
+    if (frame.seq <= sess.rx_seq || !constant_time_equal_bytes(mac_bytes.view_of(), expected)) {
+        return .Revoked("Invalid frame signature or replay detected.")
+    }
+    sess.rx_seq = frame.seq
+
+    let cmd = decode_client_command(frame.payload) catch {
+        std.json.Bad { .. } => {
+            s.sessions.insert(session_id.clone(), sess)
+            return .Noop
+        }
+    }
+
+    if (cmd.r#type == "ping") {
+        s.sessions.insert(session_id.clone(), sess)
+        let pong = encode_server_message(ServerMessage {
+            r#type: "pong",
+            snapshot: .None,
+            message: "",
+        })
+        return .ReplyJson(pong)
+    }
+
+    if (cmd.r#type == "unpair") {
+        let dev_id = sess.device_id.clone()
+        let _ = s.revoke_device(dev_id)
+        return .Revoked("Device unpaired.")
+    }
+
+    if (cmd.r#type == "configureSession") {
+        sess.ephemeral = cmd.ephemeral
+        if (cmd.ephemeral) {
+            sess.viewport.follow_host = false
+            if (!cmd.profile_id.trim().is_empty()) {
+                sess.viewport.profile_id = cmd.profile_id.trim()
+                sess.viewport.page_index = 0
+                sess.viewport.folder_stack = []
+            }
+        }
+        s.sessions.insert(session_id.clone(), sess)
+        return .Noop
+    }
+
+    if (cmd.r#type == "switchProfile") {
+        let target = cmd.profile_id.trim()
+        if (!target.is_empty()) {
+            sess.viewport.profile_id = target
+            sess.viewport.follow_host = false
+            sess.viewport.page_index = 0
+            sess.viewport.folder_stack = []
+            if (!sess.ephemeral) {
+                let _ = s.save_device_viewport(sess.device_id, clone_device_viewport(sess.viewport))
+            }
+        }
+        s.sessions.insert(session_id.clone(), sess)
+        return .DispatchAction(cmd)
+    }
+
+    if (cmd.r#type == "setFollowHost") {
+        sess.viewport.follow_host = cmd.follow_host
+        if (cmd.follow_host) {
+            sess.viewport.page_index = 0
+            sess.viewport.folder_stack = []
+        }
+        s.sessions.insert(session_id.clone(), sess)
+        return .DispatchAction(cmd)
+    }
+
+    if (cmd.r#type == "closeFolder") {
+        s.sessions.insert(session_id.clone(), sess)
+        return .DispatchAction(cmd)
+    }
+
+    if (cmd.r#type == "dialRotate") {
+        let clamped = ClientCommand {
+            r#type: cmd.r#type,
+            row: cmd.row,
+            col: cmd.col,
+            dial: cmd.dial,
+            ticks: clamp_dial_ticks(cmd.ticks),
+            profile_id: cmd.profile_id,
+            follow_host: cmd.follow_host,
+            ephemeral: cmd.ephemeral,
+        }
+        s.sessions.insert(session_id.clone(), sess)
+        if (clamped.ticks == 0) {
+            return .Noop
+        }
+        return .DispatchAction(clamped)
+    }
+
+    s.sessions.insert(session_id.clone(), sess)
+    .DispatchAction(cmd)
+}
+
+/// Read an HTTP/1.1 request (headers + optional `Content-Length` body) from a TCP socket.
+pub fn read_http_request_from_fd(fd: std.os.Fd, remote_ip: str) -> Result<HttpRequest, str> needs { std.sys.Net } {
+    let buf = std.bytes.Bytes.with_capacity(4096u64)
+    while (buf.len() < MAX_HTTP_HEADER_BYTES) {
+        let got = std.sys.Net.recv_upto(fd, mut buf, 4096u64) catch {
+            e => return .Err("recv failed: $e")
+        }
+        if (got == 0u64) {
+            break
+        }
+        let view_str = std.text.from_utf8_slice(buf.view_of()) catch {
+            std.Malformed { .. } => return .Err("request headers are not valid UTF-8")
+        }
+        if (view_str.contains("\r\n\r\n")) {
+            let req = parse_http_request(buf.view_of(), remote_ip)?
+            let content_len = match req.header("Content-Length") {
+                .Some(cl) => std.num.parse_u64(cl.trim()) catch {
+                    std.Malformed { .. } => return .Err("invalid Content-Length"),
+                    std.Overflow { .. } => return .Err("Content-Length overflow"),
+                },
+                .None => 0u64,
+            }
+            if (content_len > MAX_PAIR_BODY_BYTES) {
+                return .Err("request body too large")
+            }
+            while (req.body.len() < content_len) {
+                let extra = std.bytes.Bytes.with_capacity(1024u64)
+                let rem = content_len - req.body.len()
+                let want = if (rem > 4096u64) { 4096u64 } else { rem }
+                let n = std.sys.Net.recv_upto(fd, mut extra, want) catch {
+                    e => return .Err("recv body failed: $e")
+                }
+                if (n == 0u64) {
+                    break
+                }
+                let ev = extra.view_of()
+                for i in 0..ev.len() {
+                    req.body.push(ev[i])
+                }
+            }
+            return .Ok(req)
+        }
+    }
+    .Err("incomplete HTTP request")
+}
+
+/// Look up `(device_id, asset_mac_key)` for an active authenticated WebSocket session.
+pub fn WebDeckServer.session_info(s: WebDeckServer, sid: str) -> Option<(str, [u8; 32])> {
+    match s.sessions.get_view(sid) {
+        .Some(sess) => .Some((sess.device_id.clone(), sess.asset_mac_key)),
+        .None => .None,
+    }
+}
+
+/// Re-exported RFC 6455 opcodes so consumers don't need a direct `http` dependency.
+pub const WS_OP_TEXT: u8 = 1u8
+pub const WS_OP_CLOSE: u8 = 8u8
+pub const WS_OP_PING: u8 = 9u8
+pub const WS_OP_PONG: u8 = 10u8
+
+/// Owned decoded RFC 6455 frame returned by `try_pop_ws_frame`.
+@derive(std.Eq)
+pub struct PoppedWsFrame {
+    pub opcode: u8,
+    pub payload: Vec<u8>,
+}
+
+/// Helper to encode an unmasked RFC 6455 TEXT frame from server to client.
+pub fn ws_encode_server_text_frame(text: str) -> Vec<u8> {
+    let payload = std.bytes.of_str(text)
+    let fr = http.ws_encode_frame(true, http.WS_OPCODE_TEXT, payload.view_of(), .None)
+    std.bytes.Bytes.into_vec(move fr)
+}
+
+/// Helper to encode an unmasked RFC 6455 CLOSE frame from server to client.
+pub fn ws_encode_server_close_frame() -> Vec<u8> {
+    let fr = http.ws_encode_frame(true, http.WS_OPCODE_CLOSE, [], .None)
+    std.bytes.Bytes.into_vec(move fr)
+}
+
+/// Helper to encode an unmasked RFC 6455 PONG frame from server to client.
+pub fn ws_encode_server_pong_frame(payload: [u8]) -> Vec<u8> {
+    let fr = http.ws_encode_frame(true, http.WS_OPCODE_PONG, payload, .None)
+    std.bytes.Bytes.into_vec(move fr)
+}
+
+/// Helper to send an unmasked RFC 6455 CLOSE frame from server to client.
+pub fn ws_send_server_close(fd: std.os.Fd) needs { std.sys.Net } fails { std.sys.IoError } {
+    let frame = ws_encode_server_close_frame()
+    std.sys.Net.send(fd, frame.view_of())?
+}
+
+/// Helper to send an unmasked RFC 6455 PONG frame from server to client.
+pub fn ws_send_server_pong(fd: std.os.Fd, payload: [u8]) needs { std.sys.Net } fails { std.sys.IoError } {
+    let frame = ws_encode_server_pong_frame(payload)
+    std.sys.Net.send(fd, frame.view_of())?
+}
+
+/// Non-blocking incremental HTTP/1.1 request parser.
+/// Returns `.None` when more bytes are needed, `.Some(.Ok(req))` once a full request
+/// (headers + `Content-Length` body) is buffered (consuming those bytes from `rx`), or
+/// `.Some(.Err(msg))` when malformed or exceeding size limits.
+pub fn try_parse_http_request_buf(
+    mut rx: std.bytes.Bytes,
+    remote_ip: str,
+) -> Option<Result<HttpRequest, str>> {
+    if (rx.len() == 0u64) {
+        return .None
+    }
+    let view = rx.view_of()
+    let hdr_end: Option<u64> = .None
+    let scan_limit = if (view.len() > MAX_HTTP_HEADER_BYTES) { MAX_HTTP_HEADER_BYTES } else { view.len() }
+    if (scan_limit >= 4u64) {
+        for i in 0..(scan_limit - 3u64) {
+            if (view[i] == 13u8 && view[i + 1u64] == 10u8 && view[i + 2u64] == 13u8 && view[i + 3u64] == 10u8) {
+                hdr_end = .Some(i + 4u64)
+                break
+            }
+        }
+    }
+    let .Some(body_start) = hdr_end else {
+        if (rx.len() >= MAX_HTTP_HEADER_BYTES) {
+            return .Some(.Err("HTTP headers too large"))
+        }
+        return .None
+    }
+    let hdr_req = match parse_http_request(view[0..body_start], remote_ip) {
+        .Ok(r) => r,
+        .Err(e) => return .Some(.Err(e)),
+    }
+    let content_len = match hdr_req.header("Content-Length") {
+        .Some(cl) => std.num.parse_u64(cl.trim()) catch {
+            std.Malformed { .. } => return .Some(.Err("invalid Content-Length")),
+            std.Overflow { .. } => return .Some(.Err("Content-Length overflow")),
+        },
+        .None => 0u64,
+    }
+    if (content_len > MAX_PAIR_BODY_BYTES) {
+        return .Some(.Err("request body too large"))
+    }
+    let total_need = body_start + content_len
+    if (view.len() < total_need) {
+        return .None
+    }
+    let req = if (content_len == 0u64) {
+        hdr_req
+    } else {
+        match parse_http_request(view[0..total_need], remote_ip) {
+            .Ok(r) => r,
+            .Err(e) => return .Some(.Err(e)),
+        }
+    }
+    let tail = std.bytes.Bytes.with_capacity(view.len() - total_need)
+    for i in total_need..view.len() {
+        tail.push_byte(view[i])
+    }
+    rx = tail
+    .Some(.Ok(req))
+}
+
+/// Non-blocking incremental RFC 6455 WebSocket frame decoder.
+/// Returns `.None` on incomplete data, `.Some(.Ok(frame))` (consuming its bytes), or `.Some(.Err(msg))`.
+pub fn try_pop_ws_frame(mut rx: std.bytes.Bytes) -> Option<Result<PoppedWsFrame, str>> {
+    if (rx.len() == 0u64) {
+        return .None
+    }
+    match http.ws_decode_frame(rx.view_of(), MAX_WS_PAYLOAD_BYTES) {
+        .Frame { frame, consumed } => {
+            let rv = rx.view_of()
+            let tail = std.bytes.Bytes.with_capacity(rv.len() - consumed)
+            for i in consumed..rv.len() {
+                tail.push_byte(rv[i])
+            }
+            rx = tail
+            .Some(.Ok(PoppedWsFrame {
+                opcode: frame.opcode,
+                payload: frame.payload,
+            }))
+        },
+        .TooLarge { len, max } => .Some(.Err("WS frame too large: $len > $max")),
+        .Malformed => .Some(.Err("malformed WS frame")),
+        .Incomplete => .None,
+    }
+}
+
+/// Bind a TCP listener on `127.0.0.1` (`Localhost`) or `0.0.0.0` (`Lan`).
+pub fn WebDeckServer.bind_listener(
+    mut s: WebDeckServer,
+    port_override: Option<u16>,
+) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    let bind_ip = if (s.cfg.bind_mode == .Localhost) { "127.0.0.1" } else { "0.0.0.0" }
+    let port: u16 = match port_override {
+        .Some(p) => p,
+        .None => s.cfg.port.to_u16(),
+    }
+    let addr = std.sys.SocketAddr.parse_ip(bind_ip, port) catch {
+        std.Malformed { .. } => std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }, port },
+    }
+    let fd = std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true, backlog: 32 })?
+    let local_port = try {
+        std.sys.Net.local_port(fd)?
+    } catch {
+        err => {
+            std.sys.Net.close_quiet(move fd)
+            fail err
+        }
+    }
+    s.running = true
+    s.bound_port = local_port.to_i64()
+    s.listen_addr = "$bind_ip:$local_port"
+    s.last_error = ""
+    fd
+}
+
+/// Mark server stopped (caller closes listener `Fd`).
+pub fn WebDeckServer.mark_stopped(mut s: WebDeckServer) {
+    s.running = false
+    s.listen_addr = ""
+    s.bound_port = 0
+    s.close_pairing_window()
+    s.sessions = Map.new()
+}
+
+/// Helper to send one unmasked RFC 6455 text frame from server to client.
+pub fn ws_send_server_text(fd: std.os.Fd, text: str) needs { std.sys.Net } fails { std.sys.IoError } {
+    let payload = std.bytes.of_str(text)
+    let frame = http.ws_encode_frame(true, http.WS_OPCODE_TEXT, payload.view_of(), .None)
+    std.sys.Net.send(fd, frame.view_of())?
+}
+
+/// Helper to read one RFC 6455 frame from client socket into `rx`.
+pub fn ws_recv_next_frame(fd: std.os.Fd, mut rx: std.bytes.Bytes) -> Result<http.WsFrame, str> needs { std.sys.Net } {
+    loop {
+        if (rx.len() > 0u64) {
+            match http.ws_decode_frame(rx.view_of(), MAX_WS_PAYLOAD_BYTES) {
+                .Frame { frame, consumed } => {
+                    let tail = std.bytes.Bytes.with_capacity(rx.len() - consumed)
+                    let rv = rx.view_of()
+                    for i in consumed..rv.len() {
+                        tail.push_byte(rv[i])
+                    }
+                    rx = tail
+                    return .Ok(frame)
+                },
+                .TooLarge { len, max } => return .Err("WS frame too large: $len > $max"),
+                .Malformed => return .Err("malformed WS frame"),
+                .Incomplete => (),
+            }
+        }
+        let got = std.sys.Net.recv_upto(fd, mut rx, 4096u64) catch {
+            e => return .Err("WS recv failed: $e")
+        }
+        if (got == 0u64) {
+            return .Err("WS connection closed")
+        }
+    }
+}
+
+/// Accept and handle a single HTTP or WebSocket connection on `listener`.
+/// Returns `true` if handled cleanly, or `Err` on accept/write failure.
+pub fn WebDeckServer.accept_and_serve_one(
+    mut s: WebDeckServer,
+    listener: std.os.Fd,
+    now_ms: u64,
+    now_iso: str,
+) -> Result<bool, str> needs { std.sys.Net, std.sys.Fs, std.sys.Random } {
+    let conn = std.sys.Net.accept(listener) catch {
+        e => return .Err("accept failed: $e")
+    }
+    let req = match read_http_request_from_fd(conn, "127.0.0.1") {
+        .Ok(r) => r,
+        .Err(e) => {
+            std.sys.Net.close_quiet(move conn)
+            return .Err(e)
+        },
+    }
+
+    if (req.path == "/ws") {
+        let upg = match build_ws_upgrade_response(req) {
+            .Ok(r) => r,
+            .Err(msg) => {
+                let err_resp = http_text_error(403u16, "Forbidden", msg)
+                let sent_ok = try {
+                    std.sys.Net.send(conn, encode_http_response(err_resp).view_of())?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false
+                }
+                std.sys.Net.close_quiet(move conn)
+                return .Ok(sent_ok && false)
+            },
+        }
+        let upg_sent = try {
+            std.sys.Net.send(conn, encode_ws_upgrade_response(upg).view_of())?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        if (!upg_sent) {
+            std.sys.Net.close_quiet(move conn)
+            return .Err("failed to write WebSocket upgrade response")
+        }
+
+        let (hello, server_nonce) = s.create_ws_auth_hello() catch {
+            AuthError { message } => {
+                std.sys.Net.close_quiet(move conn)
+                return .Err(message)
+            }
+        }
+        let hello_sent = try {
+            ws_send_server_text(conn, std.json.encode(hello))?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        if (!hello_sent) {
+            std.sys.Net.close_quiet(move conn)
+            return .Err("failed to send auth_hello")
+        }
+
+        let rx = std.bytes.Bytes.with_capacity(4096u64)
+        let auth_frame = match ws_recv_next_frame(conn, mut rx) {
+            .Ok(f) => f,
+            .Err(_) => {
+                std.sys.Net.close_quiet(move conn)
+                return .Ok(false)
+            },
+        }
+        let auth_text = std.text.from_utf8(auth_frame.payload) catch {
+            std.Malformed { .. } => {
+                std.sys.Net.close_quiet(move conn)
+                return .Err("invalid UTF-8 in auth_response frame")
+            }
+        }
+        let (ok_msg, sid) = match s.complete_ws_auth(server_nonce, auth_text, "", now_iso) {
+            .Ok(pair) => pair,
+            .Err(msg) => {
+                let err_json = encode_server_message(ServerMessage {
+                    r#type: "auth_error",
+                    snapshot: .None,
+                    message: msg.clone(),
+                })
+                let sent_err = try {
+                    ws_send_server_text(conn, err_json)?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false
+                }
+                std.sys.Net.close_quiet(move conn)
+                return if (sent_err) { .Err(msg) } else { .Err("auth failed and send failed: $msg") }
+            },
+        }
+        let ok_sent = try {
+            ws_send_server_text(conn, std.json.encode(ok_msg))?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        if (!ok_sent) {
+            let _ = s.sessions.remove(sid)
+            std.sys.Net.close_quiet(move conn)
+            return .Err("failed to send auth_ok")
+        }
+
+        // Send initial signed snapshot immediately after auth_ok.
+        let active = true
+        if s.sessions.get_view(sid) is .Some(sess) {
+            let signed_snap = sign_snapshot_assets(s.last_snapshot, sid, sess.asset_mac_key)
+            let snap_msg = encode_server_message(ServerMessage {
+                r#type: "snapshot",
+                snapshot: .Some(signed_snap),
+                message: "",
+            })
+            if s.encode_signed_frame(sid, snap_msg) is .Ok(frame_json) {
+                active = try {
+                    ws_send_server_text(conn, frame_json)?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false
+                }
+            }
+        }
+
+        // Serve signed client frames until close or error.
+        while (active) {
+            let frame = match ws_recv_next_frame(conn, mut rx) {
+                .Ok(f) => f,
+                .Err(_) => {
+                    active = false
+                    break
+                },
+            }
+            if (frame.opcode == http.WS_OPCODE_CLOSE) {
+                let close_ok = try {
+                    std.sys.Net.send(conn, http.ws_encode_frame(true, http.WS_OPCODE_CLOSE, [], .None).view_of())?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false
+                }
+                active = close_ok && false
+            } else if (frame.opcode == http.WS_OPCODE_PING) {
+                active = try {
+                    std.sys.Net.send(conn, http.ws_encode_frame(true, http.WS_OPCODE_PONG, frame.payload.view_of(), .None).view_of())?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false
+                }
+            } else if (frame.opcode == http.WS_OPCODE_TEXT) {
+                let payload_text = std.text.from_utf8(frame.payload) catch {
+                    std.Malformed { .. } => break
+                }
+                match s.handle_signed_client_frame(sid, payload_text) {
+                    .ReplyJson(reply) => {
+                        if s.encode_signed_frame(sid, reply) is .Ok(frame_json) {
+                            active = try {
+                                ws_send_server_text(conn, frame_json)?
+                                true
+                            } catch {
+                                std.sys.IoError { .. } => false
+                            }
+                        }
+                    },
+                    .Revoked(reason) => {
+                        let rev = encode_server_message(ServerMessage {
+                            r#type: "auth_revoked",
+                            snapshot: .None,
+                            message: reason,
+                        })
+                        let sent_rev = try {
+                            ws_send_server_text(conn, rev)?
+                            true
+                        } catch {
+                            std.sys.IoError { .. } => false
+                        }
+                        active = sent_rev && false
+                    },
+                    .Error(msg) => {
+                        let em = encode_server_message(ServerMessage {
+                            r#type: "error",
+                            snapshot: .None,
+                            message: msg,
+                        })
+                        if s.encode_signed_frame(sid, em) is .Ok(frame_json) {
+                            active = try {
+                                ws_send_server_text(conn, frame_json)?
+                                true
+                            } catch {
+                                std.sys.IoError { .. } => false
+                            }
+                        }
+                    },
+                    _ => (),
+                }
+            }
+        }
+        let _ = s.sessions.remove(sid)
+        std.sys.Net.close_quiet(move conn)
+        return .Ok(true)
+    }
+
+    let resp = s.dispatch_http(req, now_ms, now_iso)
+    let sent = try {
+        std.sys.Net.send(conn, encode_http_response(resp).view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    std.sys.Net.close_quiet(move conn)
+    if (!sent) {
+        return .Err("failed to send HTTP response")
+    }
+    .Ok(true)
+}

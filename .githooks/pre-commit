@@ -3,26 +3,46 @@ set -euo pipefail
 
 # PoundControl Git Pre-Commit Hook
 # Enforces:
-#   1. go fix -diff ./... (0 diff)
-#   2. golangci-lint-v2 run ./... (0 issues)
-#   3. go test -count=1 -v ./... (all tests pass)
+#   1. Go installer lint (go fix -diff, go vet, golangci-lint-v2) + Blood lint
+#   2. Go installer tests (-race) + Blood check & tests
 
 ROOT_DIR="$(git rev-parse --show-toplevel)"
 cd "$ROOT_DIR"
+
+STAGED_FILES="$(git diff --cached --name-only --diff-filter=ACMRD)"
+if [ -z "$STAGED_FILES" ]; then
+    exit 0
+fi
+
+NEEDS_GATE=false
+while IFS= read -r file; do
+    [ -z "$file" ] && continue
+    case "$file" in
+        *.go|go.mod|go.sum|.golangci.yml|build.sh|build.ps1|FyneApp.toml|assets/*|cmd/*|internal/*|blood/*)
+            NEEDS_GATE=true
+            break
+            ;;
+    esac
+done <<< "$STAGED_FILES"
+
+if [ "$NEEDS_GATE" = "false" ]; then
+    echo "==> [pre-commit] No Blood/Go/build files staged; skipping quality gate."
+    exit 0
+fi
 
 echo "==> [pre-commit] Running PoundControl Quality Gate..."
 
 if [[ "${OSTYPE:-}" == msys* || "${OSTYPE:-}" == cygwin* ]]; then
     if command -v wsl.exe &>/dev/null; then
         WSL_PATH="$(wsl.exe wslpath -a "$ROOT_DIR" | tr -d '\r')"
-        wsl.exe -e bash -lc "cd '$WSL_PATH' && ./build.sh lint && ./build.sh test"
+        wsl.exe -e bash -lc "cd '$WSL_PATH' && bash ./build.sh lint && bash ./build.sh test"
     else
         powershell.exe -NoProfile -ExecutionPolicy Bypass -File build.ps1 -Target lint
         powershell.exe -NoProfile -ExecutionPolicy Bypass -File build.ps1 -Target test
     fi
 else
-    ./build.sh lint
-    ./build.sh test
+    bash ./build.sh lint
+    bash ./build.sh test
 fi
 
 echo "✓ [pre-commit] All quality gate checks passed!"

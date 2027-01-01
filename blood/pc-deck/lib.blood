@@ -1,0 +1,8 @@
+namespace pc_deck
+
+// PoundControl core deck model, grid coordinates, profiles, pages, folders,
+// and atomic JSON persistence (std.json + std.sys.Fs).
+
+pub fn version() -> str {
+    "0.3.0"
+}

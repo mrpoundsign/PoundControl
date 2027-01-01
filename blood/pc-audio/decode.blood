@@ -1,0 +1,585 @@
+namespace pc_audio
+
+// Audio decoders for PoundControl soundboard clips:
+//   - WAV (pure Blood): RIFF/WAVE PCM 8/16/24/32, IEEE float 32/64, WAVE_FORMAT_EXTENSIBLE (0xFFFE)
+//   - FLAC (pure Blood): via locked `flac` dependency (4-32 bit signed LE PCM, 1-8 channels)
+//   - OGG Opus (pure Blood RFC 3533/7845 demux + dynamic libopus.so.0 / opus.dll when installed)
+//   - MP4/AAC & MP3: Windows Media Foundation IMFSourceReader (pc_mf_reader_*).
+//     On Linux/non-Windows, MP3/MP4/AAC and Ogg Vorbis return an honest Unsupported error.
+
+pub struct DecodeSupport {
+    pub wav: bool
+    pub flac: bool
+    pub ogg_opus_demux: bool
+    pub ogg_opus_decode: bool
+    pub mp3_native: bool
+    pub mp4_aac_native: bool
+    pub ogg_vorbis: bool
+}
+
+pub fn query_decode_support() -> DecodeSupport needs { AudioCodecSys } {
+    let mf = AudioCodecSys.mf_available() != 0
+    let opus = AudioCodecSys.opus_available() != 0
+    DecodeSupport {
+        wav: true
+        flac: true
+        ogg_opus_demux: true
+        ogg_opus_decode: opus
+        mp3_native: mf
+        mp4_aac_native: mf
+        ogg_vorbis: false
+    }
+}
+
+// =========================================================================
+// Pure-Blood WAV decoder
+// =========================================================================
+
+@derive(Eq, Show)
+pub struct WavHeader {
+    pub audio_format: u16
+    pub channels: u16
+    pub sample_rate: u32
+    pub bits_per_sample: u16
+    pub data_offset: u64
+    pub data_size: u64
+}
+
+fn u16_le(buf: [u8], off: u64) -> u16 {
+    if (off + 2 > buf.len()) { return 0u16 }
+    buf[off].to_u16() | (buf[off + 1].to_u16() << 8)
+}
+
+fn u32_le(buf: [u8], off: u64) -> u32 {
+    if (off + 4 > buf.len()) { return 0u32 }
+    buf[off].to_u32() |
+        (buf[off + 1].to_u32() << 8) |
+        (buf[off + 2].to_u32() << 16) |
+        (buf[off + 3].to_u32() << 24)
+}
+
+fn u64_le(buf: [u8], off: u64) -> u64 {
+    if (off + 8 > buf.len()) { return 0u64 }
+    u32_le(buf, off).to_u64() | (u32_le(buf, off + 4).to_u64() << 32)
+}
+
+fn i16_le(buf: [u8], off: u64) -> i32 {
+    let u = u16_le(buf, off).to_i32()
+    if (u >= 32768) { u - 65536 } else { u }
+}
+
+fn i24_le(buf: [u8], off: u64) -> i32 {
+    if (off + 3 > buf.len()) { return 0 }
+    let u = buf[off].to_i32() |
+        (buf[off + 1].to_i32() << 8) |
+        (buf[off + 2].to_i32() << 16)
+    if (u >= 8388608) { u - 16777216 } else { u }
+}
+
+fn i32_le(buf: [u8], off: u64) -> i32 {
+    u32_le(buf, off).to_i32()
+}
+
+fn tag4_eq(buf: [u8], off: u64, a: u8, b: u8, c: u8, d: u8) -> bool {
+    off + 4 <= buf.len() &&
+        buf[off] == a && buf[off + 1] == b && buf[off + 2] == c && buf[off + 3] == d
+}
+
+fn is_extensible_subformat(buf: [u8], off: u64, code: u8) -> bool {
+    if (off + 16 > buf.len()) { return false }
+    if (buf[off] != code || buf[off + 1] != 0 || buf[off + 2] != 0 || buf[off + 3] != 0) {
+        return false
+    }
+    let tail: [u8; 12] = [0x00u8, 0x00u8, 0x10u8, 0x00u8, 0x80u8, 0x00u8, 0x00u8, 0xAAu8, 0x00u8, 0x38u8, 0x9Bu8, 0x71u8]
+    for i in 0..12 {
+        if (buf[off + 4 + i] != tail[i]) { return false }
+    }
+    true
+}
+
+pub fn parse_wav_header(data: [u8]) -> WavHeader fails { AudioError } {
+    if (data.len() < 12 || !tag4_eq(data, 0, 'R', 'I', 'F', 'F') || !tag4_eq(data, 8, 'W', 'A', 'V', 'E')) {
+        fail AudioError { message: "invalid WAV file: missing RIFF/WAVE header" }
+    }
+    let got_fmt = false
+    let audio_format: u16 = 0u16
+    let channels: u16 = 0u16
+    let sample_rate: u32 = 0u32
+    let bits: u16 = 0u16
+    let pos: u64 = 12
+
+    while (pos + 8 <= data.len()) {
+        let chunk_size = u32_le(data, pos + 4).to_u64()
+        let payload_start = pos + 8
+        if (payload_start + chunk_size > data.len()) {
+            fail AudioError { message: "invalid WAV chunk size ${chunk_size}" }
+        }
+        if (tag4_eq(data, pos, 'f', 'm', 't', ' ')) {
+            if (chunk_size < 16) {
+                fail AudioError { message: "truncated WAV fmt chunk" }
+            }
+            audio_format = u16_le(data, payload_start)
+            channels = u16_le(data, payload_start + 2)
+            sample_rate = u32_le(data, payload_start + 4)
+            bits = u16_le(data, payload_start + 14)
+            if (audio_format == 0xFFFEu16) {
+                if (chunk_size < 40) {
+                    fail AudioError { message: "invalid WAV extensible fmt chunk" }
+                }
+                if (is_extensible_subformat(data, payload_start + 24, 1u8)) {
+                    audio_format = 1u16
+                } else if (is_extensible_subformat(data, payload_start + 24, 3u8)) {
+                    audio_format = 3u16
+                } else {
+                    fail AudioError { message: "unsupported WAV extensible subformat" }
+                }
+            }
+            if (channels < 1u16 || channels > 16u16) {
+                fail AudioError { message: "unsupported WAV channel count ${channels}" }
+            }
+            if (sample_rate < 1000u32 || sample_rate > 384000u32) {
+                fail AudioError { message: "unsupported WAV sample rate ${sample_rate}" }
+            }
+            let ok_fmt = (audio_format == 1u16 && (bits == 8u16 || bits == 16u16 || bits == 24u16 || bits == 32u16)) ||
+                (audio_format == 3u16 && (bits == 32u16 || bits == 64u16))
+            if (!ok_fmt) {
+                fail AudioError { message: "unsupported WAV format=${audio_format} bits=${bits}" }
+            }
+            got_fmt = true
+        } else if (tag4_eq(data, pos, 'd', 'a', 't', 'a')) {
+            if (!got_fmt) {
+                fail AudioError { message: "WAV data chunk before fmt chunk" }
+            }
+            if (chunk_size == 0) {
+                fail AudioError { message: "WAV data chunk is empty" }
+            }
+            return WavHeader {
+                audio_format: audio_format
+                channels: channels
+                sample_rate: sample_rate
+                bits_per_sample: bits
+                data_offset: payload_start
+                data_size: chunk_size
+            }
+        }
+        let step = chunk_size + (chunk_size & 1)
+        if (payload_start + step <= pos) {
+            break
+        }
+        pos = payload_start + step
+    }
+    fail AudioError { message: "invalid WAV file: missing fmt or data chunk" }
+}
+
+fn decode_wav_sample(data: [u8], off: u64, audio_format: u16, bits: u16) -> f32 {
+    if (audio_format == 3u16) {
+        if (bits == 32u16) {
+            let v = std.f32.from_bits(u32_le(data, off))
+            if (v != v) { return 0.0f32 }
+            return v
+        }
+        let dv = std.f64.from_bits(u64_le(data, off))
+        if (dv != dv) { return 0.0f32 }
+        return dv.to_f32()
+    }
+    if (bits == 8u16) {
+        return (data[off].to_f32() - 128.0f32) / 128.0f32
+    }
+    if (bits == 16u16) {
+        return i16_le(data, off).to_f32() / 32768.0f32
+    }
+    if (bits == 24u16) {
+        return i24_le(data, off).to_f32() / 8388608.0f32
+    }
+    (i32_le(data, off).to_f64() / 2147483648.0).to_f32()
+}
+
+pub fn decode_wav(data: [u8]) -> Clip fails { AudioError } {
+    let hdr = parse_wav_header(data)?
+    let ch = hdr.channels.to_u64()
+    let bps = (hdr.bits_per_sample / 8u16).to_u64()
+    let frame_stride = ch * bps
+    let frames = hdr.data_size / frame_stride
+    if (frames == 0) {
+        fail AudioError { message: "WAV data contains no complete frames" }
+    }
+    let total = frames * ch
+    let samples: Vec<f32> = Vec.with_capacity(total)
+    for i in 0..total {
+        samples.push(decode_wav_sample(data, hdr.data_offset + i * bps, hdr.audio_format, hdr.bits_per_sample))
+    }
+    build_normalized_clip(samples.view_of(), ch, hdr.sample_rate.to_i32())?
+}
+
+// =========================================================================
+// Pure-Blood FLAC decoder (via locked `flac` package)
+// =========================================================================
+
+fn decode_flac_sample_le(pcm: [u8], off: u64, byte_width: u64, bits_per_sample: u8) -> f32 {
+    let scale = std.f64.exp2((bits_per_sample.to_i32() - 1).to_f64())
+    if (byte_width == 1) {
+        let u = pcm[off].to_i32()
+        let s = if (u >= 128) { u - 256 } else { u }
+        return (s.to_f64() / scale).to_f32()
+    }
+    if (byte_width == 2) {
+        let s = i16_le(pcm, off)
+        return (s.to_f64() / scale).to_f32()
+    }
+    if (byte_width == 3) {
+        let s = i24_le(pcm, off)
+        return (s.to_f64() / scale).to_f32()
+    }
+    let s = i32_le(pcm, off)
+    (s.to_f64() / scale).to_f32()
+}
+
+pub fn decode_flac(data: [u8]) -> Clip fails { AudioError } {
+    // Allow generous PCM ceiling bounded by MAX_DECODED_FRAMES * 8ch * 4B
+    let max_pcm_bytes: u64 = 128 * 1024 * 1024
+    let audio = flac.decode(data, max_pcm_bytes) catch {
+        err => fail AudioError { message: "decode FLAC failed: ${err}" }
+    }
+    let ch = audio.format.channels.to_u64()
+    let sr = audio.format.sample_rate.to_i32()
+    let bps_bits = audio.format.bits_per_sample
+    let byte_width = (bps_bits.to_u64() + 7) / 8
+    if (ch == 0 || sr <= 0 || byte_width == 0 || byte_width > 4) {
+        fail AudioError { message: "unsupported FLAC format: ch=${ch} sr=${sr} bits=${bps_bits}" }
+    }
+    let pcm = audio.pcm_le.view_of()
+    let total_samples = pcm.len() / byte_width
+    if (total_samples < ch) {
+        fail AudioError { message: "FLAC stream contains no samples" }
+    }
+    let samples: Vec<f32> = Vec.with_capacity(total_samples)
+    for i in 0..total_samples {
+        samples.push(decode_flac_sample_le(pcm, i * byte_width, byte_width, bps_bits))
+    }
+    build_normalized_clip(samples.view_of(), ch, sr)?
+}
+
+// =========================================================================
+// Pure-Blood RFC 3533 / RFC 7845 Ogg Opus demuxer + optional libopus decode
+// =========================================================================
+
+pub struct OggOpusStream {
+    pub channels: i32
+    pub pre_skip: i32
+    pub input_sample_rate: u32
+    pub serial: u32
+    pub packets: Vec<Vec<u8>>
+}
+
+fn ogg_starts_with(buf: [u8], magic: str) -> bool {
+    if (buf.len() < magic.len()) { return false }
+    for i in 0..magic.len() {
+        if (buf[i] != magic.byte(i)) { return false }
+    }
+    true
+}
+
+pub fn demux_ogg_opus(data: [u8]) -> OggOpusStream fails { AudioError } {
+    if (data.len() < 27 || !ogg_starts_with(data, "OggS")) {
+        fail AudioError { message: "invalid OggS header" }
+    }
+    let channels: i32 = 2
+    let pre_skip: i32 = 0
+    let input_sr: u32 = 48000u32
+    let serial: u32 = 0u32
+    let packets: Vec<Vec<u8>> = []
+    let pending: Vec<u8> = []
+    let pos: u64 = 0
+
+    while (pos + 27 <= data.len()) {
+        if (!ogg_starts_with(data[pos..data.len()], "OggS")) {
+            break
+        }
+        let header_type = data[pos + 5]
+        let is_continued = (header_type & 0x01u8) != 0u8
+        if (serial == 0u32) {
+            serial = u32_le(data, pos + 14)
+        }
+        let page_segments = data[pos + 26].to_u64()
+        let seg_start = pos + 27
+        let body_start = seg_start + page_segments
+        if (body_start > data.len()) {
+            break
+        }
+        if (!is_continued && pending.len() > 0) {
+            pending.clear()
+        }
+        let body_off = body_start
+        for i in 0..page_segments {
+            let seg_len = data[seg_start + i].to_u64()
+            if (body_off + seg_len > data.len()) {
+                fail AudioError { message: "truncated Ogg page body" }
+            }
+            for j in 0..seg_len {
+                pending.push(data[body_off + j])
+            }
+            body_off += seg_len
+            if (seg_len < 255) {
+                if (pending.len() > 0) {
+                    let pv = pending.view_of()
+                    if (ogg_starts_with(pv, "OpusHead") && pv.len() >= 19) {
+                        let ch = pv[9].to_i32()
+                        if (ch == 1 || ch == 2) { channels = ch }
+                        pre_skip = u16_le(pv, 10).to_i32()
+                        input_sr = u32_le(pv, 12)
+                    } else if (ogg_starts_with(pv, "OpusTags")) {
+                        // Metadata packet skipped.
+                    } else if (pv.len() >= 7 && pv[0] == 1u8 && ogg_starts_with(pv[1..pv.len()], "vorbis")) {
+                        fail AudioError { message: "OGG Vorbis decoding is not natively available in Blood build; convert to WAV/FLAC/Opus" }
+                    } else {
+                        let pkt: Vec<u8> = Vec.with_capacity(pv.len())
+                        for b in pv { pkt.push(b) }
+                        packets.push(pkt)
+                    }
+                    pending.clear()
+                }
+            }
+        }
+        pos = body_off
+    }
+    OggOpusStream {
+        channels: channels
+        pre_skip: pre_skip
+        input_sample_rate: input_sr
+        serial: serial
+        packets: packets
+    }
+}
+
+pub fn decode_ogg(data: [u8]) -> Clip needs { AudioCodecSys } fails { AudioError } {
+    let stream = demux_ogg_opus(data)?
+    if (AudioCodecSys.opus_available() == 0) {
+        fail AudioError { message: "libopus/opus.dll not available for OGG Opus decoding" }
+    }
+    let ch = if (stream.channels == 1) { 1 } else { 2 }
+    if (AudioCodecSys.opus_open(SAMPLE_RATE, ch) == 0) {
+        fail AudioError { message: "failed to initialize Opus decoder" }
+    }
+    defer { AudioCodecSys.opus_close() }
+
+    let max_frame_per_ch: i32 = 5760 // 120 ms @ 48 kHz
+    let scratch: Vec<f32> = Vec.filled((max_frame_per_ch * ch).to_u64(), 0.0f32)
+    let all_samples: Vec<f32> = []
+    for pkt in stream.packets.view_of() {
+        let pv = pkt.view_of()
+        let out_slice = scratch.items.slice_mut(0, scratch.len())
+        let n_frames = AudioCodecSys.opus_decode_f32(pv, pv.len().to_i32(), mut out_slice, max_frame_per_ch)
+        if (n_frames < 0) {
+            fail AudioError { message: "Opus decode error (${n_frames})" }
+        }
+        let n_samples = n_frames.to_u64() * ch.to_u64()
+        for i in 0..n_samples {
+            all_samples.push(scratch[i])
+        }
+    }
+    build_normalized_clip(all_samples.view_of(), ch.to_u64(), SAMPLE_RATE)?
+}
+
+// Decodes a file via Windows Media Foundation IMFSourceReader (supports MP4/M4A/AAC, MP3, WAV, FLAC on Windows).
+pub fn decode_file_via_mf(path: str) -> Clip needs { AudioCodecSys } fails { AudioError } {
+    if (AudioCodecSys.mf_available() == 0) {
+        fail AudioError { message: "Windows Media Foundation decoder is only available on Windows" }
+    }
+    let opened: i32 = 0
+    provide { std.mem.Arena } {
+        let cs = std.ffi.CStr.from_str(path) catch {
+            std.Malformed { .. } => fail AudioError { message: "invalid audio file path" }
+        }
+        opened = AudioCodecSys.mf_reader_open(cs)
+    }
+    if (opened == 0) {
+        fail AudioError { message: "Media Foundation failed to open ${path}" }
+    }
+    defer { AudioCodecSys.mf_reader_close() }
+
+    let chunk_cap: u64 = 8192
+    let chunk: Vec<f32> = Vec.filled(chunk_cap, 0.0f32)
+    let all_samples: Vec<f32> = []
+    loop {
+        let dst = chunk.items.slice_mut(0, chunk_cap)
+        let n = AudioCodecSys.mf_reader_read_f32(mut dst, chunk_cap.to_i32())
+        if (n < 0) {
+            fail AudioError { message: "Media Foundation read failed" }
+        }
+        if (n == 0) {
+            break
+        }
+        let count = n.to_u64()
+        if ((all_samples.len() + count) / 2 > MAX_DECODED_FRAMES) {
+            fail AudioError { message: "decoded clip exceeds 15 minute limit" }
+        }
+        for i in 0..count {
+            all_samples.push(chunk[i])
+        }
+    }
+    build_normalized_clip(all_samples.view_of(), 2, SAMPLE_RATE)?
+}
+
+// Decodes an in-memory audio byte slice by extension hint or magic header.
+pub fn decode_bytes(data: [u8], ext_hint: str) -> Clip needs { AudioCodecSys } fails { AudioError } {
+    if (data.len() > MAX_INPUT_FILE_BYTES) {
+        fail AudioError { message: "audio data exceeds 256 MB limit" }
+    }
+    match (detect_audio_format(ext_hint, data)) {
+        .Wav => decode_wav(data)?
+        .Flac => decode_flac(data)?
+        .Ogg => decode_ogg(data)?
+        .Mp3 => fail AudioError { message: "in-memory MP3 decoding is not available on this platform; use decode_file on Windows (Media Foundation) or WAV/FLAC" }
+        .Mp4 => fail AudioError { message: "in-memory MP4/AAC decoding is not available on this platform; use decode_file on Windows (Media Foundation) or WAV/FLAC" }
+        .Unknown => fail AudioError { message: "unsupported audio format '${ext_hint}'" }
+    }
+}
+
+// Decodes an audio file from disk, using pure-Blood decoders for WAV/FLAC and
+// OS decoders (libopus / Windows Media Foundation) where applicable.
+pub fn decode_file(path: str) -> Clip needs { std.sys.Fs, AudioCodecSys } fails { AudioError } {
+    let trimmed = path.trim()
+    if (trimmed.is_empty()) {
+        fail AudioError { message: "audio file path is empty" }
+    }
+    let ext = extract_ext(trimmed)
+    let fmt = detect_audio_format(ext, [])
+    match (fmt) {
+        .Mp3 | .Mp4 => {
+            return decode_file_via_mf(trimmed)?
+        }
+        _ => {}
+    }
+    let data = std.sys.Fs.read(trimmed) catch {
+        err => fail AudioError { message: "read ${trimmed}: ${err}" }
+    }
+    let dv = data.view_of()
+    let detected = detect_audio_format(ext, dv)
+    match (detected) {
+        .Wav => decode_wav(dv)?
+        .Flac => decode_flac(dv)?
+        .Ogg => decode_ogg(dv)?
+        .Mp3 | .Mp4 => decode_file_via_mf(trimmed)?
+        .Unknown => fail AudioError { message: "unsupported audio format '${ext}'" }
+    }
+}
+
+fn extract_ext(path: str) -> str {
+    let i = path.len()
+    while (i > 0) {
+        i -= 1
+        let b = path.byte(i)
+        if (b == '/' || b == '\\') {
+            return ""
+        }
+        if (b == '.') {
+            return path[i..path.len()].clone()
+        }
+    }
+    ""
+}
+
+// =========================================================================
+// Bounded LRU clip cache
+// =========================================================================
+
+pub const DEFAULT_CACHE_MAX_BYTES: u64 = 64 * 1024 * 1024
+pub const MAX_CACHEABLE_CLIP_BYTES: u64 = 32 * 1024 * 1024
+
+pub struct ClipCacheEntry {
+    pub key: str
+    pub size_bytes: u64
+    pub clip: Clip
+}
+
+pub struct ClipCache {
+    pub max_bytes: u64
+    pub cur_bytes: u64
+    // Ordered MRU (index 0) -> LRU (last index).
+    pub entries: Vec<ClipCacheEntry>
+}
+
+pub fn ClipCache.new(max_bytes: u64) -> ClipCache {
+    ClipCache {
+        max_bytes: if (max_bytes == 0) { DEFAULT_CACHE_MAX_BYTES } else { max_bytes }
+        cur_bytes: 0
+        entries: []
+    }
+}
+
+pub fn ClipCache.lookup(mut c: ClipCache, key: str) -> Option<Clip> {
+    let found_idx: Option<u64> = .None
+    for i in 0..c.entries.len() {
+        if (c.entries[i].key == key) {
+            found_idx = .Some(i)
+            break
+        }
+    }
+    let .Some(idx) = found_idx else { return .None }
+    let result = c.entries[idx].clip.clone_clip()
+    if (idx > 0) {
+        let rebuilt: Vec<ClipCacheEntry> = Vec.with_capacity(c.entries.len())
+        let promoted: Option<ClipCacheEntry> = .None
+        let pos: u64 = 0
+        for e in move std.mem.take(mut c.entries) {
+            if (pos == idx) {
+                promoted = .Some(move e)
+            } else {
+                rebuilt.push(move e)
+            }
+            pos += 1
+        }
+        let final_vec: Vec<ClipCacheEntry> = Vec.with_capacity(rebuilt.len() + 1)
+        if (promoted is .Some(pe)) {
+            final_vec.push(move pe)
+        }
+        for e in move rebuilt {
+            final_vec.push(move e)
+        }
+        c.entries = final_vec
+    }
+    .Some(result)
+}
+
+pub fn ClipCache.store(mut c: ClipCache, key: str, clip: Clip) {
+    let clip_bytes = clip.samples.len() * 4
+    if (clip_bytes > MAX_CACHEABLE_CLIP_BYTES || clip_bytes > c.max_bytes) {
+        return
+    }
+    c.invalidate(key)
+    let next_entries: Vec<ClipCacheEntry> = Vec.with_capacity(c.entries.len() + 1)
+    next_entries.push(ClipCacheEntry {
+        key: key.clone()
+        size_bytes: clip_bytes
+        clip: clip.clone_clip()
+    })
+    for e in move std.mem.take(mut c.entries) {
+        next_entries.push(move e)
+    }
+    c.entries = next_entries
+    c.cur_bytes += clip_bytes
+    while (c.cur_bytes > c.max_bytes && c.entries.len() > 0) {
+        let evicted = c.entries.pop() catch { NotFound { .. } => break }
+        if (c.cur_bytes >= evicted.size_bytes) {
+            c.cur_bytes -= evicted.size_bytes
+        } else {
+            c.cur_bytes = 0
+        }
+    }
+}
+
+pub fn ClipCache.invalidate(mut c: ClipCache, key: str) {
+    let kept: Vec<ClipCacheEntry> = []
+    for e in move std.mem.take(mut c.entries) {
+        if (e.key == key) {
+            if (c.cur_bytes >= e.size_bytes) {
+                c.cur_bytes -= e.size_bytes
+            } else {
+                c.cur_bytes = 0
+            }
+        } else {
+            kept.push(move e)
+        }
+    }
+    c.entries = kept
+}

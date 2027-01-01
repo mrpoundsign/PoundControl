@@ -1,0 +1,189 @@
+namespace pc_platform
+
+// Native file/folder picker dialog helpers.
+// Windows uses DialogSys (GetOpenFileNameW / GetSaveFileNameW / IFileOpenDialog).
+// Linux falls back cleanly to zenity / kdialog via argv-safe std.sys.Process.
+// Mirrors internal/ui/native_dialog*.go.
+
+@derive(Eq, Show)
+pub struct FileFilter {
+    pub name: str
+    pub extensions: Vec<str>
+}
+
+@derive(Eq, Show)
+pub struct FileDialogRequest {
+    pub title: str
+    pub initial_path: str
+    pub default_filename: str
+    pub directory: bool
+    pub save: bool
+    pub filters: Vec<FileFilter>
+}
+
+@derive(Eq, Show)
+pub enum DialogResult {
+    Selected(str),
+    Canceled,
+    Unavailable,
+}
+
+pub fn normalize_file_extensions(exts: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for raw in exts {
+        let t = raw.trim()
+        if (t.is_empty()) { continue }
+        let stripped = if (t.starts_with("*.")) {
+            t[1..t.len()].clone()
+        } else if (t.starts_with(".")) {
+            t.clone()
+        } else {
+            ".${t}"
+        }
+        let lower = ascii_lower_str(stripped)
+        if (!seen.contains(lower)) {
+            let _ = seen.insert(lower.clone())
+            out.push(lower)
+        }
+    }
+    out
+}
+
+pub fn format_filter_label(name: str, exts: [str]) -> str {
+    let patterns: Vec<str> = []
+    for e in exts {
+        patterns.push("*${e}")
+    }
+    let joined = std.text.join(patterns, " ")
+    let trimmed = name.trim()
+    if (trimmed.is_empty()) {
+        joined
+    } else if (joined.is_empty()) {
+        trimmed
+    } else {
+        "${trimmed} (${joined})"
+    }
+}
+
+pub fn build_zenity_args(req: FileDialogRequest) -> Vec<str> {
+    let args: Vec<str> = ["--file-selection"]
+    if (!req.title.trim().is_empty()) {
+        args.push("--title=${req.title.trim()}")
+    }
+    if (req.save) {
+        args.push("--save")
+        args.push("--confirm-overwrite")
+    }
+    if (req.directory) {
+        args.push("--directory")
+    }
+    let init = req.initial_path.trim()
+    let dname = req.default_filename.trim()
+    if (!init.is_empty() && !dname.is_empty()) {
+        args.push("--filename=${std.path.join(init, dname)}")
+    } else if (!init.is_empty()) {
+        args.push("--filename=${init}")
+    } else if (!dname.is_empty()) {
+        args.push("--filename=${dname}")
+    }
+    if (!req.directory) {
+        for f in req.filters.view_of() {
+            let exts = normalize_file_extensions(f.extensions.view_of())
+            if (exts.is_empty()) { continue }
+            let pats: Vec<str> = []
+            for e in exts.view_of() {
+                pats.push("*${e}")
+            }
+            let label = format_filter_label(f.name, exts.view_of())
+            args.push("--file-filter=${label} | ${std.text.join(pats, " ")}")
+        }
+    }
+    args
+}
+
+pub fn build_kdialog_args(req: FileDialogRequest) -> Vec<str> {
+    let args: Vec<str> = []
+    if (req.directory) {
+        args.push("--getexistingdirectory")
+    } else if (req.save) {
+        args.push("--getsavefilename")
+    } else {
+        args.push("--getopenfilename")
+    }
+    let start = if (!req.initial_path.trim().is_empty()) {
+        req.initial_path.trim()
+    } else if (!req.default_filename.trim().is_empty()) {
+        req.default_filename.trim()
+    } else {
+        "."
+    }
+    args.push(start)
+    if (!req.title.trim().is_empty()) {
+        args.push("--title")
+        args.push(req.title.trim())
+    }
+    args
+}
+
+pub fn open_native_dialog(req: FileDialogRequest) -> DialogResult needs { DialogSys, std.sys.Process } {
+    let out_buf: Vec<u8> = Vec.filled(4096, 0u8)
+    let tb = std.bytes.of_str(req.title)
+    let nb = std.bytes.of_str(req.default_filename)
+    let dst = out_buf.items.slice_mut(0, 4096)
+
+    let rc = if (req.directory) {
+        DialogSys.open_folder(tb.view_of(), tb.len().to_i32(), mut dst, 4096)
+    } else if (req.save) {
+        DialogSys.save_file(tb.view_of(), tb.len().to_i32(), nb.view_of(), nb.len().to_i32(), mut dst, 4096)
+    } else {
+        DialogSys.open_file(tb.view_of(), tb.len().to_i32(), mut dst, 4096)
+    }
+
+    if (rc > 0) {
+        let path = decode_utf8_prefix(out_buf.view_of(), rc) catch {
+            std.Malformed { .. } => return .Unavailable
+        }
+        return .Selected(path)
+    }
+    if (rc == 0) {
+        return .Canceled
+    }
+    if (rc == -2) {
+        return run_linux_dialog_fallback(req)
+    }
+    .Unavailable
+}
+
+fn run_linux_dialog_fallback(req: FileDialogRequest) -> DialogResult needs { std.sys.Process } {
+    let zargs = build_zenity_args(req)
+    let zcmd = std.sys.command("zenity")
+    zcmd.args = zargs
+    let zres: Result<str, ()> = try {
+        let out = std.sys.Process.run(zcmd)?
+        Result.Ok(out.stdout.trim())
+    } catch {
+        std.sys.Nonzero { .. } => return .Canceled
+        std.sys.IoError { .. } => Result.Err(())
+    }
+    if (zres is .Ok(path)) {
+        if (path.is_empty()) { return .Canceled }
+        return .Selected(path)
+    }
+
+    let kargs = build_kdialog_args(req)
+    let kcmd = std.sys.command("kdialog")
+    kcmd.args = kargs
+    let kres: Result<str, ()> = try {
+        let out = std.sys.Process.run(kcmd)?
+        Result.Ok(out.stdout.trim())
+    } catch {
+        std.sys.Nonzero { .. } => return .Canceled
+        std.sys.IoError { .. } => return .Unavailable
+    }
+    if (kres is .Ok(path)) {
+        if (path.is_empty()) { return .Canceled }
+        return .Selected(path)
+    }
+    .Unavailable
+}

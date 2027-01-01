@@ -1,0 +1,276 @@
+namespace pc_tile
+
+// Icon pack domain types and slug/tag normalization helpers ported from pkg/iconpack/types.go.
+
+pub const CURRENT_SCHEMA_VERSION: i64 = 1
+
+/// Metadata and icon index stored in `pack.json`.
+@derive(Eq, std.Json)
+pub struct Manifest {
+    @std.Json(rename: "schemaVersion")
+    pub schema_version: i64 = 1,
+    pub id: str = "",
+    pub name: str = "",
+    pub version: str = "1.0.0",
+    pub author: str = "",
+    pub license: str = "",
+    @std.Json(omit_empty)
+    pub homepage: str = "",
+    pub attribution: str = "",
+    @std.Json(omit_empty)
+    pub tintable: Option<bool> = .None,
+    pub icons: Vec<IconEntry> = [],
+}
+
+pub fn Manifest.is_tintable(m: Manifest) -> bool {
+    m.tintable ?? true
+}
+
+// Note: Use `Manifest` directly (or `struct IconPack { raw: Manifest }` if wrapping).
+
+/// Single icon entry inside a `pack.json` manifest.
+@derive(Eq, std.Json)
+pub struct IconEntry {
+    pub id: str = "",
+    pub name: str = "",
+    pub file: str = "",
+    @std.Json(omit_empty)
+    pub category: str = "",
+    @std.Json(omit_empty)
+    pub tags: Vec<str> = [],
+    @std.Json(omit_empty)
+    pub author: str = "",
+    @std.Json(omit_empty)
+    pub tintable: Option<bool> = .None,
+    @std.Json(rename: "defaultColor", omit_empty)
+    pub default_color: str = "",
+}
+
+pub fn IconEntry.is_tintable(e: IconEntry, pack_default: bool) -> bool {
+    e.tintable ?? pack_default
+}
+
+// Note: Use `IconEntry` directly (or `struct PackIcon { raw: IconEntry }` if wrapping).
+
+/// An icon pack loaded from disk inside an explicit packs directory.
+@derive(Eq)
+pub struct InstalledPack {
+    pub manifest: Manifest,
+    pub dir: str,
+    pub license_text: str = "",
+    pub notice_text: str = "",
+    pub attribution_text: str = "",
+}
+
+/// A search result referencing an icon within an installed pack.
+@derive(Eq)
+pub struct IconRef {
+    pub pack_id: str,
+    pub pack_name: str,
+    pub license: str,
+    pub attribution: str,
+    pub pack_tint: bool,
+    pub entry: IconEntry,
+}
+
+/// Curated icon pack listing from `iconpacks.json` (exact Go JSON wire names).
+@derive(Eq, std.Json)
+pub struct CatalogEntry {
+    pub id: str = "",
+    pub name: str = "",
+    pub version: str = "",
+    pub author: str = "",
+    pub license: str = "",
+    pub attribution: str = "",
+    pub category: str = "",
+    pub description: str = "",
+    @std.Json(omit_empty)
+    pub homepage: str = "",
+    @std.Json(rename: "icon", omit_empty)
+    pub icon_url: str = "",
+    pub tintable: bool = false,
+    pub featured: bool = false,
+    @std.Json(rename: "iconCount")
+    pub icon_count: i64 = 0,
+    @std.Json(rename: "sizeBytes")
+    pub size_bytes: i64 = 0,
+    @std.Json(rename: "download_url")
+    pub download_url: str = "",
+    pub sha256: str = "",
+}
+
+/// Filters and limits `IconPackManager.search` results.
+@derive(Eq)
+pub struct SearchOptions {
+    pub query: str = "",
+    pub pack_id: str = "",
+    pub category: str = "",
+    pub limit: u64 = 0,
+}
+
+/// Options used when exporting a new `.pciconpack` archive.
+@derive(Eq)
+pub struct CreatePackOptions {
+    pub src_dir: str = "",
+    pub manifest: Manifest = Manifest {},
+    pub license_text: str = "",
+    pub dst_archive_path: str = "",
+}
+
+fn is_ascii_alnum(b: u8) -> bool {
+    (b >= 97 && b <= 122) || (b >= 48 && b <= 57)
+}
+
+/// Converts an arbitrary name or identifier into a lowercase `[a-z0-9-]` slug.
+pub fn slugify(raw: str) -> str {
+    let trimmed = raw.trim()
+    let out = std.bytes.Bytes.with_capacity(trimmed.len())
+    let last_dash = true
+    for i in 0..trimmed.len() {
+        let b = ascii_lower(trimmed.byte(i))
+        if is_ascii_alnum(b) {
+            out.push_byte(b)
+            last_dash = false
+        } else if !last_dash {
+            out.push_byte(45)
+            last_dash = true
+        }
+    }
+    let s = out.to_str() catch { std.Malformed { .. } => return "pack" }
+    // Trim leading/trailing dashes
+    let start: u64 = 0
+    while start < s.len() && s.byte(start) == 45 {
+        start += 1
+    }
+    let end = s.len()
+    while end > start && s.byte(end - 1) == 45 {
+        end -= 1
+    }
+    if start >= end {
+        return "pack"
+    }
+    s[start..end].clone()
+}
+
+fn split_slug_words(raw: str) -> Vec<str> {
+    let trimmed = raw.trim()
+    let words: Vec<str> = []
+    let cur = std.bytes.Bytes.new()
+    for i in 0..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b == 45 || b == 95 || b == 32 || b == 9 {
+            if cur.len() > 0 {
+                let w = cur.to_str() catch { std.Malformed { .. } => trimmed.clone() }
+                if !w.is_empty() {
+                    words.push(w)
+                }
+                cur.clear()
+            }
+        } else {
+            cur.push_byte(b)
+        }
+    }
+    if cur.len() > 0 {
+        let w = cur.to_str() catch { std.Malformed { .. } => trimmed.clone() }
+        if !w.is_empty() {
+            words.push(w)
+        }
+    }
+    words
+}
+
+/// Converts a hyphen/underscore slug like `"mic-off"` into `"Mic Off"`.
+pub fn title_from_slug(slug: str) -> str {
+    let words = split_slug_words(slug)
+    if words.is_empty() {
+        return slug.clone()
+    }
+    let out: Vec<str> = Vec.with_capacity<str>(words.len())
+    for i in 0..words.len() {
+        let w = words[i]
+        let titled = std.bytes.Bytes.with_capacity(w.len())
+        for j in 0..w.len() {
+            let b = w.byte(j)
+            titled.push_byte(if j == 0 { ascii_upper(b) } else { ascii_lower(b) })
+        }
+        out.push(titled.to_str() catch { std.Malformed { .. } => w.clone() })
+    }
+    std.text.join(out, " ")
+}
+
+fn normalize_tag_text(raw: str) -> str {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return ""
+    }
+    let lowered = str_lower(trimmed)
+    let words = split_ws(lowered)
+    if words.is_empty() {
+        return ""
+    }
+    let joined = std.text.join(words, " ")
+    if joined == "-" || joined == "_" || joined == "/" {
+        return ""
+    }
+    joined
+}
+
+fn split_ws(s: str) -> Vec<str> {
+    let words: Vec<str> = []
+    let cur = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 32 || b == 9 || b == 10 || b == 13 {
+            if cur.len() > 0 {
+                words.push(cur.to_str() catch { std.Malformed { .. } => s.clone() })
+                cur.clear()
+            }
+        } else {
+            cur.push_byte(b)
+        }
+    }
+    if cur.len() > 0 {
+        words.push(cur.to_str() catch { std.Malformed { .. } => s.clone() })
+    }
+    words
+}
+
+/// Lowercases, trims, deduplicates tags and ensures `icon_id` word segments are included.
+pub fn normalize_tags(raw_tags: Vec<str>, icon_id: str) -> Vec<str> {
+    let seen: Set<str> = Set.new()
+    let out: Vec<str> = Vec.with_capacity<str>(raw_tags.len() + 4)
+    for i in 0..raw_tags.len() {
+        let cleaned = normalize_tag_text(raw_tags[i])
+        if !cleaned.is_empty() && !seen.contains(cleaned) {
+            seen.insert(cleaned.clone())
+            out.push(cleaned)
+        }
+    }
+    let id_parts = split_slug_words(icon_id)
+    for i in 0..id_parts.len() {
+        let cleaned = normalize_tag_text(id_parts[i])
+        if !cleaned.is_empty() && !seen.contains(cleaned) {
+            seen.insert(cleaned.clone())
+            out.push(cleaned)
+        }
+    }
+    out
+}
+
+/// Generates a unique slug within `seen`, appending `-2`, `-3`, ... on collision.
+pub fn unique_icon_slug(raw: str, mut seen: Set<str>) -> str {
+    let base = slugify(raw)
+    if !seen.contains(base) {
+        seen.insert(base.clone())
+        return base
+    }
+    let idx: u64 = 2
+    loop {
+        let cand = "$base-$idx"
+        if !seen.contains(cand) {
+            seen.insert(cand.clone())
+            return cand
+        }
+        idx += 1
+    }
+}

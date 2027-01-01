@@ -1,0 +1,135 @@
+namespace pc_platform
+
+// PoundControl native platform bridges:
+//   - Global hotkeys (hotkey.blood + HotkeySys)
+//   - Screen-lock monitor (screenlock.blood + ScreenLockSys)
+//   - Single-instance lock & wakeup IPC helpers (singleinstance.blood + SingleInstanceSys)
+//   - App/URL/hotkey/text/media driver (args.blood, keys.blood, driver.blood + PlatformDriverSys)
+//   - System tray bridge (tray.blood + TraySys)
+//   - Native file/folder picker dialog (dialog.blood + DialogSys)
+//   - Edge WebView2 Property Inspector bridge (pi_viewer.blood + WebView2Sys)
+//
+// NOTE: Downstream packages importing pc-platform require `allow_ffi: true` on the dependency.
+
+pub fn version() -> str {
+    "0.3.0"
+}
+
+shareable extern service HotkeySys {
+    fn available() -> i32 = "pc_hotkey_available"
+    fn clear() -> i32 = "pc_hotkey_clear"
+    fn add(id: i32, modifier_mask: u32, vk: u32) -> i32 = "pc_hotkey_add"
+    fn start() -> i32 = "pc_hotkey_start"
+    fn stop() -> i32 = "pc_hotkey_stop"
+    fn poll() -> i32 = "pc_hotkey_poll"
+    fn registered_count() -> i32 = "pc_hotkey_registered_count"
+}
+
+shareable extern service ScreenLockSys {
+    fn available() -> i32 = "pc_screenlock_available"
+    fn is_locked() -> i32 = "pc_screenlock_is_locked"
+    fn start_monitor() -> i32 = "pc_screenlock_start_monitor"
+    fn stop_monitor() -> i32 = "pc_screenlock_stop_monitor"
+    fn poll_event() -> i32 = "pc_screenlock_poll_event"
+}
+
+shareable extern service SingleInstanceSys {
+    fn try_lock(name_or_path: std.ffi.CStr) -> i32 = "pc_singleinstance_try_lock"
+    fn unlock() -> i32 = "pc_singleinstance_unlock"
+    fn allow_foreground(pid: i32) -> i32 = "pc_singleinstance_allow_foreground"
+}
+
+shareable extern service PlatformDriverSys {
+    fn open_url(@ptr utf8: [u8], len: i32) -> i32 = "pc_platform_open_url"
+    fn spawn(@ptr cmdline_utf8: [u8], cmd_len: i32, @ptr cwd_utf8: [u8], cwd_len: i32, hide_window: i32) -> i32 = "pc_platform_spawn"
+    fn send_hotkey(ctrl: i32, shift: i32, alt: i32, win: i32, vk: u32, ext: i32) -> i32 = "pc_platform_send_hotkey"
+    fn type_text(@ptr utf8: [u8], len: i32) -> i32 = "pc_platform_type_text"
+    fn send_media(cmd_id: i32) -> i32 = "pc_platform_send_media"
+    fn clipboard_set(@ptr utf8: [u8], len: i32) -> i32 = "pc_platform_clipboard_set"
+    fn list_lan_ipv4(@ptr mut out_utf8: [u8], out_cap: i32) -> i32 = "pc_platform_list_lan_ipv4"
+    fn redirect_gui_stderr(@ptr path_utf8: [u8], path_len: i32) -> i32 = "pc_platform_redirect_gui_stderr"
+    fn draw_text_rgba(
+        @ptr mut rgba: [u8], w: i32, h: i32,
+        @ptr text_utf8: [u8], text_len: i32,
+        x: f32, y: f32, font_px: f32, bold: i32,
+        r: u8, g: u8, b: u8, a: u8,
+        anchor: i32,
+    ) -> i32 = "pc_platform_draw_text_rgba"
+}
+
+shareable extern service TraySys {
+    fn available() -> i32 = "pc_tray_available"
+    fn start(@ptr tooltip_utf8: [u8], tip_len: i32) -> i32 = "pc_tray_start"
+    fn stop() -> i32 = "pc_tray_stop"
+    fn set_tooltip(@ptr tooltip_utf8: [u8], tip_len: i32) -> i32 = "pc_tray_set_tooltip"
+    fn poll_event() -> i32 = "pc_tray_poll_event"
+    fn attach_window_tray(@ptr title_utf8: [u8], title_len: i32, keep_in_tray: i32, start_minimized: i32) -> i32 = "pc_platform_attach_window_tray"
+    fn set_window_icon(@ptr title_utf8: [u8], title_len: i32) -> i32 = "pc_platform_set_window_icon"
+    fn set_keep_in_tray(keep_in_tray: i32) -> i32 = "pc_platform_set_keep_in_tray"
+    fn show_window() -> i32 = "pc_platform_show_window"
+    fn hide_window() -> i32 = "pc_platform_hide_window"
+}
+
+shareable extern service DialogSys {
+    fn open_file(@ptr title_utf8: [u8], title_len: i32, @ptr mut out_utf8: [u8], out_cap: i32) -> i32 = "pc_dialog_open_file"
+    fn save_file(@ptr title_utf8: [u8], title_len: i32, @ptr default_name_utf8: [u8], name_len: i32, @ptr mut out_utf8: [u8], out_cap: i32) -> i32 = "pc_dialog_save_file"
+    fn open_folder(@ptr title_utf8: [u8], title_len: i32, @ptr mut out_utf8: [u8], out_cap: i32) -> i32 = "pc_dialog_open_folder"
+}
+
+shareable extern service WebView2Sys {
+    fn available() -> i32 = "pc_wv2_available"
+    fn open(
+        @ptr title_utf8: [u8], title_len: i32,
+        @ptr url_utf8: [u8], url_len: i32,
+        width: i32, height: i32,
+        @ptr data_dir_utf8: [u8], dir_len: i32,
+    ) -> i32 = "pc_wv2_open"
+    fn close_all() -> i32 = "pc_wv2_close_all"
+    fn is_open() -> i32 = "pc_wv2_is_open"
+    fn last_error(@ptr mut out: [u8], cap: i32) -> i32 = "pc_wv2_last_error"
+    fn bring_to_foreground(hwnd_raw: i64) -> i32 = "pc_wv2_bring_to_foreground"
+}
+
+@derive(Copy, Eq, Show)
+pub struct PlatformCapabilities {
+    pub hotkeys: bool
+    pub screenlock: bool
+    pub tray: bool
+    pub webview2: bool
+}
+
+pub fn probe_capabilities() -> PlatformCapabilities needs { HotkeySys, ScreenLockSys, TraySys, WebView2Sys } {
+    PlatformCapabilities {
+        hotkeys: HotkeySys.available() != 0
+        screenlock: ScreenLockSys.available() != 0
+        tray: TraySys.available() != 0
+        webview2: WebView2Sys.available() != 0
+    }
+}
+
+pub fn ascii_lower_str(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        out.push_byte(if (b >= 'A' && b <= 'Z') { b + 32u8 } else { b })
+    }
+    out.to_str() catch { std.Malformed { .. } => s.clone() }
+}
+
+pub fn ascii_upper_str(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        out.push_byte(if (b >= 'a' && b <= 'z') { b - 32u8 } else { b })
+    }
+    out.to_str() catch { std.Malformed { .. } => s.clone() }
+}
+
+pub fn decode_utf8_prefix(buf: [u8], n: i32) -> str fails { std.Malformed } {
+    if (n <= 0) {
+        return ""
+    }
+    let len = n.to_u64()
+    let capped = if (len > buf.len()) { buf.len() } else { len }
+    std.text.from_utf8_slice(buf[0..capped])?
+}

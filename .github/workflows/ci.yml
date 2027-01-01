@@ -6,11 +6,15 @@ on:
       - main
       - dev
     paths:
-      - '**.go'
+      - 'blood/**'
+      - 'cmd/installer/**'
+      - 'internal/version/**'
+      - 'assets/**'
+      - 'examples/**'
       - 'go.mod'
       - 'go.sum'
-      - 'testdata/**'
       - 'build.sh'
+      - 'build.ps1'
       - '.golangci.yml'
       - '.github/workflows/ci.yml'
       - '.github/workflows/release.yml'
@@ -19,11 +23,15 @@ on:
       - main
       - dev
     paths:
-      - '**.go'
+      - 'blood/**'
+      - 'cmd/installer/**'
+      - 'internal/version/**'
+      - 'assets/**'
+      - 'examples/**'
       - 'go.mod'
       - 'go.sum'
-      - 'testdata/**'
       - 'build.sh'
+      - 'build.ps1'
       - '.golangci.yml'
       - '.github/workflows/ci.yml'
       - '.github/workflows/release.yml'
@@ -37,8 +45,41 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  quality-gate:
-    name: Lint & Test Suite (Quality Gate)
+  blood-linux-gate:
+    name: Blood Linux Gate (Check, Test, Lint, Build, Smoke)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Install Clang & Linux GUI/Audio Dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq \
+            clang lld pkg-config libvulkan-dev libx11-dev libxcursor-dev \
+            libxrandr-dev libxi-dev libxinerama-dev libwayland-dev \
+            libxkbcommon-dev libasound2-dev libgl1-mesa-dev xorg-dev \
+            fonts-dejavu-core
+
+      - name: Install Blood 0.0.26
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh -o /tmp/blood-install.sh
+          sh /tmp/blood-install.sh --version 0.0.26
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Fetch, Check, Test, Lint, Build & Smoke Test
+        run: |
+          mkdir -p build/bin
+          cd blood
+          blood pkg fetch
+          blood check
+          blood test --timeout 60
+          blood lint
+          blood build --release pc-desktop -o ../build/bin/poundcontrol
+          ../build/bin/poundcontrol --smoke
+
+  go-installer-gate:
+    name: Go Installer Lint & Test Gate
     runs-on: ubuntu-latest
     steps:
       - name: Checkout Code
@@ -50,32 +91,131 @@ jobs:
           go-version: '1.27'
           cache: true
 
-      - name: Install Linux GUI & Font Dependencies
+      - name: Install Linux GUI Dependencies
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq \
             libgl1-mesa-dev xorg-dev libxcursor-dev libxrandr-dev \
             libxinerama-dev libxi-dev libxxf86vm-dev libwayland-dev \
-            libxkbcommon-dev libasound2-dev fonts-dejavu-core
+            libxkbcommon-dev fonts-dejavu-core
 
       - name: Run go fix -diff
         run: |
-          DIFF="$(go fix -diff ./cmd/... ./internal/... ./pkg/...)"
+          DIFF="$(go fix -diff ./cmd/installer/... ./internal/version/... ./assets/...)"
           if [ -n "$DIFF" ]; then
             echo "$DIFF"
             exit 1
           fi
 
       - name: Run go vet
-        run: go vet ./cmd/... ./internal/... ./pkg/...
+        run: go vet ./cmd/installer/... ./internal/version/... ./assets/...
 
       - name: Run golangci-lint (v2)
         uses: golangci/golangci-lint-action@v9
         with:
           version: v2.14.0
-          args: ./cmd/... ./internal/... ./pkg/...
+          args: ./cmd/installer/... ./internal/version/... ./assets/...
 
-      - name: Run Full Test Suite
+      - name: Run Go Installer Tests & WASM Example Build
         run: |
-          go test -count=1 ./cmd/... ./internal/... ./pkg/...
-          go test -race -count=1 ./cmd/... ./internal/app/... ./internal/hotkey/... ./internal/webdeck/... ./pkg/builtin/... ./pkg/deck/... ./pkg/plugin/... ./pkg/pluginmgr/... ./pkg/sdplugin/... ./pkg/secrets/... ./pkg/tile/...
+          go test -race -count=1 ./cmd/installer/... ./internal/version/... ./assets/...
+          mkdir -p build/bin
+          GOOS=wasip1 GOARCH=wasm CGO_ENABLED=0 go build -buildmode=c-shared -o build/bin/pomodoro.wasm ./examples/wasm-pomodoro
+
+  blood-windows-build:
+    name: Blood Windows Build & Smoke Test
+    runs-on: windows-latest
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Install Blood 0.0.26
+        shell: pwsh
+        run: |
+          $p = Join-Path $env:TEMP "blood-install.ps1"
+          Invoke-WebRequest -Uri "https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.ps1" -OutFile $p
+          & $p -Version 0.0.26
+          $bloodBin = Join-Path $env:LOCALAPPDATA "Programs\Blood\bin"
+          Add-Content -Path $env:GITHUB_PATH -Value $bloodBin
+          if (Test-Path "C:\Program Files\LLVM\bin") {
+            Add-Content -Path $env:GITHUB_PATH -Value "C:\Program Files\LLVM\bin"
+          }
+
+      - name: Fetch, Build & Smoke Test (Windows)
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path build\bin | Out-Null
+          cd blood
+          blood pkg fetch
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          blood build --release pc-desktop -o ..\build\bin\PoundControl-blood.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ..\build\bin\PoundControl-blood.exe --smoke
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+  blood-macos-build:
+    name: Blood macOS Build & Smoke Test
+    runs-on: macos-26
+    outputs:
+      runner_acquired: ${{ steps.runner.outputs.acquired }}
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "14.0"
+    steps:
+      - name: Mark runner acquired
+        id: runner
+        run: echo "acquired=true" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Install Blood 0.0.26
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh -o /tmp/blood-install.sh
+          sh /tmp/blood-install.sh --version 0.0.26
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Fetch, Check, Test, Build & Smoke Test (macOS)
+        run: |
+          mkdir -p build/bin
+          cd blood
+          blood pkg fetch
+          blood check
+          blood test --timeout 60
+          blood build --release pc-desktop -o ../build/bin/poundcontrol
+          ../build/bin/poundcontrol --smoke
+
+  blood-macos-build-fallback:
+    name: Blood macOS Build & Smoke Test (Fallback)
+    needs: [blood-macos-build]
+    if: >-
+      !cancelled() &&
+      needs.blood-macos-build.result != 'success' &&
+      needs.blood-macos-build.outputs.runner_acquired != 'true'
+    runs-on: macos-15
+    outputs:
+      runner_acquired: ${{ steps.runner.outputs.acquired }}
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "14.0"
+    steps:
+      - name: Mark runner acquired
+        id: runner
+        run: echo "acquired=true" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Install Blood 0.0.26
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh -o /tmp/blood-install.sh
+          sh /tmp/blood-install.sh --version 0.0.26
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Fetch, Check, Test, Build & Smoke Test (macOS Fallback)
+        run: |
+          mkdir -p build/bin
+          cd blood
+          blood pkg fetch
+          blood check
+          blood test --timeout 60
+          blood build --release pc-desktop -o ../build/bin/poundcontrol
+          ../build/bin/poundcontrol --smoke

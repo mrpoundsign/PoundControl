@@ -1,0 +1,11 @@
+namespace pc_app
+
+// Application engine controller, atomic config persistence, plugin lifecycle coordination,
+// structured log ring buffer, independent WebDeck viewports, tile rendering, and platform wiring.
+
+pub const APP_NAME: str = "PoundControl"
+pub const APP_VERSION: str = "0.3.0"
+
+pub fn version() -> str {
+    APP_VERSION
+}

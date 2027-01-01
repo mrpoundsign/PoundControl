@@ -1,0 +1,1294 @@
+namespace pc_sdplugin
+
+// Elgato Stream Deck SDK v2/v3 local WebSocket host protocol codec, state machine,
+// live visual patch callbacks, Property Inspector HTML bootstrapper, and WebView2 PI launcher
+// wired directly to `pc_platform.open_property_inspector`.
+// Ported from pkg/sdplugin/provider.go.
+
+pub const MAX_PI_SESSIONS: u64 = 32
+pub const MAX_MARKET_PAGES: u64 = 16
+
+/// Runtime state of a loaded `.sdPlugin` bundle.
+@derive(std.Eq, Copy, std.Show, std.Json)
+pub enum PluginRunState {
+    @std.Json(rename: "running")
+    Running,
+    @std.Json(rename: "starting")
+    Starting,
+    @std.Json(rename: "needs_node")
+    NeedsNode,
+    @std.Json(rename: "error")
+    Error,
+    @std.Json(rename: "stopped")
+    Stopped,
+}
+
+/// Canonical wire string for `PluginRunState`.
+pub fn plugin_run_state_str(s: PluginRunState) -> str {
+    match s {
+        .Running => "running",
+        .Starting => "starting",
+        .NeedsNode => "needs_node",
+        .Error => "error",
+        .Stopped => "stopped",
+    }
+}
+
+/// Status snapshot for one loaded `.sdPlugin` bundle.
+@derive(std.Eq, std.Show, std.Json)
+pub struct PluginStatus {
+    pub uuid: str = "",
+    pub name: str = "",
+    pub version: str = "",
+    @std.Json(omit_empty)
+    pub author: str = "",
+    pub dir: str = "",
+    @std.Json(rename: "isNode")
+    pub is_node: bool = false,
+    @std.Json(rename: "minNodeMajor")
+    pub min_node_major: i64 = 0,
+    @std.Json(rename: "actionCount")
+    pub action_count: i64 = 0,
+    pub state: PluginRunState = .Stopped,
+    pub connected: bool = false,
+    pub pid: i64 = 0,
+    @std.Json(omit_empty)
+    pub error: str = "",
+}
+
+/// Persisted discovery & runtime configuration for `.sdPlugin` hosting.
+@derive(std.Eq, std.Show, std.Json)
+pub struct HostConfig {
+    @std.Json(rename: "extraPaths", omit_empty)
+    pub extra_paths: Vec<str> = [],
+    @std.Json(rename: "scanElgato")
+    pub scan_elgato: bool = false,
+    @std.Json(rename: "scanOpenDeck")
+    pub scan_opendeck: bool = false,
+    @std.Json(rename: "customNodePath", omit_empty)
+    pub custom_node_path: str = "",
+}
+
+/// Inbound WebSocket message sent by an Elgato plugin subprocess or Property Inspector.
+@derive(std.Eq, std.Show)
+pub enum SDKInboundEvent {
+    RegisterPlugin { uuid: str }
+    RegisterPropertyInspector { uuid: str }
+    GetSettings { context: str }
+    SetSettings { context: str, settings: Map<str, std.json.Value> }
+    GetGlobalSettings
+    SetGlobalSettings { settings: Map<str, std.json.Value> }
+    SetTitle { context: str, title: str, state: Option<i64> }
+    SetImage { context: str, image: str, state: Option<i64> }
+    SetState { context: str, state: i64 }
+    SetFeedback { context: str, feedback: Map<str, std.json.Value> }
+    SetFeedbackLayout { context: str, layout: str }
+    SetTriggerDescription { context: str }
+    ShowAlert { context: str }
+    ShowOk { context: str }
+    SendToPlugin { action: str, context: str, payload: Map<str, std.json.Value> }
+    SendToPropertyInspector { action: str, context: str, payload: Map<str, std.json.Value> }
+    OpenUrl { url: str }
+    LogMessage { message: str }
+    SwitchToProfile { profile: str, device: str }
+    Unknown { event: str }
+}
+
+/// Parse an inbound Elgato SDK WebSocket JSON frame into a typed `SDKInboundEvent`.
+pub fn decode_sdk_inbound(raw_json: str) -> SDKInboundEvent fails { SDPluginError } {
+    let val: std.json.Value = std.json.decode(raw_json) catch {
+        e => fail .ProtocolError { detail: "invalid SDK JSON: ${e.format()}" }
+    }
+    let .Some(fields) = json_val_obj_map(val) else {
+        fail .ProtocolError { detail: "expected JSON object for SDK message" }
+    }
+    let ev = json_str_field(fields, "event").trim()
+    if (ev.is_empty()) {
+        fail .ProtocolError { detail: "SDK message missing 'event' field" }
+    }
+    let uuid = json_str_field(fields, "uuid")
+    let ctx = json_str_field(fields, "context")
+    let action = json_str_field(fields, "action")
+    let payload = json_obj_field(fields, "payload")
+
+    if (ev == "registerPlugin") {
+        return .RegisterPlugin { uuid }
+    }
+    if (ev == "registerPropertyInspector") {
+        return .RegisterPropertyInspector { uuid }
+    }
+    if (ev == "getSettings") {
+        return .GetSettings { context: ctx }
+    }
+    if (ev == "setSettings") {
+        return .SetSettings { context: ctx, settings: payload }
+    }
+    if (ev == "getGlobalSettings") {
+        return .GetGlobalSettings
+    }
+    if (ev == "setGlobalSettings") {
+        return .SetGlobalSettings { settings: payload }
+    }
+    if (ev == "setTitle") {
+        return .SetTitle {
+            context: ctx,
+            title: json_str_field(payload, "title"),
+            state: json_i64_field(payload, "state"),
+        }
+    }
+    if (ev == "setImage") {
+        return .SetImage {
+            context: ctx,
+            image: json_str_field(payload, "image"),
+            state: json_i64_field(payload, "state"),
+        }
+    }
+    if (ev == "setState") {
+        let st = match json_i64_field(payload, "state") {
+            .Some(n) => n,
+            .None => 0,
+        }
+        return .SetState { context: ctx, state: st }
+    }
+    if (ev == "setFeedback") {
+        return .SetFeedback { context: ctx, feedback: payload }
+    }
+    if (ev == "setFeedbackLayout") {
+        return .SetFeedbackLayout { context: ctx, layout: json_str_field(payload, "layout") }
+    }
+    if (ev == "setTriggerDescription") {
+        return .SetTriggerDescription { context: ctx }
+    }
+    if (ev == "showAlert") {
+        return .ShowAlert { context: ctx }
+    }
+    if (ev == "showOk") {
+        return .ShowOk { context: ctx }
+    }
+    if (ev == "sendToPlugin") {
+        return .SendToPlugin { action, context: ctx, payload }
+    }
+    if (ev == "sendToPropertyInspector") {
+        return .SendToPropertyInspector { action, context: ctx, payload }
+    }
+    if (ev == "openUrl") {
+        return .OpenUrl { url: json_str_field(payload, "url") }
+    }
+    if (ev == "logMessage") {
+        return .LogMessage { message: json_str_field(payload, "message") }
+    }
+    if (ev == "switchToProfile") {
+        return .SwitchToProfile {
+            profile: json_str_field(payload, "profile"),
+            device: json_str_field(fields, "device"),
+        }
+    }
+    .Unknown { event: ev }
+}
+
+/// Encode an `SDKInboundEvent` back to its Elgato wire JSON representation (roundtrip/testing helper).
+pub fn encode_sdk_inbound(ev: SDKInboundEvent) -> str {
+    let root: Map<str, std.json.Value> = Map.new()
+    match ev {
+        .RegisterPlugin { uuid } => {
+            root.insert("event", .Str { value: "registerPlugin" })
+            root.insert("uuid", .Str { value: uuid.clone() })
+        },
+        .RegisterPropertyInspector { uuid } => {
+            root.insert("event", .Str { value: "registerPropertyInspector" })
+            root.insert("uuid", .Str { value: uuid.clone() })
+        },
+        .GetSettings { context } => {
+            root.insert("event", .Str { value: "getSettings" })
+            root.insert("context", .Str { value: context.clone() })
+        },
+        .SetSettings { context, settings } => {
+            root.insert("event", .Str { value: "setSettings" })
+            root.insert("context", .Str { value: context.clone() })
+            root.insert("payload", json_map_to_obj(settings))
+        },
+        .GetGlobalSettings => {
+            root.insert("event", .Str { value: "getGlobalSettings" })
+        },
+        .SetGlobalSettings { settings } => {
+            root.insert("event", .Str { value: "setGlobalSettings" })
+            root.insert("payload", json_map_to_obj(settings))
+        },
+        .SetTitle { context, title, state } => {
+            let p: Map<str, std.json.Value> = Map.new()
+            p.insert("title", .Str { value: title.clone() })
+            if (state is .Some(n)) {
+                p.insert("state", .Number { value: std.json.Number { text: "$n" } })
+            }
+            root.insert("event", .Str { value: "setTitle" })
+            root.insert("context", .Str { value: context.clone() })
+            root.insert("payload", json_map_to_obj(p))
+        },
+        .SetImage { context, image, state } => {
+            let p: Map<str, std.json.Value> = Map.new()
+            p.insert("image", .Str { value: image.clone() })
+            if (state is .Some(n)) {
+                p.insert("state", .Number { value: std.json.Number { text: "$n" } })
+            }
+            root.insert("event", .Str { value: "setImage" })
+            root.insert("context", .Str { value: context.clone() })
+            root.insert("payload", json_map_to_obj(p))
+        },
+        .SetState { context, state } => {
+            let p: Map<str, std.json.Value> = Map.new()
+            p.insert("state", .Number { value: std.json.Number { text: "$state" } })
+            root.insert("event", .Str { value: "setState" })
+            root.insert("context", .Str { value: context.clone() })
+            root.insert("payload", json_map_to_obj(p))
+        },
+        .SetFeedback { context, feedback } => {
+            root.insert("event", .Str { value: "setFeedback" })
+            root.insert("context", .Str { value: context.clone() })
+            root.insert("payload", json_map_to_obj(feedback))
+        },
+        .SetFeedbackLayout { context, layout } => {
+            let p: Map<str, std.json.Value> = Map.new()
+            p.insert("layout", .Str { value: layout.clone() })
+            root.insert("event", .Str { value: "setFeedbackLayout" })
+            root.insert("context", .Str { value: context.clone() })
+            root.insert("payload", json_map_to_obj(p))
+        },
+        .SetTriggerDescription { context } => {
+            root.insert("event", .Str { value: "setTriggerDescription" })
+            root.insert("context", .Str { value: context.clone() })
+        },
+        .ShowAlert { context } => {
+            root.insert("event", .Str { value: "showAlert" })
+            root.insert("context", .Str { value: context.clone() })
+        },
+        .ShowOk { context } => {
+            root.insert("event", .Str { value: "showOk" })
+            root.insert("context", .Str { value: context.clone() })
+        },
+        .SendToPlugin { action, context, payload } => {
+            root.insert("event", .Str { value: "sendToPlugin" })
+            root.insert("action", .Str { value: action.clone() })
+            root.insert("context", .Str { value: context.clone() })
+            root.insert("payload", json_map_to_obj(payload))
+        },
+        .SendToPropertyInspector { action, context, payload } => {
+            root.insert("event", .Str { value: "sendToPropertyInspector" })
+            root.insert("action", .Str { value: action.clone() })
+            root.insert("context", .Str { value: context.clone() })
+            root.insert("payload", json_map_to_obj(payload))
+        },
+        .OpenUrl { url } => {
+            let p: Map<str, std.json.Value> = Map.new()
+            p.insert("url", .Str { value: url.clone() })
+            root.insert("event", .Str { value: "openUrl" })
+            root.insert("payload", json_map_to_obj(p))
+        },
+        .LogMessage { message } => {
+            let p: Map<str, std.json.Value> = Map.new()
+            p.insert("message", .Str { value: message.clone() })
+            root.insert("event", .Str { value: "logMessage" })
+            root.insert("payload", json_map_to_obj(p))
+        },
+        .SwitchToProfile { profile, device } => {
+            let p: Map<str, std.json.Value> = Map.new()
+            p.insert("profile", .Str { value: profile.clone() })
+            root.insert("event", .Str { value: "switchToProfile" })
+            root.insert("device", .Str { value: device.clone() })
+            root.insert("payload", json_map_to_obj(p))
+        },
+        .Unknown { event } => {
+            root.insert("event", .Str { value: event.clone() })
+        },
+    }
+    std.json.encode(json_map_to_obj(root))
+}
+
+priv fn controller_label(c: pc_deck.ControllerType) -> str {
+    match c {
+        .Encoder => "Encoder",
+        .Keypad => "Keypad",
+    }
+}
+
+priv fn coords_json(c: pc_deck.ControllerType, coords: pc_deck.Coordinates, dial_index: i64) -> std.json.Value {
+    let m: Map<str, std.json.Value> = Map.new()
+    if (c == .Encoder) {
+        m.insert("column", .Number { value: std.json.Number { text: "$dial_index" } })
+        m.insert("row", .Number { value: std.json.Number { text: "0" } })
+    } else {
+        m.insert("column", .Number { value: std.json.Number { text: "${coords.col}" } })
+        m.insert("row", .Number { value: std.json.Number { text: "${coords.row}" } })
+    }
+    json_map_to_obj(m)
+}
+
+/// Encode the Elgato `deviceDidConnect` notification sent right after `registerPlugin`.
+pub fn encode_device_did_connect(device_id: str) -> str {
+    let size_map: Map<str, std.json.Value> = Map.new()
+    size_map.insert("columns", .Number { value: std.json.Number { text: "8" } })
+    size_map.insert("rows", .Number { value: std.json.Number { text: "4" } })
+    let info: Map<str, std.json.Value> = Map.new()
+    info.insert("name", .Str { value: "PoundControl Studio" })
+    info.insert("type", .Number { value: std.json.Number { text: "7" } })
+    info.insert("size", json_map_to_obj(size_map))
+    let root: Map<str, std.json.Value> = Map.new()
+    root.insert("event", .Str { value: "deviceDidConnect" })
+    root.insert("device", .Str { value: device_id.clone() })
+    root.insert("deviceInfo", json_map_to_obj(info))
+    std.json.encode(json_map_to_obj(root))
+}
+
+/// Encode `didReceiveGlobalSettings`.
+pub fn encode_did_receive_global_settings(settings: Map<str, std.json.Value>) -> str {
+    let payload: Map<str, std.json.Value> = Map.new()
+    payload.insert("settings", json_map_to_obj(settings))
+    let root: Map<str, std.json.Value> = Map.new()
+    root.insert("event", .Str { value: "didReceiveGlobalSettings" })
+    root.insert("payload", json_map_to_obj(payload))
+    std.json.encode(json_map_to_obj(root))
+}
+
+/// Encode `didReceiveSettings`.
+pub fn encode_did_receive_settings(
+    action_uuid: str,
+    context: str,
+    device_id: str,
+    settings: Map<str, std.json.Value>,
+    controller: pc_deck.ControllerType,
+    coords: pc_deck.Coordinates,
+    dial_index: i64,
+) -> str {
+    let payload: Map<str, std.json.Value> = Map.new()
+    payload.insert("settings", json_map_to_obj(settings))
+    payload.insert("coordinates", coords_json(controller, coords, dial_index))
+    payload.insert("isInMultiAction", .Bool { value: false })
+    payload.insert("controller", .Str { value: controller_label(controller) })
+    let root: Map<str, std.json.Value> = Map.new()
+    root.insert("action", .Str { value: action_uuid.clone() })
+    root.insert("event", .Str { value: "didReceiveSettings" })
+    root.insert("context", .Str { value: context.clone() })
+    root.insert("device", .Str { value: device_id.clone() })
+    root.insert("payload", json_map_to_obj(payload))
+    std.json.encode(json_map_to_obj(root))
+}
+
+/// Encode an inbound PoundControl `ActionEvent` into one or more Elgato SDK outbound WS frames.
+/// For SDK v3+ `dialPress`, emits both `dialDown` and `dialUp`.
+pub fn encode_action_event(ev: pc_plugin.ActionEvent, device_id: str, sdk_version: i64) -> Vec<str> {
+    let payload: Map<str, std.json.Value> = Map.new()
+    payload.insert("settings", json_map_to_obj(ev.settings))
+    payload.insert("coordinates", coords_json(ev.controller, ev.coordinates, ev.dial_index))
+    payload.insert("state", .Number { value: std.json.Number { text: "${ev.state}" } })
+    payload.insert("isInMultiAction", .Bool { value: false })
+    payload.insert("controller", .Str { value: controller_label(ev.controller) })
+
+    if (ev.event_type == .DialRotate) {
+        payload.insert("ticks", .Number { value: std.json.Number { text: "${ev.ticks}" } })
+        payload.insert("pressed", .Bool { value: false })
+    } else if (ev.event_type == .DialPress && sdk_version >= 3) {
+        let out: Vec<str> = []
+        let names: [str; 2] = ["dialDown", "dialUp"]
+        for i in 0..2 {
+            let root: Map<str, std.json.Value> = Map.new()
+            root.insert("action", .Str { value: ev.action_uuid.clone() })
+            root.insert("event", .Str { value: names[i].clone() })
+            root.insert("context", .Str { value: ev.context.clone() })
+            root.insert("device", .Str { value: device_id.clone() })
+            root.insert("payload", json_map_to_obj(payload))
+            out.push(std.json.encode(json_map_to_obj(root)))
+        }
+        return out
+    }
+
+    let root: Map<str, std.json.Value> = Map.new()
+    root.insert("action", .Str { value: ev.action_uuid.clone() })
+    root.insert("event", .Str { value: pc_plugin.event_type_str(ev.event_type) })
+    root.insert("context", .Str { value: ev.context.clone() })
+    root.insert("device", .Str { value: device_id.clone() })
+    root.insert("payload", json_map_to_obj(payload))
+    [std.json.encode(json_map_to_obj(root))]
+}
+
+/// Encode `propertyInspectorDidAppear` / `propertyInspectorDidDisappear`.
+pub fn encode_pi_lifecycle(event_name: str, action_uuid: str, context: str, device_id: str) -> str {
+    let root: Map<str, std.json.Value> = Map.new()
+    root.insert("action", .Str { value: action_uuid.clone() })
+    root.insert("event", .Str { value: event_name.clone() })
+    root.insert("context", .Str { value: context.clone() })
+    root.insert("device", .Str { value: device_id.clone() })
+    std.json.encode(json_map_to_obj(root))
+}
+
+/// Encode `sendToPropertyInspector` or `sendToPlugin`.
+pub fn encode_forward_message(
+    event_name: str,
+    action_uuid: str,
+    context: str,
+    device_id: str,
+    payload: Map<str, std.json.Value>,
+) -> str {
+    let root: Map<str, std.json.Value> = Map.new()
+    root.insert("action", .Str { value: action_uuid.clone() })
+    root.insert("event", .Str { value: event_name.clone() })
+    root.insert("context", .Str { value: context.clone() })
+    root.insert("device", .Str { value: device_id.clone() })
+    root.insert("payload", json_map_to_obj(payload))
+    std.json.encode(json_map_to_obj(root))
+}
+
+/// Build the Elgato `-info` JSON object passed on plugin launch and PI bootstrap.
+pub fn encode_info_object(plugin_uuid: str, plugin_version: str, os_name: str) -> str {
+    let os = ascii_lower(os_name)
+    let platform = if (os == "darwin" || os == "macos") {
+        "mac"
+    } else if (os == "windows") {
+        "windows"
+    } else {
+        "linux"
+    }
+    let app: Map<str, std.json.Value> = Map.new()
+    app.insert("font", .Str { value: "Segoe UI" })
+    app.insert("language", .Str { value: "en" })
+    app.insert("platform", .Str { value: platform })
+    app.insert("platformVersion", .Str { value: "10.0" })
+    app.insert("version", .Str { value: "6.6.0" })
+
+    let plug: Map<str, std.json.Value> = Map.new()
+    plug.insert("uuid", .Str { value: plugin_uuid.clone() })
+    plug.insert("version", .Str { value: plugin_version.clone() })
+
+    let colors: Map<str, std.json.Value> = Map.new()
+    colors.insert("highlightColor", .Str { value: "#38BDF8" })
+    colors.insert("buttonPressedBackgroundColor", .Str { value: "#1E293B" })
+    colors.insert("buttonPressedBorderColor", .Str { value: "#38BDF8" })
+    colors.insert("buttonPressedTextColor", .Str { value: "#FFFFFF" })
+
+    let size_map: Map<str, std.json.Value> = Map.new()
+    size_map.insert("columns", .Number { value: std.json.Number { text: "8" } })
+    size_map.insert("rows", .Number { value: std.json.Number { text: "4" } })
+    let dev: Map<str, std.json.Value> = Map.new()
+    dev.insert("id", .Str { value: VIRTUAL_DEVICE_ID })
+    dev.insert("name", .Str { value: "PoundControl Studio" })
+    dev.insert("size", json_map_to_obj(size_map))
+    dev.insert("type", .Number { value: std.json.Number { text: "7" } })
+
+    let root: Map<str, std.json.Value> = Map.new()
+    root.insert("application", json_map_to_obj(app))
+    root.insert("plugin", json_map_to_obj(plug))
+    root.insert("devicePixelRatio", .Number { value: std.json.Number { text: "2" } })
+    root.insert("colors", json_map_to_obj(colors))
+    root.insert("devices", json_vec_to_list([json_map_to_obj(dev)]))
+    std.json.encode(json_map_to_obj(root))
+}
+
+/// Side-effect command produced by the `.sdPlugin` protocol state machine.
+/// Callers (`pc-app` / WS server loop) execute these against the active WS peers and deck engine.
+@derive(std.Eq, std.Show)
+pub enum HostEventOut {
+    SendToPeer { peer_id: str, json: str }
+    UpdateVisual { context: str, patch: pc_plugin.VisualPatch }
+    SaveSettings { context: str, settings: Map<str, std.json.Value> }
+    SaveGlobalSettings { plugin_uuid: str, settings: Map<str, std.json.Value> }
+    OpenUrl { url: str }
+    Log { plugin_uuid: str, message: str }
+    SwitchProfile { profile: str }
+    StatusChanged
+}
+
+/// Type of connected WebSocket peer.
+@derive(std.Eq, Copy, std.Show)
+pub enum PeerKind {
+    Unregistered,
+    Plugin,
+    PropertyInspector,
+}
+
+/// Tracks one connected WebSocket peer in the host state machine.
+@derive(std.Eq, std.Show)
+pub struct PeerInfo {
+    pub peer_id: str,
+    pub kind: PeerKind,
+    pub plugin_uuid: str,
+    pub token: str,
+    pub pi_ctx_id: str,
+    pub action_uuid: str,
+}
+
+/// Active Property Inspector session state.
+@derive(std.Eq, std.Show)
+pub struct PISession {
+    pub token: str,
+    pub plugin_uuid: str,
+    pub action_uuid: str,
+    pub ctx_id: str,
+    pub controller: pc_deck.ControllerType,
+    pub coords: pc_deck.Coordinates,
+    pub dial: i64,
+    pub settings: Map<str, std.json.Value>,
+    pub pi_rel_path: str,
+}
+
+/// Runtime tracking entry for one discovered `.sdPlugin` bundle.
+pub struct PluginInstance {
+    pub bundle: LoadedBundle,
+    pub launch_token: str,
+    pub state: PluginRunState,
+    pub err_msg: str,
+    pub pid: i64,
+    pub connected_peer_id: str,
+}
+
+/// Stateless-I/O protocol host & lifecycle state machine for Elgato `.sdPlugin` plugins.
+/// Handles discovery, registration, event routing, visual patch callbacks, settings relay,
+/// PI HTML bootstrap injection, and launching PIs via `pc_platform.open_property_inspector`.
+pub struct Provider {
+    pub default_plugins_dir: str,
+    pub managed_node_dir: str,
+    pub port: i64,
+    pub os_name: str,
+    pub plugins: Map<str, PluginInstance>,
+    pub plugin_tokens: Map<str, str>,      // launch_token -> plugin_uuid
+    pub action_to_plugin: Map<str, str>,   // action_uuid -> plugin_uuid
+    pub active_slots: Map<str, pc_plugin.ActionEvent>,
+    pub global_settings: Map<str, Map<str, std.json.Value>>,
+    pub peers: Map<str, PeerInfo>,
+    pub pi_sessions: Map<str, PISession>,
+    pub pi_order: Vec<str>,
+    pub pi_peers: Map<str, str>,           // pi_token -> peer_id
+    pub market_pages: Map<str, str>,
+    pub market_order: Vec<str>,
+}
+
+/// Construct a new `.sdPlugin` `Provider`.
+pub fn new_provider(default_plugins_dir: str, managed_node_dir: str, os_name: str) -> Provider {
+    Provider {
+        default_plugins_dir: default_plugins_dir.trim(),
+        managed_node_dir: managed_node_dir.trim(),
+        port: 0,
+        os_name: os_name.clone(),
+        plugins: Map.new(),
+        plugin_tokens: Map.new(),
+        action_to_plugin: Map.new(),
+        active_slots: Map.new(),
+        global_settings: Map.new(),
+        peers: Map.new(),
+        pi_sessions: Map.new(),
+        pi_order: [],
+        pi_peers: Map.new(),
+        market_pages: Map.new(),
+        market_order: [],
+    }
+}
+
+/// Register a loaded bundle in this provider (assigning a launch token and indexing actions).
+pub fn Provider.register_bundle(
+    mut p: Provider,
+    bundle: LoadedBundle,
+    launch_token: str,
+    initial_state: PluginRunState,
+) {
+    let tok = launch_token.trim()
+    let uuid = bundle.uuid.clone()
+    let actions = bundle.actions.view_of()
+    for i in 0..actions.len() {
+        let act_uuid = actions[i].uuid
+        if (!p.action_to_plugin.contains(act_uuid)) {
+            p.action_to_plugin.insert(act_uuid.clone(), uuid.clone())
+        }
+    }
+    p.plugin_tokens.insert(tok.clone(), uuid.clone())
+    p.plugins.insert(uuid, PluginInstance {
+        bundle: clone_bundle(bundle),
+        launch_token: tok,
+        state: initial_state,
+        err_msg: "",
+        pid: 0,
+        connected_peer_id: "",
+    })
+}
+
+/// Update Node.js runtime readiness for a plugin instance.
+pub fn Provider.apply_node_status(mut p: Provider, plugin_uuid: str, node: NodeRuntimeInfo) {
+    if (p.plugins.lookup(plugin_uuid) is .Some(inst)) {
+        if (!inst.bundle.is_node) {
+            return
+        }
+        if (node.usable) {
+            inst.state = .Starting
+            inst.err_msg = ""
+        } else {
+            inst.state = .NeedsNode
+            inst.err_msg = if (node.error.is_empty()) {
+                "Requires Node.js >= v${inst.bundle.min_node_major}"
+            } else {
+                node.error.clone()
+            }
+        }
+        p.plugins.insert(plugin_uuid.clone(), inst)
+    }
+}
+
+/// Check whether `action_uuid` belongs to a Node.js plugin waiting for a runtime install.
+pub fn Provider.needs_node_for_action(p: Provider, action_uuid: str) -> Option<i64> {
+    let .Some(pid) = p.action_to_plugin.lookup(action_uuid) else {
+        return .None
+    }
+    let .Some(inst) = p.plugins.lookup(pid) else {
+        return .None
+    }
+    if (inst.state == .NeedsNode) {
+        return .Some(inst.bundle.min_node_major)
+    }
+    .None
+}
+
+/// Return sorted status snapshots for all loaded `.sdPlugin` bundles.
+pub fn Provider.plugin_statuses(p: Provider) -> Vec<PluginStatus> {
+    let out: Vec<PluginStatus> = []
+    p.plugins.for_each { _, inst =>
+        out.push(PluginStatus {
+            uuid: inst.bundle.uuid.clone(),
+            name: inst.bundle.manifest.name.clone(),
+            version: inst.bundle.manifest.version.clone(),
+            author: inst.bundle.manifest.author.clone(),
+            dir: inst.bundle.dir.clone(),
+            is_node: inst.bundle.is_node,
+            min_node_major: inst.bundle.min_node_major,
+            action_count: inst.bundle.actions.len().to_i64(),
+            state: inst.state,
+            connected: !inst.connected_peer_id.is_empty(),
+            pid: inst.pid,
+            error: inst.err_msg.clone(),
+        })
+    }
+    out.sort_by { a, b =>
+        let an = ascii_lower(a.name)
+        let bn = ascii_lower(b.name)
+        if (an < bn) {
+            .Less
+        } else if (an > bn) {
+            .Greater
+        } else if (a.uuid < b.uuid) {
+            .Less
+        } else if (a.uuid > b.uuid) {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+    out
+}
+
+/// Return unified `pc_plugin.Manifest` list for all registered bundles.
+pub fn Provider.manifests(p: Provider) -> Vec<pc_plugin.Manifest> {
+    let out: Vec<pc_plugin.Manifest> = []
+    p.plugins.for_each { _, inst =>
+        out.push(inst.bundle.to_plugin_manifest())
+    }
+    out
+}
+
+/// Return all registered `pc_plugin.ActionDescriptor` entries.
+pub fn Provider.actions(p: Provider) -> Vec<pc_plugin.ActionDescriptor> {
+    let out: Vec<pc_plugin.ActionDescriptor> = []
+    p.plugins.for_each { _, inst =>
+        let acts = inst.bundle.actions.view_of()
+        for i in 0..acts.len() {
+            out.push(pc_plugin.clone_action(acts[i]))
+        }
+    }
+    out
+}
+
+/// Route a PoundControl `ActionEvent` into outbound SDK WS frames (or record lifecycle state).
+pub fn Provider.dispatch_event(mut p: Provider, ev: pc_plugin.ActionEvent) -> Vec<HostEventOut> fails { SDPluginError } {
+    let .Some(pid) = p.action_to_plugin.lookup(ev.action_uuid) else {
+        fail .NotFound { what: "sdplugin action '${ev.action_uuid}'" }
+    }
+    let .Some(inst) = p.plugins.lookup(pid) else {
+        fail .NotFound { what: "sdplugin instance '$pid'" }
+    }
+
+    if (ev.event_type == .WillDisappear) {
+        let _ = p.active_slots.remove(ev.context)
+    } else if (ev.event_type == .WillAppear || ev.event_type == .SettingsChanged) {
+        p.active_slots.insert(ev.context.clone(), clone_action_event(ev))
+    } else if (p.active_slots.lookup(ev.context) is .Some(cur)) {
+        cur.settings = clone_json_object(ev.settings)
+        cur.state = ev.state
+        p.active_slots.insert(ev.context.clone(), cur)
+    }
+
+    let is_lifecycle = ev.event_type == .WillAppear
+        || ev.event_type == .SettingsChanged
+        || ev.event_type == .WillDisappear
+
+    if (inst.state == .NeedsNode) {
+        if (is_lifecycle) {
+            return []
+        }
+        fail .NeedsNode {
+            min_major: inst.bundle.min_node_major,
+            detail: "${inst.bundle.manifest.name} requires Node.js runtime",
+        }
+    }
+    if (inst.connected_peer_id.is_empty()) {
+        if (is_lifecycle) {
+            return []
+        }
+        fail .ProtocolError { detail: "${inst.bundle.manifest.name} plugin is not connected" }
+    }
+
+    let frames = encode_action_event(ev, VIRTUAL_DEVICE_ID, inst.bundle.manifest.sdk_version)
+    let out: Vec<HostEventOut> = []
+    for i in 0..frames.len() {
+        out.push(.SendToPeer {
+            peer_id: inst.connected_peer_id.clone(),
+            json: frames[i].clone(),
+        })
+    }
+    out
+}
+
+priv fn clone_action_event(ev: pc_plugin.ActionEvent) -> pc_plugin.ActionEvent {
+    pc_plugin.ActionEvent {
+        event_type: ev.event_type,
+        context: ev.context.clone(),
+        action_uuid: ev.action_uuid.clone(),
+        controller: ev.controller,
+        coordinates: ev.coordinates,
+        dial_index: ev.dial_index,
+        settings: clone_json_object(ev.settings),
+        state: ev.state,
+        ticks: ev.ticks,
+    }
+}
+
+/// Process a WebSocket disconnect for `peer_id`.
+pub fn Provider.handle_peer_disconnect(mut p: Provider, peer_id: str) -> Vec<HostEventOut> {
+    let .Some(peer) = p.peers.remove(peer_id) else {
+        return []
+    }
+    let out: Vec<HostEventOut> = []
+    match peer.kind {
+        .Plugin => {
+            if (p.plugins.lookup(peer.plugin_uuid) is .Some(inst)) {
+                if (inst.connected_peer_id == peer_id) {
+                    inst.connected_peer_id = ""
+                    p.plugins.insert(peer.plugin_uuid.clone(), inst)
+                    out.push(.StatusChanged)
+                }
+            }
+        },
+        .PropertyInspector => {
+            if (p.pi_peers.lookup(peer.token) is .Some(cur) && cur == peer_id) {
+                let _ = p.pi_peers.remove(peer.token)
+            }
+            if (p.plugins.lookup(peer.plugin_uuid) is .Some(inst) && !inst.connected_peer_id.is_empty()) {
+                out.push(.SendToPeer {
+                    peer_id: inst.connected_peer_id,
+                    json: encode_pi_lifecycle("propertyInspectorDidDisappear", peer.action_uuid, peer.pi_ctx_id, VIRTUAL_DEVICE_ID),
+                })
+            }
+        },
+        .Unregistered => {},
+    }
+    out
+}
+
+/// Process one inbound SDK WebSocket JSON message from `peer_id` and return all
+/// outbound commands (WS frames, live visual patches, persistence writes, URL opens, logs).
+pub fn Provider.handle_inbound(
+    mut p: Provider,
+    peer_id: str,
+    raw_json: str,
+) -> Vec<HostEventOut> fails { SDPluginError } {
+    let msg = decode_sdk_inbound(raw_json)?
+    let peer = match p.peers.lookup(peer_id) {
+        .Some(existing) => existing,
+        .None => PeerInfo {
+            peer_id: peer_id.clone(),
+            kind: .Unregistered,
+            plugin_uuid: "",
+            token: "",
+            pi_ctx_id: "",
+            action_uuid: "",
+        },
+    }
+    let out: Vec<HostEventOut> = []
+
+    match msg {
+        .RegisterPlugin { uuid } => {
+            let tok = uuid.trim()
+            let plug_uuid = match p.plugin_tokens.lookup(tok) {
+                .Some(id) => id,
+                .None => if (p.plugins.contains(tok)) { tok.clone() } else { return [] },
+            }
+            let .Some(inst) = p.plugins.lookup(plug_uuid) else {
+                return []
+            }
+            let sdk_ver = inst.bundle.manifest.sdk_version
+            peer.kind = .Plugin
+            peer.plugin_uuid = plug_uuid.clone()
+            peer.token = tok
+            p.peers.insert(peer_id.clone(), peer)
+
+            inst.connected_peer_id = peer_id.clone()
+            inst.state = .Running
+            inst.err_msg = ""
+            p.plugins.insert(plug_uuid.clone(), inst)
+
+            let gs = match p.global_settings.lookup(plug_uuid) {
+                .Some(m) => clone_json_object(m),
+                .None => Map.new(),
+            }
+            out.push(.SendToPeer {
+                peer_id: peer_id.clone(),
+                json: encode_device_did_connect(VIRTUAL_DEVICE_ID),
+            })
+            out.push(.SendToPeer {
+                peer_id: peer_id.clone(),
+                json: encode_did_receive_global_settings(gs),
+            })
+            p.active_slots.for_each { _, ev =>
+                if (p.action_to_plugin.lookup(ev.action_uuid) is .Some(owner) && owner == plug_uuid) {
+                    let frames = encode_action_event(ev, VIRTUAL_DEVICE_ID, sdk_ver)
+                    for i in 0..frames.len() {
+                        out.push(.SendToPeer { peer_id: peer_id.clone(), json: frames[i].clone() })
+                    }
+                }
+            }
+            out.push(.StatusChanged)
+        },
+
+        .RegisterPropertyInspector { uuid } => {
+            let tok = uuid.trim()
+            let .Some(sess) = p.pi_sessions.lookup(tok) else {
+                return []
+            }
+            peer.kind = .PropertyInspector
+            peer.plugin_uuid = sess.plugin_uuid.clone()
+            peer.token = tok.clone()
+            peer.pi_ctx_id = sess.ctx_id.clone()
+            peer.action_uuid = sess.action_uuid.clone()
+            p.peers.insert(peer_id.clone(), peer)
+            p.pi_peers.insert(tok, peer_id.clone())
+
+            if (p.plugins.lookup(sess.plugin_uuid) is .Some(inst) && !inst.connected_peer_id.is_empty()) {
+                out.push(.SendToPeer {
+                    peer_id: inst.connected_peer_id,
+                    json: encode_pi_lifecycle("propertyInspectorDidAppear", sess.action_uuid, sess.ctx_id, VIRTUAL_DEVICE_ID),
+                })
+            }
+        },
+
+        .GetSettings { context } => {
+            if (context.is_empty()) {
+                return []
+            }
+            if (p.active_slots.lookup(context) is .Some(ev)) {
+                out.push(.SendToPeer {
+                    peer_id: peer_id.clone(),
+                    json: encode_did_receive_settings(ev.action_uuid, context, VIRTUAL_DEVICE_ID, ev.settings, ev.controller, ev.coordinates, ev.dial_index),
+                })
+            } else if (peer.kind == .PropertyInspector && p.pi_sessions.lookup(peer.token) is .Some(sess)) {
+                out.push(.SendToPeer {
+                    peer_id: peer_id.clone(),
+                    json: encode_did_receive_settings(sess.action_uuid, context, VIRTUAL_DEVICE_ID, sess.settings, sess.controller, sess.coords, sess.dial),
+                })
+            }
+        },
+
+        .SetSettings { context, settings } => {
+            if (context.is_empty()) {
+                return []
+            }
+            let act_uuid = ""
+            let ctrl: pc_deck.ControllerType = .Keypad
+            let coords = pc_deck.Coordinates { row: 0, col: 0 }
+            let dial: i64 = 0
+            let plug_uuid = peer.plugin_uuid.clone()
+            if (p.active_slots.lookup(context) is .Some(ev)) {
+                ev.settings = clone_json_object(settings)
+                act_uuid = ev.action_uuid.clone()
+                ctrl = ev.controller
+                coords = ev.coordinates
+                dial = ev.dial_index
+                if (p.action_to_plugin.lookup(ev.action_uuid) is .Some(owner)) {
+                    plug_uuid = owner
+                }
+                p.active_slots.insert(context.clone(), ev)
+            }
+            let updated_sessions: Vec<(str, PISession)> = []
+            p.pi_sessions.for_each { tok, s =>
+                if (s.ctx_id == context) {
+                    let s_copy = PISession {
+                        token: s.token.clone(),
+                        plugin_uuid: s.plugin_uuid.clone(),
+                        action_uuid: s.action_uuid.clone(),
+                        ctx_id: s.ctx_id.clone(),
+                        controller: s.controller,
+                        coords: s.coords,
+                        dial: s.dial,
+                        settings: clone_json_object(settings),
+                        pi_rel_path: s.pi_rel_path.clone(),
+                    }
+                    updated_sessions.push((tok.clone(), s_copy))
+                }
+            }
+            for si in 0..updated_sessions.len() {
+                let (tok, s_copy) = updated_sessions[si]
+                let owned_s = PISession {
+                    token: s_copy.token.clone(),
+                    plugin_uuid: s_copy.plugin_uuid.clone(),
+                    action_uuid: s_copy.action_uuid.clone(),
+                    ctx_id: s_copy.ctx_id.clone(),
+                    controller: s_copy.controller,
+                    coords: s_copy.coords,
+                    dial: s_copy.dial,
+                    settings: clone_json_object(s_copy.settings),
+                    pi_rel_path: s_copy.pi_rel_path.clone(),
+                }
+                p.pi_sessions.insert(tok.clone(), owned_s)
+            }
+            out.push(.SaveSettings {
+                context: context.clone(),
+                settings: clone_json_object(settings),
+            })
+            let relay_json = encode_did_receive_settings(act_uuid, context, VIRTUAL_DEVICE_ID, settings, ctrl, coords, dial)
+            if (peer.kind != .Plugin && p.plugins.lookup(plug_uuid) is .Some(inst) && !inst.connected_peer_id.is_empty()) {
+                out.push(.SendToPeer { peer_id: inst.connected_peer_id, json: relay_json.clone() })
+            }
+            p.pi_peers.for_each { tok, pi_pid =>
+                if (pi_pid != peer_id && p.pi_sessions.lookup(tok) is .Some(s) && s.ctx_id == context) {
+                    out.push(.SendToPeer { peer_id: pi_pid.clone(), json: relay_json.clone() })
+                }
+            }
+        },
+
+        .GetGlobalSettings => {
+            if (peer.plugin_uuid.is_empty()) {
+                return []
+            }
+            let gs = match p.global_settings.lookup(peer.plugin_uuid) {
+                .Some(m) => clone_json_object(m),
+                .None => Map.new(),
+            }
+            out.push(.SendToPeer {
+                peer_id: peer_id.clone(),
+                json: encode_did_receive_global_settings(gs),
+            })
+        },
+
+        .SetGlobalSettings { settings } => {
+            if (peer.plugin_uuid.is_empty()) {
+                return []
+            }
+            p.global_settings.insert(peer.plugin_uuid.clone(), clone_json_object(settings))
+            out.push(.SaveGlobalSettings {
+                plugin_uuid: peer.plugin_uuid.clone(),
+                settings: clone_json_object(settings),
+            })
+            let relay_json = encode_did_receive_global_settings(settings)
+            if (p.plugins.lookup(peer.plugin_uuid) is .Some(inst) && !inst.connected_peer_id.is_empty() && inst.connected_peer_id != peer_id) {
+                out.push(.SendToPeer { peer_id: inst.connected_peer_id, json: relay_json.clone() })
+            }
+            p.pi_peers.for_each { tok, pi_pid =>
+                if (pi_pid != peer_id && p.pi_sessions.lookup(tok) is .Some(s) && s.plugin_uuid == peer.plugin_uuid) {
+                    out.push(.SendToPeer { peer_id: pi_pid.clone(), json: relay_json.clone() })
+                }
+            }
+        },
+
+        .SetTitle { context, title, state } => {
+            if (context.is_empty()) {
+                return []
+            }
+            if (state is .Some(want_st) && p.active_slots.lookup(context) is .Some(ev) && want_st != ev.state) {
+                return []
+            }
+            let patch = pc_plugin.empty_visual_patch()
+            patch.title = .Some(title)
+            out.push(.UpdateVisual { context, patch })
+        },
+
+        .SetImage { context, image, state } => {
+            if (context.is_empty()) {
+                return []
+            }
+            if (state is .Some(want_st) && p.active_slots.lookup(context) is .Some(ev) && want_st != ev.state) {
+                return []
+            }
+            let img_uri = image.trim()
+            if (!img_uri.is_empty() && !ascii_lower(img_uri).starts_with("data:")) {
+                if (p.plugins.lookup(peer.plugin_uuid) is .Some(inst)) {
+                    img_uri = match resolve_asset_path(inst.bundle.dir, img_uri) {
+                        .Some(abs) => abs,
+                        .None => "",
+                    }
+                }
+            }
+            let patch = pc_plugin.empty_visual_patch()
+            patch.image_uri = .Some(img_uri)
+            out.push(.UpdateVisual { context, patch })
+        },
+
+        .SetState { context, state } => {
+            if (context.is_empty()) {
+                return []
+            }
+            if (p.active_slots.lookup(context) is .Some(cur)) {
+                cur.state = state
+                p.active_slots.insert(context.clone(), cur)
+            }
+            let patch = pc_plugin.empty_visual_patch()
+            patch.state = .Some(state)
+            out.push(.UpdateVisual { context, patch })
+        },
+
+        .SetFeedback { context, feedback } => {
+            if (context.is_empty() || feedback.is_empty()) {
+                return []
+            }
+            let patch = pc_plugin.empty_visual_patch()
+            patch.feedback = clone_json_object(feedback)
+            let val_str = json_str_field(feedback, "value")
+            if (!val_str.is_empty()) {
+                patch.subtitle = .Some(val_str)
+            }
+            out.push(.UpdateVisual { context, patch })
+        },
+
+        .SetFeedbackLayout { .. } => {},
+        .SetTriggerDescription { .. } => {},
+
+        .ShowAlert { context } => {
+            if (!context.is_empty()) {
+                let patch = pc_plugin.empty_visual_patch()
+                patch.flash = "alert"
+                out.push(.UpdateVisual { context, patch })
+            }
+        },
+
+        .ShowOk { context } => {
+            if (!context.is_empty()) {
+                let patch = pc_plugin.empty_visual_patch()
+                patch.flash = "ok"
+                out.push(.UpdateVisual { context, patch })
+            }
+        },
+
+        .SendToPlugin { action, context, payload } => {
+            if (!peer.plugin_uuid.is_empty() && p.plugins.lookup(peer.plugin_uuid) is .Some(inst) && !inst.connected_peer_id.is_empty()) {
+                out.push(.SendToPeer {
+                    peer_id: inst.connected_peer_id,
+                    json: encode_forward_message("sendToPlugin", action, context, VIRTUAL_DEVICE_ID, payload),
+                })
+            }
+        },
+
+        .SendToPropertyInspector { action, context, payload } => {
+            let fwd_json = encode_forward_message("sendToPropertyInspector", action, context, VIRTUAL_DEVICE_ID, payload)
+            p.pi_peers.for_each { tok, pi_pid =>
+                if (p.pi_sessions.lookup(tok) is .Some(s) && s.plugin_uuid == peer.plugin_uuid && (context.is_empty() || s.ctx_id == context)) {
+                    out.push(.SendToPeer { peer_id: pi_pid.clone(), json: fwd_json.clone() })
+                }
+            }
+        },
+
+        .OpenUrl { url } => {
+            let trimmed = url.trim()
+            if (!trimmed.is_empty()) {
+                out.push(.OpenUrl { url: trimmed })
+            }
+        },
+
+        .LogMessage { message } => {
+            out.push(.Log {
+                plugin_uuid: peer.plugin_uuid.clone(),
+                message,
+            })
+        },
+
+        .SwitchToProfile { profile, .. } => {
+            let trimmed = profile.trim()
+            if (!trimmed.is_empty()) {
+                out.push(.SwitchProfile { profile: trimmed })
+            }
+        },
+
+        .Unknown { .. } => {},
+    }
+    out
+}
+
+/// Create a Property Inspector session token & loopback URL for `action_uuid`.
+pub fn Provider.create_pi_session(
+    mut p: Provider,
+    ctx_id: str,
+    action_uuid: str,
+    controller: pc_deck.ControllerType,
+    coords: pc_deck.Coordinates,
+    dial: i64,
+    settings: Map<str, std.json.Value>,
+) -> Option<(pc_plugin.PropertyInspectorSession, str)> needs { std.sys.Random } {
+    if (p.port <= 0) {
+        return .None
+    }
+    let .Some(pid) = p.action_to_plugin.lookup(action_uuid) else {
+        return .None
+    }
+    let .Some(inst) = p.plugins.lookup(pid) else {
+        return .None
+    }
+    let .Some(pi_rel) = inst.bundle.action_pi.lookup(action_uuid) else {
+        return .None
+    }
+    if (pi_rel.is_empty()) {
+        return .None
+    }
+
+    let token = new_token()
+    p.pi_sessions.insert(token.clone(), PISession {
+        token: token.clone(),
+        plugin_uuid: pid.clone(),
+        action_uuid: action_uuid.clone(),
+        ctx_id: ctx_id.clone(),
+        controller,
+        coords,
+        dial,
+        settings: clone_json_object(settings),
+        pi_rel_path: pi_rel.clone(),
+    })
+    p.pi_order.push(token.clone())
+    if (p.pi_order.len() > MAX_PI_SESSIONS) {
+        let evict = p.pi_order[0].clone()
+        let next_order: Vec<str> = Vec.with_capacity<str>(p.pi_order.len() - 1)
+        for i in 1..p.pi_order.len() {
+            next_order.push(p.pi_order[i].clone())
+        }
+        p.pi_order = next_order
+        let _ = p.pi_sessions.remove(evict)
+    }
+
+    let title = inst.bundle.manifest.name.clone()
+    let acts = inst.bundle.actions.view_of()
+    for i in 0..acts.len() {
+        if (acts[i].uuid == action_uuid) {
+            title = "${acts[i].name} — Property Inspector"
+            break
+        }
+    }
+
+    let url = "http://127.0.0.1:${p.port}/pi/${url_encode_segment(pid)}/${escape_url_path_segments(pi_rel)}?token=${url_encode_segment(token)}"
+    .Some((pc_plugin.PropertyInspectorSession { title, url }, token))
+}
+
+/// Inject the Elgato/OpenAction WebSocket bootstrap `<script>` right before `</body>`.
+pub fn inject_pi_bootstrap(
+    html_text: str,
+    port: i64,
+    plugin_uuid: str,
+    plugin_version: str,
+    os_name: str,
+    sess: PISession,
+) -> str {
+    let info_json = encode_info_object(plugin_uuid, plugin_version, os_name)
+    let action_payload: Map<str, std.json.Value> = Map.new()
+    action_payload.insert("settings", json_map_to_obj(sess.settings))
+    action_payload.insert("coordinates", coords_json(sess.controller, sess.coords, sess.dial))
+    action_payload.insert("controller", .Str { value: controller_label(sess.controller) })
+    let action_obj: Map<str, std.json.Value> = Map.new()
+    action_obj.insert("action", .Str { value: sess.action_uuid.clone() })
+    action_obj.insert("context", .Str { value: sess.ctx_id.clone() })
+    action_obj.insert("device", .Str { value: VIRTUAL_DEVICE_ID })
+    action_obj.insert("payload", json_map_to_obj(action_payload))
+    let action_info_json = std.json.encode(json_map_to_obj(action_obj))
+
+    let tok_js = std.json.encode(sess.token)
+    let info_js = std.json.encode(info_json)
+    let act_js = std.json.encode(action_info_json)
+    let script = "<script>(function(){var p=$port,u=$tok_js,e=\"registerPropertyInspector\",i=$info_js,a=$act_js;function boot(){if(typeof window.connectOpenActionSocket===\"function\"){window.connectOpenActionSocket(p,u,e,i,a);}else if(typeof window.connectElgatoStreamDeckSocket===\"function\"){window.connectElgatoStreamDeckSocket(p,u,e,i,a);}}if(document.readyState===\"loading\"){document.addEventListener(\"DOMContentLoaded\",boot);}else{setTimeout(boot,0);}})();</script>"
+
+    let lower = ascii_lower(html_text)
+    let idx: Option<u64> = .None
+    let search_from: u64 = 0
+    while (search_from < lower.len()) {
+        let pos = lower.find_from("</body>", search_from) catch { NotFound => break }
+        idx = .Some(pos)
+        search_from = pos + 7
+    }
+    match idx {
+        .Some(pos) => "${html_text[0..pos]}$script${html_text[pos..html_text.len()]}",
+        .None => "$html_text$script",
+    }
+}
+
+/// Serve a Property Inspector asset from `bundle_dir` with traversal guard and HTML bootstrap injection.
+/// Returns `(http_status, content_type, body)`.
+pub fn Provider.serve_pi_asset(
+    p: Provider,
+    plugin_uuid: str,
+    rel_path: str,
+    token: str,
+) -> (i64, str, str) needs { std.sys.Fs } {
+    let .Some(inst) = p.plugins.lookup(plugin_uuid) else {
+        return (404, "text/plain; charset=utf-8", "not found")
+    }
+    let .Some(abs_path) = resolve_asset_path(inst.bundle.dir, rel_path) else {
+        return (403, "text/plain; charset=utf-8", "forbidden")
+    }
+    let body = std.sys.Fs.read_text(abs_path) catch {
+        std.sys.IoError { .. } => return (404, "text/plain; charset=utf-8", "not found"),
+        std.Malformed => return (500, "text/plain; charset=utf-8", "invalid utf-8"),
+    }
+    let ext = path_ext_lower(abs_path)
+    let ctype = mime_type_for_ext(ext)
+    if ((ext == ".html" || ext == ".htm") && !token.trim().is_empty()) {
+        if (p.pi_sessions.lookup(token.trim()) is .Some(sess) && sess.plugin_uuid == plugin_uuid) {
+            if (p.active_slots.lookup(sess.ctx_id) is .Some(slot_ev)) {
+                sess.settings = clone_json_object(slot_ev.settings)
+            }
+            body = inject_pi_bootstrap(body, p.port, inst.bundle.uuid, inst.bundle.manifest.version, p.os_name, sess)
+        }
+    }
+    (200, ctype, body)
+}
+
+/// Launch an action's HTML Property Inspector using `pc_platform.open_property_inspector`
+/// (native Edge WebView2 with feature-reduction flags + 0x8007139F retry fallback on Windows,
+/// clean system browser fallback on Linux or when WebView2 is unavailable).
+pub fn Provider.open_action_pi(
+    mut p: Provider,
+    mut viewer_state: pc_platform.PIViewerState,
+    ctx_id: str,
+    action_uuid: str,
+    controller: pc_deck.ControllerType,
+    coords: pc_deck.Coordinates,
+    dial: i64,
+    settings: Map<str, std.json.Value>,
+) -> (pc_platform.PIOpenMode, pc_plugin.PropertyInspectorSession) needs {
+    pc_platform.WebView2Sys,
+    pc_platform.PlatformDriverSys,
+    std.sys.Process,
+    std.sys.Random
+} fails { SDPluginError } {
+    let .Some((session, _tok)) = p.create_pi_session(ctx_id, action_uuid, controller, coords, dial, settings) else {
+        fail .NotFound { what: "Property Inspector for action '$action_uuid'" }
+    }
+    let mode = pc_platform.open_property_inspector(
+        mut viewer_state,
+        session.title,
+        session.url,
+        pc_platform.DEFAULT_PI_WIDTH,
+        pc_platform.DEFAULT_PI_HEIGHT,
+    ) catch {
+        err => fail .PIViewerFailed { detail: err.message }
+    }
+    (mode, session)
+}
+
+/// Close all open WebView2 Property Inspector windows via `pc_platform`.
+pub fn close_all_pi(mut viewer_state: pc_platform.PIViewerState) needs { pc_platform.WebView2Sys } {
+    pc_platform.close_all_property_inspectors(mut viewer_state)
+}

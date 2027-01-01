@@ -1,0 +1,360 @@
+namespace pc_sdplugin
+
+// Safe .streamDeckPlugin / .zip bundle installer using Blood's `zip` package.
+// Enforces zip-slip guards, size/entry caps, OS compatibility checks, and atomic staging.
+// Ported from pkg/sdplugin/installer.go.
+
+pub const MAX_PLUGIN_ARCHIVE_BYTES: u64 = 100 * 1024 * 1024
+pub const MAX_PLUGIN_UNCOMPRESSED_BYTES: u64 = 256 * 1024 * 1024
+pub const MAX_PLUGIN_FILE_BYTES: u64 = 64 * 1024 * 1024
+pub const MAX_PLUGIN_ARCHIVE_FILES: u64 = 10000
+
+/// Report whether `plugin_dir` resides strictly inside `default_plugins_dir`.
+pub fn is_user_managed_plugin(default_plugins_dir: str, plugin_dir: str) -> bool {
+    let base = default_plugins_dir.trim()
+    let target = plugin_dir.trim()
+    if (base.is_empty() || target.is_empty()) {
+        return false
+    }
+    is_subpath_of(base, target)
+}
+
+/// Sanitize a plugin UUID into a safe folder basename (without `.sdPlugin` suffix).
+pub fn sanitize_bundle_folder_name(uuid: str) -> str {
+    let trimmed = trim_suffix(trim_suffix(uuid.trim(), ".sdPlugin"), ".sdplugin")
+    let out = std.bytes.Bytes.with_capacity(trimmed.len())
+    for i in 0..trimmed.len() {
+        let b = trimmed.byte(i)
+        let ok = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '.' || b == '-' || b == '_'
+        if (ok) {
+            out.push_byte(b)
+        } else {
+            out.push_byte('_')
+        }
+    }
+    let s = out.to_str() catch { std.Malformed { .. } => "plugin" }
+    let start: u64 = 0
+    while (start < s.len() && s.byte(start) == '.') {
+        start += 1
+    }
+    let end = s.len()
+    while (end > start && s.byte(end - 1) == '.') {
+        end -= 1
+    }
+    if (start >= end) {
+        return "plugin"
+    }
+    s[start..end].clone()
+}
+
+/// Validate an archive member path, rejecting zip-slip (`..`), leading `/`,
+/// Windows drive prefixes (`C:/`), and NUL bytes.
+pub fn clean_archive_member_path(raw: str) -> Option<str> {
+    clean_relative_segments(raw)
+}
+
+/// Check whether a zip entry represents a directory marker.
+priv fn is_zip_dir_entry(entry: zip.Entry) -> bool {
+    entry.path.ends_with("/") || entry.path.ends_with("\\")
+}
+
+/// Safely extract a `.streamDeckPlugin`/`.zip` archive byte slice into `dst_root`
+/// using `std.sys.Fs` (MemFs-friendly). Rejects zip-slip and enforces byte/file limits.
+pub fn extract_zip_safely(
+    archive_bytes: [u8],
+    dst_root: str,
+) -> () needs { std.sys.Fs } fails { SDPluginError } {
+    if (archive_bytes.len() == 0) {
+        fail .InvalidArchive { detail: "empty archive" }
+    }
+    if (archive_bytes.len() > MAX_PLUGIN_ARCHIVE_BYTES) {
+        fail .PayloadTooLarge { size: archive_bytes.len(), limit: MAX_PLUGIN_ARCHIVE_BYTES }
+    }
+    let opts = zip.Options {
+        max_archive_bytes: MAX_PLUGIN_ARCHIVE_BYTES,
+        max_entries: MAX_PLUGIN_ARCHIVE_FILES,
+        max_entry_bytes: MAX_PLUGIN_FILE_BYTES,
+        max_inflate_bytes: MAX_PLUGIN_FILE_BYTES,
+        max_inflated_bytes: MAX_PLUGIN_UNCOMPRESSED_BYTES,
+    }
+    let arch = zip.Archive.from_bytes_with(archive_bytes, opts) catch {
+        e => fail .InvalidArchive { detail: "open zip archive: ${e}" }
+    }
+    let entries = arch.entries()
+    if (entries.len() > MAX_PLUGIN_ARCHIVE_FILES) {
+        fail .InvalidArchive { detail: "too many archive entries (${entries.len()} > $MAX_PLUGIN_ARCHIVE_FILES)" }
+    }
+
+    let abs_root = normalize_slashes(dst_root.trim())
+    if (abs_root.is_empty()) {
+        fail .UnsafePath { path: dst_root.clone(), reason: "empty destination root" }
+    }
+
+    // Validate ALL entry paths before writing a single byte to disk.
+    let cleaned_paths: Vec<str> = Vec.with_capacity<str>(entries.len())
+    for i in 0..entries.len() {
+        let raw_name = entries[i].path.clone()
+        let .Some(clean_rel) = clean_archive_member_path(raw_name) else {
+            fail .UnsafePath { path: raw_name, reason: "archive entry escapes extraction root" }
+        }
+        if (!clean_rel.is_empty()) {
+            let dst_path = normalize_slashes(join_path(abs_root, clean_rel))
+            if (!is_subpath_of(abs_root, dst_path)) {
+                fail .UnsafePath { path: raw_name, reason: "archive entry escapes extraction root" }
+            }
+        }
+        cleaned_paths.push(clean_rel)
+    }
+
+    std.sys.Fs.make_dir_all(abs_root) catch {
+        e => fail .IoFailed { detail: "mkdir $abs_root: ${fmt_io_err(e)}" }
+    }
+
+    let total_bytes: u64 = 0
+    for i in 0..entries.len() {
+        let clean_rel = cleaned_paths[i]
+        if (clean_rel.is_empty()) {
+            continue
+        }
+        let dst_path = normalize_slashes(join_path(abs_root, clean_rel))
+        if (is_zip_dir_entry(entries[i])) {
+            std.sys.Fs.make_dir_all(dst_path) catch {
+                e => fail .IoFailed { detail: "mkdir $dst_path: ${fmt_io_err(e)}" }
+            }
+            continue
+        }
+        let parent = parent_path(dst_path)
+        if (!parent.is_empty()) {
+            std.sys.Fs.make_dir_all(parent) catch {
+                e => fail .IoFailed { detail: "mkdir $parent: ${fmt_io_err(e)}" }
+            }
+        }
+        let plain = arch.bytes_at(i, opts) catch {
+            e => fail .InvalidArchive { detail: "extract '$clean_rel': ${e}" }
+        }
+        if (total_bytes + plain.len() > MAX_PLUGIN_UNCOMPRESSED_BYTES) {
+            fail .PayloadTooLarge { size: total_bytes + plain.len(), limit: MAX_PLUGIN_UNCOMPRESSED_BYTES }
+        }
+        total_bytes += plain.len()
+        std.sys.Fs.write(dst_path, plain) catch {
+            e => fail .IoFailed { detail: "write $dst_path: ${fmt_io_err(e)}" }
+        }
+    }
+    ()
+}
+
+/// Locate the `.sdPlugin` bundle root inside an extracted staging directory,
+/// skipping `__MACOSX` metadata folders.
+pub fn locate_extracted_bundle_root(stage_root: str) -> str needs { std.sys.Fs } fails { SDPluginError } {
+    let root = normalize_slashes(stage_root.trim())
+    if (fs_exists(join_path(root, "manifest.json"))) {
+        return root
+    }
+    let dir_entries = std.sys.Fs.list(root) catch {
+        e => fail .IoFailed { detail: "list $root: ${fmt_io_err(e)}" }
+    }
+    let candidates: Vec<str> = []
+    for i in 0..dir_entries.len() {
+        let entry = dir_entries[i]
+        let name = entry.name
+        if (ascii_lower(name) == "__macosx") {
+            continue
+        }
+        let sub = join_path(root, name)
+        if (fs_exists(join_path(sub, "manifest.json"))) {
+            candidates.push(sub)
+        }
+    }
+    if (candidates.len() == 1) {
+        return candidates[0].clone()
+    }
+    for i in 0..candidates.len() {
+        if (ascii_lower(base_name(candidates[i])).ends_with(".sdplugin")) {
+            return candidates[i].clone()
+        }
+    }
+    if (!candidates.is_empty()) {
+        return candidates[0].clone()
+    }
+    fail .InvalidArchive { detail: "archive does not contain a valid .sdPlugin folder with manifest.json" }
+}
+
+/// Recursively remove a directory tree via `std.sys.Fs`.
+pub fn remove_tree(dir: str) -> () needs { std.sys.Fs } fails { SDPluginError } {
+    let root = normalize_slashes(dir.trim())
+    if (root.is_empty() || !fs_exists(root)) {
+        return ()
+    }
+    let entries = std.sys.Fs.list(root) catch {
+        _ => {
+            std.sys.Fs.remove(root) catch {
+                e => fail .IoFailed { detail: "remove $root: ${fmt_io_err(e)}" }
+            }
+            return ()
+        }
+    }
+    for i in 0..entries.len() {
+        let child = join_path(root, entries[i].name)
+        if (entries[i].kind == .Dir) {
+            remove_tree(child)?
+        } else {
+            std.sys.Fs.remove(child) catch {
+                e => fail .IoFailed { detail: "remove file $child: ${fmt_io_err(e)}" }
+            }
+        }
+    }
+    std.sys.Fs.remove(root) catch {
+        e => fail .IoFailed { detail: "remove dir $root: ${fmt_io_err(e)}" }
+    }
+    ()
+}
+
+/// Atomically swap `src_dir` into `dst_dir` with backup & rollback.
+priv fn move_dir_atomic(src_dir: str, dst_dir: str, parent_dir: str) -> () needs { std.sys.Fs } fails { SDPluginError } {
+    let backup_dir = ""
+    if (fs_exists(dst_dir)) {
+        backup_dir = join_path(parent_dir, ".backup-${base_name(dst_dir)}")
+        if (fs_exists(backup_dir)) {
+            remove_tree(backup_dir)?
+        }
+        std.sys.Fs.rename(dst_dir, backup_dir) catch {
+            e => fail .IoFailed { detail: "prepare upgrade for ${base_name(dst_dir)}: ${fmt_io_err(e)}" }
+        }
+    }
+    let mv_failed = false
+    let mv_err_msg = ""
+    try {
+        std.sys.Fs.rename(src_dir, dst_dir)?
+    } catch {
+        e => {
+            mv_failed = true
+            mv_err_msg = fmt_io_err(e)
+        }
+    }
+    if (mv_failed) {
+        if (!backup_dir.is_empty() && fs_exists(backup_dir)) {
+            let _ = try { std.sys.Fs.rename(backup_dir, dst_dir)? } catch {
+                std.sys.IoError { kind, path, .. } => {
+                    mv_err_msg = "$mv_err_msg (rollback rename failed: ${std.text.show(kind)} at $path)"
+                },
+            }
+        }
+        fail .IoFailed { detail: "install plugin into $dst_dir: $mv_err_msg" }
+    }
+    if (!backup_dir.is_empty() && fs_exists(backup_dir)) {
+        remove_tree(backup_dir)?
+    }
+    ()
+}
+
+/// Validate and install a `.streamDeckPlugin` or `.zip` archive from bytes into
+/// `default_plugins_dir`, enforcing zip-slip checks, OS compatibility, and atomic swap.
+pub fn install_archive_bytes(
+    default_plugins_dir: str,
+    archive_bytes: [u8],
+    os_name: str,
+    arch_name: str,
+) -> LoadedBundle needs { std.sys.Fs, std.sys.Random } fails { SDPluginError } {
+    let base_dir = normalize_slashes(default_plugins_dir.trim())
+    if (base_dir.is_empty()) {
+        fail .IoFailed { detail: "default plugins directory is not configured" }
+    }
+    std.sys.Fs.make_dir_all(base_dir) catch {
+        e => fail .IoFailed { detail: "create plugins directory $base_dir: ${fmt_io_err(e)}" }
+    }
+    let stage_root = join_path(base_dir, ".stage-${new_token()}")
+    std.sys.Fs.make_dir_all(stage_root) catch {
+        e => fail .IoFailed { detail: "create staging directory: ${fmt_io_err(e)}" }
+    }
+    let res: Result<LoadedBundle, SDPluginError> = try {
+        extract_zip_safely(archive_bytes, stage_root)?
+        let bundle_root = locate_extracted_bundle_root(stage_root)?
+        let loaded = load_bundle(bundle_root, os_name, arch_name)?
+
+        if (!loaded.manifest.supports_os(os_name)) {
+            fail .UnsupportedPlatform { detail: "plugin '${loaded.uuid}' does not support OS '$os_name'" }
+        }
+
+        let target_name = "${sanitize_bundle_folder_name(loaded.uuid)}.sdPlugin"
+        let target_dir = normalize_slashes(join_path(base_dir, target_name))
+        if (!is_subpath_of(base_dir, target_dir)) {
+            fail .UnsafePath { path: target_dir, reason: "invalid plugin target directory for UUID '${loaded.uuid}'" }
+        }
+
+        move_dir_atomic(bundle_root, target_dir, base_dir)?
+        .Ok(load_bundle(target_dir, os_name, arch_name)?)
+    } catch {
+        e => .Err(e)
+    }
+    if (fs_exists(stage_root)) {
+        if (res is .Ok(_)) {
+            remove_tree(stage_root)?
+        } else {
+            let cleanup_err = ""
+            try {
+                remove_tree(stage_root)?
+            } catch {
+                ce => {
+                    cleanup_err = sdplugin_error_message(ce)
+                },
+            }
+            if (!cleanup_err.is_empty()) {
+                match res {
+                    .Err(orig) => fail .IoFailed { detail: "${sdplugin_error_message(orig)} (stage cleanup: $cleanup_err)" },
+                    .Ok(_) => fail .IoFailed { detail: "stage cleanup: $cleanup_err" },
+                }
+            }
+        }
+    }
+    match res {
+        .Ok(b) => b,
+        .Err(e) => fail e,
+    }
+}
+
+/// Validate and install a local `.streamDeckPlugin` or `.zip` file path into `default_plugins_dir`.
+pub fn install_archive_file(
+    default_plugins_dir: str,
+    archive_path: str,
+    os_name: str,
+    arch_name: str,
+) -> LoadedBundle needs { std.sys.Fs, std.sys.Random } fails { SDPluginError } {
+    let raw = std.sys.Fs.read(archive_path) catch {
+        e => fail .IoFailed { detail: "read archive $archive_path: ${fmt_io_err(e)}" }
+    }
+    install_archive_bytes(default_plugins_dir, raw.view_of(), os_name, arch_name)?
+}
+
+/// Remove an installed plugin bundle strictly inside `default_plugins_dir`.
+pub fn uninstall_plugin(
+    default_plugins_dir: str,
+    plugin_uuid: str,
+    plugin_dir: str,
+) -> () needs { std.sys.Fs } fails { SDPluginError } {
+    let base_dir = normalize_slashes(default_plugins_dir.trim())
+    if (base_dir.is_empty()) {
+        fail .IoFailed { detail: "default plugins directory is not configured" }
+    }
+    let uuid = plugin_uuid.trim()
+    if (uuid.is_empty()) {
+        fail .InvalidManifest { detail: "plugin UUID is required for uninstall" }
+    }
+    let target_dir = plugin_dir.trim()
+    if (target_dir.is_empty()) {
+        let candidate = join_path(base_dir, "${sanitize_bundle_folder_name(uuid)}.sdPlugin")
+        if (fs_exists(candidate)) {
+            target_dir = candidate
+        }
+    }
+    if (target_dir.is_empty()) {
+        fail .NotFound { what: "plugin '$uuid' is not installed" }
+    }
+    if (!is_subpath_of(base_dir, target_dir)) {
+        fail .UnsafePath { path: target_dir, reason: "refusing to uninstall external plugin '$uuid' outside $base_dir" }
+    }
+    remove_tree(target_dir)?
+    ()
+}

@@ -1,0 +1,4211 @@
+namespace pc_app
+
+// Central AppController coordinating deck config/persistence, unified plugin registry,
+// built-in providers (Core, OBS, Apps, Soundboard), WASM & .sdPlugin hosts, curated catalog
+// & app updater, WebDeck server & independent viewports, tile rendering & icon packs,
+// global hotkeys, screen-lock handling, keyring wrapper, structured logging, and shutdown.
+
+pub const MAX_HISTORY_ENTRIES: u64 = 50u64
+pub const WASM_PROVIDER_ID: str = "pc_wasm"
+pub const SDPLUGIN_PROVIDER_ID: str = "pc_sdplugin"
+pub const ACTION_FOLDER_OPEN_UUID: str = "com.github.mrpoundsign.poundcontrol.core.folder.open"
+pub const ACTION_FOLDER_BACK_UUID: str = "com.github.mrpoundsign.poundcontrol.core.folder.back"
+pub const OBS_AUDIO_VOLUME_UUID: str = "com.github.mrpoundsign.poundcontrol.obs.audio.volume"
+pub const MAX_ACTION_RECURSION_DEPTH: i64 = 8
+
+/// Error returned by AppController operations.
+@derive(std.Eq, std.Show)
+pub struct AppError {
+    pub message: str,
+}
+
+/// Construct an `AppError`.
+pub fn app_err(message: str) -> AppError {
+    AppError { message: message.clone() }
+}
+
+/// Resolved filesystem layout used by `AppController`.
+/// When `POUNDCONTROL_CONFIG_DIR` or an explicit directory is provided, all subdirectories
+/// stay strictly inside that root so tests never touch real user directories.
+@derive(std.Eq, std.Show)
+pub struct AppPaths {
+    pub config_dir: str,
+    pub config_path: str,
+    pub cache_dir: str,
+    pub plugins_dir: str,
+    pub wasm_dir: str,
+    pub sdplugins_dir: str,
+    pub managed_node_dir: str,
+    pub icon_packs_dir: str,
+    pub assets_dir: str,
+    pub pi_data_dir: str,
+    pub webdeck_config_path: str,
+    pub webdeck_static_dir: str,
+}
+
+/// Construct an `AppPaths` bundle rooted under `config_dir` and `cache_dir`.
+pub fn build_app_paths(config_dir: str, cache_dir: str) -> AppPaths {
+    let flavor = std.path.host_flavor()
+    let cfg_dir = config_dir.trim()
+    let c_dir = if (cache_dir.trim().is_empty() && !cfg_dir.is_empty()) {
+        std.path.join_in(flavor, cfg_dir, "cache")
+    } else {
+        cache_dir.trim()
+    }
+    let plugins_dir = if (cfg_dir.is_empty()) { "" } else { std.path.join_in(flavor, cfg_dir, "plugins") }
+    let wasm_dir = if (cfg_dir.is_empty()) { "" } else { std.path.join_in(flavor, cfg_dir, "wasm") }
+    let sdplugins_dir = plugins_dir.clone()
+    let icon_packs_dir = if (cfg_dir.is_empty()) { "" } else { std.path.join_in(flavor, cfg_dir, "iconpacks") }
+    let assets_dir = if (cfg_dir.is_empty()) { "" } else { std.path.join_in(flavor, cfg_dir, "assets") }
+    let runtimes_dir = if (cfg_dir.is_empty()) { "" } else { std.path.join_in(flavor, cfg_dir, "runtimes") }
+    let managed_node_dir = if (runtimes_dir.is_empty()) { "" } else { std.path.join_in(flavor, runtimes_dir, "node") }
+    let pi_data_dir = if (c_dir.is_empty()) { "" } else { std.path.join_in(flavor, c_dir, "webview2") }
+    let config_path = if (cfg_dir.is_empty()) { "" } else { std.path.join_in(flavor, cfg_dir, "config.json") }
+    let webdeck_config_path = if (cfg_dir.is_empty()) { "" } else { std.path.join_in(flavor, cfg_dir, "webdeck.json") }
+    AppPaths {
+        config_dir: cfg_dir,
+        config_path,
+        cache_dir: c_dir,
+        plugins_dir,
+        wasm_dir,
+        sdplugins_dir,
+        managed_node_dir,
+        icon_packs_dir,
+        assets_dir,
+        pi_data_dir,
+        webdeck_config_path,
+        webdeck_static_dir: "",
+    }
+}
+
+/// Empty in-memory `AppPaths` guaranteed never to touch the filesystem.
+pub fn empty_app_paths() -> AppPaths {
+    build_app_paths("", "")
+}
+
+/// Resolve `AppPaths` honoring `config_dir_override` first, then `POUNDCONTROL_CONFIG_DIR`,
+/// then the OS user config/cache directories.
+pub fn resolve_app_paths(config_dir_override: str) -> AppPaths needs { std.sys.Env } fails { AppError } {
+    let flavor = std.path.host_flavor()
+    let trimmed = config_dir_override.trim()
+    if (!trimmed.is_empty()) {
+        let cache = std.path.join_in(flavor, trimmed, "cache")
+        return build_app_paths(trimmed, cache)
+    }
+    let cfg_path = pc_deck.resolve_config_path() catch {
+        pc_deck.DeckError { message } => fail app_err(message)
+    }
+    let cfg_dir = if std.path.parent_view_in(flavor, cfg_path) is .Some(p) { "$p" } else { "" }
+    let cache_dir = pc_deck.default_cache_dir(cfg_path)
+    build_app_paths(cfg_dir, cache_dir)
+}
+
+/// Backing store variant for `AppController`.
+pub enum ConfigStoreKind {
+    Memory(pc_deck.MemoryStore),
+    File(pc_deck.FileStore),
+}
+
+/// Live rendered visual state for a keypad slot or rotary encoder dial.
+@derive(std.Eq, std.Show)
+pub struct SlotVisual {
+    pub title: str,
+    pub subtitle: str,
+    pub color: str,
+    pub background_color: str,
+    pub background_image: str,
+    pub image_uri: str,
+    pub badge: str,
+    pub user_icon: bool,
+    pub full_bleed_art: bool,
+    pub state: i64,
+    pub feedback: Map<str, std.json.Value>,
+    pub flash: str,
+    pub has_title: bool,
+}
+
+/// Default empty `SlotVisual`.
+pub fn default_slot_visual() -> SlotVisual {
+    SlotVisual {
+        title: "",
+        subtitle: "",
+        color: "",
+        background_color: "",
+        background_image: "",
+        image_uri: "",
+        badge: "",
+        user_icon: false,
+        full_bleed_art: false,
+        state: 0,
+        feedback: Map.new(),
+        flash: "",
+        has_title: false,
+    }
+}
+
+/// Deep-clone a `SlotVisual`.
+pub fn clone_slot_visual(v: SlotVisual) -> SlotVisual {
+    SlotVisual {
+        title: v.title.clone(),
+        subtitle: v.subtitle.clone(),
+        color: v.color.clone(),
+        background_color: v.background_color.clone(),
+        background_image: v.background_image.clone(),
+        image_uri: v.image_uri.clone(),
+        badge: v.badge.clone(),
+        user_icon: v.user_icon,
+        full_bleed_art: v.full_bleed_art,
+        state: v.state,
+        feedback: pc_deck.clone_json_map(v.feedback),
+        flash: v.flash.clone(),
+        has_title: v.has_title,
+    }
+}
+
+/// Resolved slot pairing persisted `SlotConfig`, live `SlotVisual`, and registry metadata.
+@derive(std.Eq, std.Show)
+pub struct RenderedSlot {
+    pub config: Option<pc_deck.SlotConfig>,
+    pub visual: SlotVisual,
+    pub action: Option<pc_plugin.ActionDescriptor>,
+    pub auto_back: bool,
+    pub disabled: bool,
+    pub unavailable: bool,
+    pub plugin_uuid: str,
+    pub plugin_name: str,
+}
+
+/// Profile summary exposed in Studio headers and selectors.
+@derive(std.Eq, std.Show)
+pub struct ProfileSummary {
+    pub id: str,
+    pub name: str,
+    pub grid: pc_deck.GridSize,
+    pub dials: i64,
+    pub page_count: u64,
+}
+
+/// Folder summary exposed in Studio navigation.
+@derive(std.Eq, std.Show)
+pub struct FolderSummary {
+    pub id: str,
+    pub name: str,
+}
+
+/// Immutable point-in-time view of the active Studio deck state.
+pub struct AppSnapshot {
+    pub profiles: Vec<ProfileSummary>,
+    pub active_profile_id: str,
+    pub active_profile_name: str,
+    pub grid: pc_deck.GridSize,
+    pub dials: i64,
+    pub page_index: i64,
+    pub page_count: u64,
+    pub page_name: str,
+    pub page_names: Vec<str>,
+    pub folder_path: Vec<str>,
+    pub active_folder_id: str,
+    pub folders: Vec<FolderSummary>,
+    pub in_folder: bool,
+    pub slots: Map<str, RenderedSlot>,
+    pub dial_slots: Map<str, RenderedSlot>,
+    pub color_palette: Vec<pc_deck.ColorSwatch>,
+    pub disabled_plugins: Vec<str>,
+    pub plugin_count: u64,
+    pub action_count: u64,
+    pub catalog_action_count: u64,
+    pub can_undo: bool,
+    pub can_redo: bool,
+    pub undo_label: str,
+    pub redo_label: str,
+    pub history_revision: u64,
+    pub screen_locked: bool,
+    pub config_dirty: bool,
+}
+
+priv struct HistoryEntry {
+    label: str,
+    cfg: pc_deck.Config,
+    viewport: pc_deck.ViewportState,
+}
+
+priv enum LiveWebDeckPhase {
+    HttpRead,
+    WsAuthWait { server_nonce: [u8; 32] },
+    WsAuthed { sid: str, device_id: str, last_snap_rev: u64 },
+}
+
+priv struct LiveWebDeckClient {
+    fd: std.os.Fd,
+    rx: std.bytes.Bytes,
+    tx: std.bytes.Bytes,
+    tx_off: u64,
+    close_after_tx: bool,
+    phase: LiveWebDeckPhase,
+    peer_ip: str,
+}
+
+/// Central PoundControl application controller wiring all Wave 1+2 subsystems.
+/// Note: Linear because `builtins` holds `pc_tls.WsClient` (inside OBS client),
+/// `webdeck_listener` holds an optional `std.os.Fd`, and `webdeck_clients` holds
+/// active socket `std.os.Fd` handles. Always call `controller_close(move ctrl)` on shutdown.
+pub struct AppController {
+    pub paths: AppPaths,
+    pub store: ConfigStoreKind,
+    pub deck: pc_deck.DeckModel,
+    pub registry: pc_plugin.Registry,
+    pub builtins: pc_builtin.BuiltinState,
+    pub wasm: pc_wasm.WasmProvider,
+    pub sdplugin: pc_sdplugin.Provider,
+    pub sdplugin_config: pc_sdplugin.HostConfig,
+    pub webdeck: pc_webdeck.WebDeckServer,
+    pub webdeck_listener: Option<std.os.Fd>,
+    webdeck_clients: Vec<LiveWebDeckClient>,
+    pub tile_cache: pc_tile.TileCache,
+    pub icon_packs: pc_tile.IconPackManager,
+    pub hotkeys: pc_platform.HotkeyManager,
+    pub pi_viewer: pc_platform.PIViewerState,
+    pub secrets: pc_secrets.KeyringStore,
+    pub logs: LogRingBuffer,
+    pub visuals: Map<str, SlotVisual>,
+    pub curated_catalog: Vec<pc_pluginmgr.CuratedEntry>,
+    pub app_update: Option<pc_pluginmgr.AppUpdateStatus>,
+    pub node_info: pc_sdplugin.NodeRuntimeInfo,
+    pub webdeck_addrs: Vec<pc_webdeck.InterfaceAddress>,
+    pub screen_locked: bool,
+    pub os_name: str,
+    pub app_version: str,
+    pub dirty: bool,
+    pub config_revision: u64,
+    pub last_error: str,
+    pub snapshot_revision: u64,
+    undo_stack: Vec<HistoryEntry>,
+    redo_stack: Vec<HistoryEntry>,
+    history_rev: u64,
+    next_id_seq: u64,
+}
+
+priv fn clone_viewport(vp: pc_deck.ViewportState) -> pc_deck.ViewportState {
+    let stack: Vec<pc_deck.FolderFrame> = []
+    for f in vp.folder_stack {
+        stack.push(pc_deck.FolderFrame {
+            folder_id: f.folder_id.clone(),
+            folder_name: f.folder_name.clone(),
+        })
+    }
+    pc_deck.ViewportState {
+        profile_id: vp.profile_id.clone(),
+        page_index: vp.page_index,
+        folder_stack: stack,
+    }
+}
+
+priv fn default_node_info() -> pc_sdplugin.NodeRuntimeInfo {
+    pc_sdplugin.NodeRuntimeInfo {
+        found: false,
+        usable: false,
+        path: "",
+        version: "",
+        major: 0,
+        source: "",
+        error: "",
+    }
+}
+
+priv fn default_sdplugin_host_config() -> pc_sdplugin.HostConfig {
+    pc_sdplugin.HostConfig {
+        extra_paths: [],
+        scan_elgato: false,
+        scan_opendeck: false,
+        custom_node_path: "",
+    }
+}
+
+priv fn decode_sdplugin_host_config(settings: Map<str, std.json.Value>) -> pc_sdplugin.HostConfig {
+    let enc = std.json.encode(settings)
+    std.json.decode<pc_sdplugin.HostConfig>(enc) catch {
+        std.json.Bad { .. } => default_sdplugin_host_config(),
+    }
+}
+
+@derive(std.Json)
+priv struct ObsHostPortCfg {
+    host: str = "127.0.0.1",
+    port: i64 = 4455,
+}
+
+priv fn apply_obs_address_from_settings(mut ctrl: AppController, settings: Map<str, std.json.Value>) {
+    let enc = std.json.encode(settings)
+    let hp = std.json.decode<ObsHostPortCfg>(enc) catch {
+        std.json.Bad { .. } => ObsHostPortCfg {
+            host: pc_builtin.OBS_DEFAULT_HOST,
+            port: pc_builtin.OBS_DEFAULT_PORT,
+        },
+    }
+    let host = hp.host.trim()
+    let eff_host = if (host.is_empty()) { pc_builtin.OBS_DEFAULT_HOST } else { host }
+    let eff_port: i64 = if (hp.port > 0 && hp.port <= 65535) { hp.port } else { pc_builtin.OBS_DEFAULT_PORT }
+    ctrl.builtins.obs.status.address = "${eff_host}:${eff_port}"
+}
+
+priv fn register_builtins_or_fail(mut reg: pc_plugin.Registry) fails { AppError } {
+    pc_builtin.register_all_builtins(mut reg) catch {
+        pc_plugin.PluginError { message } => fail app_err("register built-ins: $message")
+    }
+}
+
+priv fn apply_initial_settings_to_providers(mut ctrl: AppController) {
+    let disabled = ctrl.deck.config.disabled_plugins.clone()
+    pc_plugin.set_disabled_plugins(mut ctrl.registry, disabled)
+    let disabled_set: Set<str> = Set.new()
+    for id in ctrl.deck.config.disabled_plugins {
+        let _ = disabled_set.insert(id.clone())
+    }
+    ctrl.wasm.disabled = disabled_set
+
+    ctrl.deck.config.plugin_settings.for_each { pid, settings =>
+        if (pid == pc_wasm.HOST_PLUGIN_UUID) {
+            let enc = std.json.encode(settings)
+            let hc = std.json.decode<pc_wasm.HostConfig>(enc) catch {
+                std.json.Bad { .. } => pc_wasm.empty_host_config(),
+            }
+            ctrl.wasm.set_host_config(hc)
+        } else if (pid == pc_sdplugin.HOST_PLUGIN_UUID) {
+            ctrl.sdplugin_config = decode_sdplugin_host_config(settings)
+        } else if (pid == pc_builtin.OBS_PLUGIN_UUID) {
+            apply_obs_address_from_settings(mut ctrl, settings)
+        } else if (pid == pc_builtin.APPS_PLUGIN_UUID) {
+            pc_builtin.apps_apply_global_settings(mut ctrl.builtins.apps, settings)
+        } else if (pid == pc_builtin.SOUNDBOARD_PLUGIN_UUID) {
+            pc_builtin.soundboard_apply_global_settings(mut ctrl.builtins.soundboard, settings)
+        } else {
+            ctrl.wasm.set_global_settings(pid, settings)
+            ctrl.sdplugin.global_settings.insert(pid.clone(), pc_deck.clone_json_map(settings))
+        }
+    }
+    let _ = ctrl.sync_hotkeys()
+    ctrl.refresh_webdeck_snapshot()
+}
+
+/// Construct a fully isolated in-memory `AppController` for unit tests, docshots, and `--smoke`.
+/// Never touches real `~/.config`, OS keyrings, audio hardware, or external networks.
+pub fn new_app_controller_memory(
+    initial_cfg: Option<pc_deck.Config>,
+    host_name: str,
+    host_seed_opt: Option<[u8; 32]>,
+) -> AppController needs { std.sys.Random } fails { AppError } {
+    let mem_store = pc_deck.new_memory_store(initial_cfg)
+    let cfg = pc_deck.memory_load(mem_store)
+    let deck_model = pc_deck.new_deck_model(cfg)
+    let reg = pc_plugin.new_registry()
+    register_builtins_or_fail(mut reg)?
+
+    let wd_cfg = pc_webdeck.default_config()
+    let wd_srv = pc_webdeck.new_webdeck_server(wd_cfg, host_name, "", host_seed_opt) catch {
+        pc_webdeck.AuthError { message } => fail app_err("init webdeck: $message")
+    }
+
+    let ctrl = AppController {
+        paths: empty_app_paths(),
+        store: .Memory(mem_store),
+        deck: deck_model,
+        registry: reg,
+        builtins: pc_builtin.new_builtin_state_memory(),
+        wasm: pc_wasm.WasmProvider.new(pc_wasm.default_provider_options("")),
+        sdplugin: pc_sdplugin.new_provider("", "", "linux"),
+        sdplugin_config: default_sdplugin_host_config(),
+        webdeck: wd_srv,
+        webdeck_listener: .None,
+        webdeck_clients: [],
+        tile_cache: pc_tile.tile_cache_new(128u64),
+        icon_packs: pc_tile.icon_pack_manager_new(""),
+        hotkeys: pc_platform.HotkeyManager.new(),
+        pi_viewer: pc_platform.PIViewerState.new(""),
+        secrets: pc_secrets.KeyringStore.with_memory(pc_secrets.SERVICE_NAME),
+        logs: new_log_ring(DEFAULT_LOG_RING_CAP),
+        visuals: Map.new(),
+        curated_catalog: [],
+        app_update: .None,
+        node_info: default_node_info(),
+        webdeck_addrs: [],
+        screen_locked: false,
+        os_name: "linux",
+        app_version: APP_VERSION,
+        dirty: false,
+        config_revision: 0u64,
+        last_error: "",
+        snapshot_revision: 0u64,
+        undo_stack: [],
+        redo_stack: [],
+        history_rev: 0u64,
+        next_id_seq: 1u64,
+    }
+    apply_initial_settings_to_providers(mut ctrl)
+    let _ = ctrl.log(.Info, "app", "Initialized in-memory AppController (v${APP_VERSION})", 0)
+    ctrl
+}
+
+/// Construct a file-backed `AppController` rooted at `config_dir_override` (or
+/// `POUNDCONTROL_CONFIG_DIR`, or OS user config dir when empty).
+/// Loads & migrates `config.json` atomically, loads `webdeck.json` if present,
+/// and registers all 4 built-in plugin providers (33 actions).
+pub fn new_app_controller_from_dir(
+    config_dir_override: str,
+    host_name: str,
+    os_name: str,
+    memory_secrets: bool,
+) -> AppController needs { std.sys.Fs, std.sys.Env, std.sys.Random } fails { AppError } {
+    let paths = resolve_app_paths(config_dir_override)?
+    let store = pc_deck.new_file_store(paths.config_path)
+
+    // Load raw text first if present so we can detect legacy migrations cleanly.
+    let loaded_cfg = pc_deck.file_load(store) catch {
+        pc_deck.DeckError { message } => fail app_err("load config: $message")
+    }
+    let deck_model = pc_deck.new_deck_model(loaded_cfg)
+
+    let reg = pc_plugin.new_registry()
+    register_builtins_or_fail(mut reg)?
+
+    let wd_cfg = match loaded_cfg.plugin_settings.lookup(pc_webdeck.SETTINGS_PLUGIN_UUID) {
+        .Some(wd_map) => {
+            let enc = std.json.encode(wd_map)
+            let dec = std.json.decode<pc_webdeck.Config>(enc) catch {
+                std.json.Bad { .. } => pc_webdeck.default_config(),
+            }
+            pc_webdeck.normalize_config(dec)
+        },
+        .None => pc_webdeck.load_config_file(paths.webdeck_config_path) catch {
+            pc_webdeck.ConfigError { .. } => pc_webdeck.default_config(),
+        },
+    }
+    let wd_srv = pc_webdeck.new_webdeck_server(wd_cfg, host_name, paths.webdeck_static_dir, .None) catch {
+        pc_webdeck.AuthError { message } => fail app_err("init webdeck: $message")
+    }
+
+    let eff_os = if (os_name.trim().is_empty()) { "windows" } else { os_name.trim() }
+    let obs_secrets = if (memory_secrets) {
+        pc_secrets.KeyringStore.with_memory(pc_secrets.SERVICE_NAME)
+    } else {
+        pc_secrets.KeyringStore.new(pc_secrets.SERVICE_NAME)
+    }
+    let app_secrets = if (memory_secrets) {
+        pc_secrets.KeyringStore.with_memory(pc_secrets.SERVICE_NAME)
+    } else {
+        pc_secrets.KeyringStore.new(pc_secrets.SERVICE_NAME)
+    }
+
+    let ctrl = AppController {
+        paths: paths.clone(),
+        store: .File(store),
+        deck: deck_model,
+        registry: reg,
+        builtins: pc_builtin.new_builtin_state(move obs_secrets),
+        wasm: pc_wasm.WasmProvider.new(pc_wasm.default_provider_options(paths.wasm_dir)),
+        sdplugin: pc_sdplugin.new_provider(paths.sdplugins_dir, paths.managed_node_dir, eff_os),
+        sdplugin_config: default_sdplugin_host_config(),
+        webdeck: wd_srv,
+        webdeck_listener: .None,
+        webdeck_clients: [],
+        tile_cache: pc_tile.tile_cache_new(128u64),
+        icon_packs: pc_tile.icon_pack_manager_new(paths.icon_packs_dir),
+        hotkeys: pc_platform.HotkeyManager.new(),
+        pi_viewer: pc_platform.PIViewerState.new(paths.pi_data_dir),
+        secrets: move app_secrets,
+        logs: new_log_ring(DEFAULT_LOG_RING_CAP),
+        visuals: Map.new(),
+        curated_catalog: [],
+        app_update: .None,
+        node_info: default_node_info(),
+        webdeck_addrs: [],
+        screen_locked: false,
+        os_name: eff_os,
+        app_version: APP_VERSION,
+        dirty: false,
+        config_revision: 0u64,
+        last_error: "",
+        snapshot_revision: 0u64,
+        undo_stack: [],
+        redo_stack: [],
+        history_rev: 0u64,
+        next_id_seq: 1u64,
+    }
+    apply_initial_settings_to_providers(mut ctrl)
+    let _ = ctrl.log(.Info, "app", "Loaded AppController from ${paths.config_dir} (v${APP_VERSION})", 0)
+    ctrl
+}
+
+/// Cleanly shut down the controller, releasing all linear handles (OBS WebSocket,
+/// active WebDeck TCP listener, loaded WASM VMs, and WebView2 Property Inspector windows).
+pub fn controller_close(move ctrl: AppController) needs {
+    pc_tls.TlsSys,
+    pc_platform.WebView2Sys,
+    pc_platform.HotkeySys,
+    pc_wasm.WasmSys,
+    std.sys.Net,
+} {
+    let _ = pc_platform.HotkeySys.stop()
+    let _ = pc_platform.HotkeySys.clear()
+    pc_sdplugin.close_all_pi(mut ctrl.pi_viewer)
+    ctrl.wasm.close()
+    for cli in move ctrl.webdeck_clients {
+        std.sys.Net.close_quiet(move cli.fd)
+    }
+    match (move ctrl.webdeck_listener) {
+        .Some(fd) => std.sys.Net.close_quiet(move fd),
+        .None => (),
+    }
+    pc_builtin.builtin_state_close(move ctrl.builtins)
+}
+
+// --- Structured Logging ---
+
+/// Append a structured entry to the controller's bounded log ring buffer.
+pub fn AppController.log(
+    mut ctrl: AppController,
+    level: LogLevel,
+    source: str,
+    message: str,
+    timestamp_ms: i64,
+) -> u64 {
+    log_ring_push(mut ctrl.logs, level, source, message, timestamp_ms)
+}
+
+/// Snapshot all retained log entries (oldest first).
+pub fn AppController.log_snapshot(ctrl: AppController) -> Vec<LogEntry> {
+    log_ring_snapshot(ctrl.logs)
+}
+
+/// Filter retained log entries by minimum severity and case-insensitive substring query.
+pub fn AppController.log_filter(ctrl: AppController, min_level: LogLevel, query: str) -> Vec<LogEntry> {
+    log_ring_filter(ctrl.logs, min_level, query)
+}
+
+/// Clear all retained log entries.
+pub fn AppController.log_clear(mut ctrl: AppController) {
+    log_ring_clear(mut ctrl.logs)
+}
+
+// --- Persistence & Config Helpers ---
+
+/// Validate and atomically persist the active deck configuration.
+pub fn AppController.save_config(mut ctrl: AppController) needs { std.sys.Fs, std.sys.Random } fails { AppError } {
+    let prev = std.mem.replace(mut ctrl.store, .File(pc_deck.new_file_store("")))
+    let err_opt: Option<AppError> = .None
+    match prev {
+        .Memory(ms) => {
+            pc_deck.memory_save(mut ms, ctrl.deck.config) catch {
+                pc_deck.DeckError { message } => err_opt = .Some(app_err("save config: $message"))
+            }
+            ctrl.store = .Memory(ms)
+        },
+        .File(fs) => {
+            pc_deck.file_save(fs, ctrl.deck.config) catch {
+                pc_deck.DeckError { message } => err_opt = .Some(app_err("save config: $message"))
+            }
+            ctrl.store = .File(fs)
+        },
+    }
+    if err_opt is .Some(e) {
+        fail e
+    }
+    ctrl.dirty = false
+    ctrl.config_revision += 1u64
+}
+
+/// Validate and save configuration via fast atomic temp+rename (no fsync).
+pub fn AppController.save_config_fast(mut ctrl: AppController) needs { std.sys.Fs, std.sys.Random } fails { AppError } {
+    let prev = std.mem.replace(mut ctrl.store, .File(pc_deck.new_file_store("")))
+    let err_opt: Option<AppError> = .None
+    match prev {
+        .Memory(ms) => {
+            pc_deck.memory_save(mut ms, ctrl.deck.config) catch {
+                pc_deck.DeckError { message } => err_opt = .Some(app_err("save config: $message"))
+            }
+            ctrl.store = .Memory(ms)
+        },
+        .File(fs) => {
+            pc_deck.file_save_fast(fs, ctrl.deck.config) catch {
+                pc_deck.DeckError { message } => err_opt = .Some(app_err("save config: $message"))
+            }
+            ctrl.store = .File(fs)
+        },
+    }
+    if err_opt is .Some(e) {
+        fail e
+    }
+    ctrl.dirty = false
+    ctrl.config_revision += 1u64
+}
+
+/// Persist WebDeck settings and paired device public keys/viewports atomically
+/// into both `config.json` (`pluginSettings`, matching Go) and `webdeck.json`.
+pub fn AppController.save_webdeck_config(mut ctrl: AppController) needs { std.sys.Fs, std.sys.Random } fails { AppError } {
+    let enc = std.json.encode(ctrl.webdeck.cfg)
+    let wd_map_res: Result<Map<str, std.json.Value>, std.json.Bad> = try {
+        .Ok(std.json.decode<Map<str, std.json.Value>>(enc)?)
+    } catch {
+        e => .Err(e),
+    }
+    if wd_map_res is .Ok(wd_map) {
+        ctrl.deck.config.plugin_settings.insert(pc_webdeck.SETTINGS_PLUGIN_UUID.clone(), move wd_map)
+        ctrl.dirty = true
+        let _ = try {
+            ctrl.save_config_fast()?
+            true
+        } catch {
+            AppError { message } => {
+                let _ = ctrl.log(.Warn, "webdeck", "save config.json: $message", 0)
+                false
+            },
+        }
+    }
+    if (ctrl.paths.webdeck_config_path.is_empty()) {
+        return
+    }
+    pc_webdeck.save_config_file(ctrl.paths.webdeck_config_path, ctrl.webdeck.cfg) catch {
+        pc_webdeck.ConfigError { message } => fail app_err(message)
+    }
+}
+
+priv fn push_undo(mut ctrl: AppController, label: str) {
+    let entry = HistoryEntry {
+        label: label.clone(),
+        cfg: pc_deck.clone_config(ctrl.deck.config),
+        viewport: clone_viewport(ctrl.deck.viewport),
+    }
+    ctrl.undo_stack.push(entry)
+    if (ctrl.undo_stack.len() > MAX_HISTORY_ENTRIES) {
+        let next: Vec<HistoryEntry> = []
+        for i in 1..ctrl.undo_stack.len() {
+            let e = ctrl.undo_stack[i]
+            next.push(HistoryEntry {
+                label: e.label.clone(),
+                cfg: pc_deck.clone_config(e.cfg),
+                viewport: clone_viewport(e.viewport),
+            })
+        }
+        ctrl.undo_stack = next
+    }
+    ctrl.redo_stack.clear()
+    ctrl.history_rev += 1u64
+}
+
+priv fn mark_dirty_and_refresh(mut ctrl: AppController) {
+    ctrl.dirty = true
+    ctrl.snapshot_revision += 1u64
+    let _ = ctrl.sync_hotkeys()
+    ctrl.refresh_webdeck_snapshot()
+}
+
+/// Report whether an undo step is available.
+pub fn AppController.can_undo(ctrl: AppController) -> bool {
+    !ctrl.undo_stack.is_empty()
+}
+
+/// Report whether a redo step is available.
+pub fn AppController.can_redo(ctrl: AppController) -> bool {
+    !ctrl.redo_stack.is_empty()
+}
+
+/// Undo the most recent deck mutation.
+pub fn AppController.undo(mut ctrl: AppController) -> bool {
+    let prev = ctrl.undo_stack.pop() catch {
+        NotFound { .. } => return false
+    }
+    ctrl.redo_stack.push(HistoryEntry {
+        label: prev.label.clone(),
+        cfg: pc_deck.clone_config(ctrl.deck.config),
+        viewport: clone_viewport(ctrl.deck.viewport),
+    })
+    ctrl.deck.config = prev.cfg
+    ctrl.deck.viewport = prev.viewport
+    ctrl.history_rev += 1u64
+    mark_dirty_and_refresh(mut ctrl)
+    true
+}
+
+/// Redo the most recently undone deck mutation.
+pub fn AppController.redo(mut ctrl: AppController) -> bool {
+    let next = ctrl.redo_stack.pop() catch {
+        NotFound { .. } => return false
+    }
+    ctrl.undo_stack.push(HistoryEntry {
+        label: next.label.clone(),
+        cfg: pc_deck.clone_config(ctrl.deck.config),
+        viewport: clone_viewport(ctrl.deck.viewport),
+    })
+    ctrl.deck.config = next.cfg
+    ctrl.deck.viewport = next.viewport
+    ctrl.history_rev += 1u64
+    mark_dirty_and_refresh(mut ctrl)
+    true
+}
+
+/// Read global settings stored for `plugin_uuid`.
+pub fn AppController.get_plugin_global_settings(ctrl: AppController, plugin_uuid: str) -> Map<str, std.json.Value> {
+    match ctrl.deck.config.plugin_settings.lookup(plugin_uuid.trim()) {
+        .Some(m) => pc_deck.clone_json_map(m),
+        .None => Map.new(),
+    }
+}
+
+/// Save global settings for `plugin_uuid` and forward them to built-in/external providers.
+pub fn AppController.apply_plugin_global_settings(
+    mut ctrl: AppController,
+    plugin_uuid: str,
+    settings: Map<str, std.json.Value>,
+) {
+    let pid = plugin_uuid.trim()
+    if (pid.is_empty()) {
+        return
+    }
+    let cp = pc_deck.clone_json_map(settings)
+    ctrl.deck.config.plugin_settings.insert(pid.clone(), cp)
+    if (pid == pc_builtin.APPS_PLUGIN_UUID) {
+        pc_builtin.apps_apply_global_settings(mut ctrl.builtins.apps, settings)
+    } else if (pid == pc_builtin.OBS_PLUGIN_UUID) {
+        apply_obs_address_from_settings(mut ctrl, settings)
+    } else if (pid == pc_builtin.SOUNDBOARD_PLUGIN_UUID) {
+        pc_builtin.soundboard_apply_global_settings(mut ctrl.builtins.soundboard, settings)
+    } else if (pid == pc_wasm.HOST_PLUGIN_UUID) {
+        let enc = std.json.encode(settings)
+        let hc = std.json.decode<pc_wasm.HostConfig>(enc) catch {
+            std.json.Bad { .. } => pc_wasm.empty_host_config(),
+        }
+        ctrl.wasm.set_host_config(hc)
+    } else if (pid == pc_sdplugin.HOST_PLUGIN_UUID) {
+        ctrl.sdplugin_config = decode_sdplugin_host_config(settings)
+    } else {
+        ctrl.wasm.set_global_settings(pid, settings)
+        ctrl.sdplugin.global_settings.insert(pid, pc_deck.clone_json_map(settings))
+    }
+    ctrl.dirty = true
+    ctrl.snapshot_revision += 1u64
+}
+
+/// Return a clone of the user's global color palette swatches.
+pub fn AppController.color_palette(ctrl: AppController) -> Vec<pc_deck.ColorSwatch> {
+    ctrl.deck.config.color_palette.clone()
+}
+
+/// Replace the user's global color palette swatches (normalized & deduplicated).
+pub fn AppController.set_color_palette(mut ctrl: AppController, swatches: Vec<pc_deck.ColorSwatch>) {
+    ctrl.deck.config.color_palette = pc_deck.normalize_color_palette(.Some(swatches.clone()))
+    mark_dirty_and_refresh(mut ctrl)
+}
+
+/// Toggle whether actions/hotkeys may execute while the OS screen is locked.
+pub fn AppController.set_allow_actions_while_locked(mut ctrl: AppController, allow: bool) {
+    ctrl.deck.config.allow_actions_while_locked = allow
+    let should_suspend = ctrl.screen_locked && !allow
+    ctrl.hotkeys.set_suspended(should_suspend)
+    mark_dirty_and_refresh(mut ctrl)
+}
+
+// --- Profiles, Pages, Folders, Slots & Dials ---
+
+/// Switch the Studio active profile by ID or exact name.
+pub fn AppController.select_profile(mut ctrl: AppController, profile_ref: str) fails { AppError } {
+    pc_deck.select_profile(mut ctrl.deck, profile_ref) catch {
+        pc_deck.DeckError { message } => fail app_err(message)
+    }
+    mark_dirty_and_refresh(mut ctrl)
+}
+
+/// Create a new profile and return its generated UUID.
+pub fn AppController.create_profile(
+    mut ctrl: AppController,
+    name: str,
+    grid: pc_deck.GridSize,
+    dials: i64,
+) -> str needs { std.sys.Random } fails { AppError } {
+    pc_deck.validate_grid(grid) catch {
+        pc_deck.DeckError { message } => fail app_err(message)
+    }
+    let eff_name = if (name.trim().is_empty()) {
+        "Profile ${ctrl.deck.config.profiles.len() + 1}"
+    } else {
+        name.trim()
+    }
+    let eff_dials = if (dials < 0) {
+        0
+    } else if (dials > pc_deck.MAX_DIALS) {
+        pc_deck.MAX_DIALS
+    } else {
+        dials
+    }
+    push_undo(mut ctrl, "Create profile '$eff_name'")
+    let id = pc_deck.new_uuid()
+    while (pc_deck.find_profile_index(ctrl.deck.config, id).is_some()) {
+        let seq = ctrl.next_id_seq
+        ctrl.next_id_seq += 1u64
+        id = "${pc_deck.new_uuid()}-$seq"
+    }
+    let prof = pc_deck.new_profile(id, eff_name, grid, eff_dials)
+    ctrl.deck.config.profiles.push(prof)
+    mark_dirty_and_refresh(mut ctrl)
+    id
+}
+
+/// Rename an existing profile by ID.
+pub fn AppController.rename_profile(mut ctrl: AppController, profile_id: str, new_name: str) fails { AppError } {
+    let trimmed = new_name.trim()
+    if (trimmed.is_empty()) {
+        fail app_err("profile name cannot be empty")
+    }
+    let .Some(idx) = pc_deck.find_profile_index(ctrl.deck.config, profile_id) else {
+        fail app_err("profile '$profile_id' not found")
+    }
+    push_undo(mut ctrl, "Rename profile")
+    let p = pc_deck.clone_profile(ctrl.deck.config.profiles[idx])
+    p.name = trimmed
+    ctrl.deck.config.profiles[idx] = p
+    mark_dirty_and_refresh(mut ctrl)
+}
+
+/// Delete a profile by ID (must leave at least one profile).
+pub fn AppController.delete_profile(mut ctrl: AppController, profile_id: str) fails { AppError } {
+    if (ctrl.deck.config.profiles.len() <= 1) {
+        fail app_err("cannot delete the last profile")
+    }
+    let .Some(idx) = pc_deck.find_profile_index(ctrl.deck.config, profile_id) else {
+        fail app_err("profile '$profile_id' not found")
+    }
+    push_undo(mut ctrl, "Delete profile")
+    let next: Vec<pc_deck.Profile> = []
+    for i in 0..ctrl.deck.config.profiles.len() {
+        if (i != idx) {
+            next.push(pc_deck.clone_profile(ctrl.deck.config.profiles[i]))
+        }
+    }
+    let deleted_id = ctrl.deck.config.profiles[idx].id.clone()
+    ctrl.deck.config.profiles = next
+    if (ctrl.deck.config.active_profile_id == deleted_id || ctrl.deck.viewport.profile_id == deleted_id) {
+        let fallback_id = ctrl.deck.config.profiles[0].id.clone()
+        ctrl.deck.config.active_profile_id = fallback_id.clone()
+        ctrl.deck.viewport.profile_id = fallback_id
+        ctrl.deck.viewport.page_index = 0
+        ctrl.deck.viewport.folder_stack.clear()
+    }
+    mark_dirty_and_refresh(mut ctrl)
+}
+
+/// Resize the active profile's keypad grid dimensions.
+pub fn AppController.resize_grid(mut ctrl: AppController, grid: pc_deck.GridSize) fails { AppError } {
+    push_undo(mut ctrl, "Resize grid")
+    pc_deck.resize_active_grid(mut ctrl.deck, grid) catch {
+        pc_deck.DeckError { message } => fail app_err(message)
+    }
+    mark_dirty_and_refresh(mut ctrl)
+}
+
+/// Set the rotary encoder dial count (clamped to `[0, MAX_DIALS]`) on the active profile.
+pub fn AppController.set_dial_count(mut ctrl: AppController, count: i64) fails { AppError } {
+    if (count < 0 || count > pc_deck.MAX_DIALS) {
+        fail app_err("dial count $count out of range [0, ${pc_deck.MAX_DIALS}]")
+    }
+    push_undo(mut ctrl, "Set dial count")
+    let idx = pc_deck.active_profile_index(ctrl.deck)
+    let p = pc_deck.clone_profile(ctrl.deck.config.profiles[idx])
+    p.dials = count
+    ctrl.deck.config.profiles[idx] = p
+    mark_dirty_and_refresh(mut ctrl)
+}
+
+/// Advance to the next page in the active profile.
+pub fn AppController.next_page(mut ctrl: AppController, wrap: bool) -> bool {
+    let changed = pc_deck.next_page(mut ctrl.deck, wrap)
+    if (changed) {
+        ctrl.snapshot_revision += 1u64
+        let _ = ctrl.sync_hotkeys()
+        ctrl.refresh_webdeck_snapshot()
+    }
+    changed
+}
+
+/// Return to the previous page in the active profile.
+pub fn AppController.prev_page(mut ctrl: AppController, wrap: bool) -> bool {
+    let changed = pc_deck.prev_page(mut ctrl.deck, wrap)
+    if (changed) {
+        ctrl.snapshot_revision += 1u64
+        let _ = ctrl.sync_hotkeys()
+        ctrl.refresh_webdeck_snapshot()
+    }
+    changed
+}
+
+/// Jump to a 1-based page number inside the active profile.
+pub fn AppController.go_to_page(mut ctrl: AppController, one_based_page: i64) fails { AppError } {
+    pc_deck.go_to_page(mut ctrl.deck, one_based_page) catch {
+        pc_deck.DeckError { message } => fail app_err(message)
+    }
+    ctrl.snapshot_revision += 1u64
+    let _ = ctrl.sync_hotkeys()
+    ctrl.refresh_webdeck_snapshot()
+}
+
+/// Add a new page to the active profile and return its 0-based index.
+pub fn AppController.add_page(mut ctrl: AppController, name: str) -> u64 needs { std.sys.Random } {
+    push_undo(mut ctrl, "Add page")
+    let idx = pc_deck.add_page(mut ctrl.deck, name)
+    mark_dirty_and_refresh(mut ctrl)
+    idx
+}
+
+/// Remove a page by 0-based index from the active profile.
+pub fn AppController.remove_page(mut ctrl: AppController, page_idx: u64) fails { AppError } {
+    push_undo(mut ctrl, "Remove page")
+    pc_deck.remove_page(mut ctrl.deck, page_idx) catch {
+        pc_deck.DeckError { message } => fail app_err(message)
+    }
+    mark_dirty_and_refresh(mut ctrl)
+}
+
+/// Create a named folder in the active profile and return its UUID.
+pub fn AppController.create_folder(mut ctrl: AppController, name: str) -> str needs { std.sys.Random } {
+    let fid = pc_deck.new_uuid()
+    let eff_name = if (name.trim().is_empty()) { "Folder" } else { name.trim() }
+    push_undo(mut ctrl, "Create folder '$eff_name'")
+    let idx = pc_deck.active_profile_index(ctrl.deck)
+    let p = pc_deck.clone_profile(ctrl.deck.config.profiles[idx])
+    while (p.folders.contains(fid)) {
+        let seq = ctrl.next_id_seq
+        ctrl.next_id_seq += 1u64
+        fid = "${pc_deck.new_uuid()}-$seq"
+    }
+    p.folders.insert(fid.clone(), pc_deck.new_folder(fid, eff_name))
+    ctrl.deck.config.profiles[idx] = p
+    mark_dirty_and_refresh(mut ctrl)
+    fid
+}
+
+/// Enter a folder on the active viewport stack.
+pub fn AppController.open_folder(mut ctrl: AppController, folder_id: str, folder_name: str) fails { AppError } {
+    pc_deck.open_folder(mut ctrl.deck, folder_id, folder_name) catch {
+        pc_deck.DeckError { message } => fail app_err(message)
+    }
+    ctrl.snapshot_revision += 1u64
+    let _ = ctrl.sync_hotkeys()
+    ctrl.refresh_webdeck_snapshot()
+}
+
+/// Pop the innermost open folder from the active viewport stack.
+pub fn AppController.close_folder(mut ctrl: AppController) -> bool {
+    let closed = pc_deck.close_folder(mut ctrl.deck)
+    if (closed) {
+        ctrl.snapshot_revision += 1u64
+        let _ = ctrl.sync_hotkeys()
+        ctrl.refresh_webdeck_snapshot()
+    }
+    closed
+}
+
+priv fn populate_slot_defaults(mut slot: pc_deck.SlotConfig, desc: pc_plugin.ActionDescriptor, custom_title: str) {
+    let t = custom_title.trim()
+    if (!t.is_empty()) {
+        slot.title = t
+    } else if (!desc.default_title.is_empty()) {
+        slot.title = desc.default_title.clone()
+    } else {
+        slot.title = desc.name.clone()
+    }
+    if (!desc.default_color.is_empty()) {
+        slot.color = desc.default_color.clone()
+    }
+    if (desc.hide_title) {
+        slot.hide_title = true
+    }
+    for f in desc.settings_schema {
+        if f.default_value is .Some(dv) {
+            if (!slot.settings.contains(f.key)) {
+                slot.settings.insert(f.key.clone(), dv.clone())
+            }
+        }
+    }
+}
+
+/// Bind an action to keypad coordinates, populating schema defaults from the registry.
+pub fn AppController.assign_slot(
+    mut ctrl: AppController,
+    coords: pc_deck.Coordinates,
+    action_uuid: str,
+    title: str,
+) -> pc_deck.SlotConfig needs { std.sys.Random } fails { AppError } {
+    let uuid = action_uuid.trim()
+    if (uuid.is_empty()) {
+        fail app_err("action UUID cannot be empty")
+    }
+    let ctx = pc_deck.new_uuid()
+    while (pc_deck.find_slot_by_context(ctrl.deck.config, ctx).is_some()) {
+        let seq = ctrl.next_id_seq
+        ctrl.next_id_seq += 1u64
+        ctx = "${pc_deck.new_uuid()}-$seq"
+    }
+    let slot = pc_deck.new_slot(ctx, uuid)
+    if pc_plugin.action_any(ctrl.registry, uuid) is .Some(desc) {
+        populate_slot_defaults(mut slot, desc, title)
+    } else if (!title.trim().is_empty()) {
+        slot.title = title.trim()
+    }
+    push_undo(mut ctrl, "Assign slot (${coords.row},${coords.col})")
+    pc_deck.set_active_slot(mut ctrl.deck, coords, slot) catch {
+        pc_deck.DeckError { message } => fail app_err(message)
+    }
+    let _ = ctrl.visuals.remove(ctx)
+    mark_dirty_and_refresh(mut ctrl)
+    slot
+}
+
+/// Update an existing keypad slot configuration.
+pub fn AppController.update_slot(
+    mut ctrl: AppController,
+    coords: pc_deck.Coordinates,
+    slot: pc_deck.SlotConfig,
+) fails { AppError } {
+    push_undo(mut ctrl, "Update slot (${coords.row},${coords.col})")
+    pc_deck.set_active_slot(mut ctrl.deck, coords, slot) catch {
+        pc_deck.DeckError { message } => fail app_err(message)
+    }
+    mark_dirty_and_refresh(mut ctrl)
+}
+
+/// Replace only the `settings` map on the slot at `coords`.
+pub fn AppController.update_slot_settings(
+    mut ctrl: AppController,
+    coords: pc_deck.Coordinates,
+    settings: Map<str, std.json.Value>,
+) fails { AppError } {
+    let .Some(slot) = pc_deck.get_active_slot(ctrl.deck, coords) else {
+        fail app_err("slot (${coords.row},${coords.col}) is empty")
+    }
+    let cp = pc_deck.clone_slot(slot)
+    cp.settings = pc_deck.clone_json_map(settings)
+    push_undo(mut ctrl, "Update slot settings")
+    pc_deck.set_active_slot(mut ctrl.deck, coords, cp) catch {
+        pc_deck.DeckError { message } => fail app_err(message)
+    }
+    mark_dirty_and_refresh(mut ctrl)
+}
+
+/// Clear the slot binding at `coords`.
+pub fn AppController.clear_slot(mut ctrl: AppController, coords: pc_deck.Coordinates) -> bool {
+    let existing = pc_deck.get_active_slot(ctrl.deck, coords)
+    if (existing.is_none()) {
+        return false
+    }
+    push_undo(mut ctrl, "Clear slot (${coords.row},${coords.col})")
+    let removed = pc_deck.clear_active_slot(mut ctrl.deck, coords)
+    if (removed) {
+        if existing is .Some(sl) {
+            let _ = ctrl.visuals.remove(sl.context)
+        }
+        mark_dirty_and_refresh(mut ctrl)
+    }
+    removed
+}
+
+/// Move a slot from `src` to `dst`.
+pub fn AppController.move_slot(
+    mut ctrl: AppController,
+    src: pc_deck.Coordinates,
+    dst: pc_deck.Coordinates,
+) fails { AppError } {
+    push_undo(mut ctrl, "Move slot")
+    pc_deck.move_active_slot(mut ctrl.deck, src, dst) catch {
+        pc_deck.DeckError { message } => fail app_err(message)
+    }
+    mark_dirty_and_refresh(mut ctrl)
+}
+
+/// Swap two keypad slots.
+pub fn AppController.swap_slots(
+    mut ctrl: AppController,
+    a: pc_deck.Coordinates,
+    b: pc_deck.Coordinates,
+) fails { AppError } {
+    push_undo(mut ctrl, "Swap slots")
+    pc_deck.swap_active_slots(mut ctrl.deck, a, b) catch {
+        pc_deck.DeckError { message } => fail app_err(message)
+    }
+    mark_dirty_and_refresh(mut ctrl)
+}
+
+/// Bind an action to rotary encoder dial `index`.
+pub fn AppController.assign_dial(
+    mut ctrl: AppController,
+    index: i64,
+    action_uuid: str,
+    title: str,
+) -> pc_deck.SlotConfig needs { std.sys.Random } fails { AppError } {
+    let uuid = action_uuid.trim()
+    if (uuid.is_empty()) {
+        fail app_err("action UUID cannot be empty")
+    }
+    let ctx = pc_deck.new_uuid()
+    while (pc_deck.find_slot_by_context(ctrl.deck.config, ctx).is_some()) {
+        let seq = ctrl.next_id_seq
+        ctrl.next_id_seq += 1u64
+        ctx = "${pc_deck.new_uuid()}-$seq"
+    }
+    let slot = pc_deck.new_slot(ctx, uuid)
+    if pc_plugin.action_any(ctrl.registry, uuid) is .Some(desc) {
+        populate_slot_defaults(mut slot, desc, title)
+    } else if (!title.trim().is_empty()) {
+        slot.title = title.trim()
+    }
+    push_undo(mut ctrl, "Assign dial $index")
+    pc_deck.set_active_dial(mut ctrl.deck, index, slot) catch {
+        pc_deck.DeckError { message } => fail app_err(message)
+    }
+    let _ = ctrl.visuals.remove(ctx)
+    mark_dirty_and_refresh(mut ctrl)
+    slot
+}
+
+/// Update an existing rotary encoder dial slot.
+pub fn AppController.update_dial(
+    mut ctrl: AppController,
+    index: i64,
+    slot: pc_deck.SlotConfig,
+) fails { AppError } {
+    push_undo(mut ctrl, "Update dial $index")
+    pc_deck.set_active_dial(mut ctrl.deck, index, slot) catch {
+        pc_deck.DeckError { message } => fail app_err(message)
+    }
+    mark_dirty_and_refresh(mut ctrl)
+}
+
+/// Clear a rotary encoder dial binding.
+pub fn AppController.clear_dial(mut ctrl: AppController, index: i64) -> bool {
+    let existing = pc_deck.get_active_dial(ctrl.deck, index)
+    if (existing.is_none()) {
+        return false
+    }
+    push_undo(mut ctrl, "Clear dial $index")
+    let removed = pc_deck.clear_active_dial(mut ctrl.deck, index)
+    if (removed) {
+        if existing is .Some(sl) {
+            let _ = ctrl.visuals.remove(sl.context)
+        }
+        mark_dirty_and_refresh(mut ctrl)
+    }
+    removed
+}
+
+// --- Plugin Registry & Live Catalog Refresh ---
+
+/// Atomically sync live WASM and `.sdPlugin` manifests/actions into `ctrl.registry`,
+/// preserving `disabled_plugins` and refreshing the WebDeck snapshot.
+pub fn AppController.sync_external_plugins(mut ctrl: AppController) {
+    let wasm_manifests = ctrl.wasm.manifests()
+    let wasm_actions = ctrl.wasm.actions()
+    if (wasm_manifests.is_empty() && wasm_actions.is_empty()) {
+        let _ = pc_plugin.unregister_provider(mut ctrl.registry, WASM_PROVIDER_ID)
+    } else {
+        pc_plugin.replace_provider(
+            mut ctrl.registry,
+            WASM_PROVIDER_ID,
+            "WebAssembly Plugins",
+            .Wasm,
+            wasm_manifests,
+            wasm_actions,
+        ) catch {
+            pc_plugin.PluginError { message } => {
+                let _ = ctrl.log(.Error, "wasm", "sync registry failed: $message", 0)
+            }
+        }
+    }
+
+    let sd_manifests = ctrl.sdplugin.manifests()
+    let sd_actions = ctrl.sdplugin.actions()
+    if (sd_manifests.is_empty() && sd_actions.is_empty()) {
+        let _ = pc_plugin.unregister_provider(mut ctrl.registry, SDPLUGIN_PROVIDER_ID)
+    } else {
+        pc_plugin.replace_provider(
+            mut ctrl.registry,
+            SDPLUGIN_PROVIDER_ID,
+            "Stream Deck Plugins",
+            .StreamDeck,
+            sd_manifests,
+            sd_actions,
+        ) catch {
+            pc_plugin.PluginError { message } => {
+                let _ = ctrl.log(.Error, "sdplugin", "sync registry failed: $message", 0)
+            }
+        }
+    }
+
+    pc_plugin.set_disabled_plugins(mut ctrl.registry, ctrl.deck.config.disabled_plugins.clone())
+    pc_plugin.options_cache_clear(mut ctrl.registry.options_cache)
+    ctrl.snapshot_revision += 1u64
+    ctrl.refresh_webdeck_snapshot()
+}
+
+/// Return enabled, non-hidden Action Catalog groups sorted by category.
+pub fn AppController.catalog_groups(ctrl: AppController) -> Vec<pc_plugin.CatalogGroup> {
+    pc_plugin.catalog_groups(ctrl.registry)
+}
+
+/// Search enabled, non-hidden catalog actions case-insensitively.
+pub fn AppController.search_catalog(ctrl: AppController, query: str) -> Vec<pc_plugin.ActionDescriptor> {
+    pc_plugin.search_catalog(ctrl.registry, query)
+}
+
+/// Enable or disable a plugin (refuses to disable plugins marked `required`).
+pub fn AppController.set_plugin_enabled(
+    mut ctrl: AppController,
+    plugin_uuid: str,
+    enabled: bool,
+) fails { AppError } {
+    pc_plugin.set_plugin_enabled(mut ctrl.registry, plugin_uuid, enabled) catch {
+        pc_plugin.PluginError { message } => fail app_err(message)
+    }
+    let next_disabled = pc_plugin.disabled_plugins(ctrl.registry)
+    ctrl.deck.config.disabled_plugins = next_disabled.clone()
+    let dset: Set<str> = Set.new()
+    for id in next_disabled {
+        let _ = dset.insert(id.clone())
+    }
+    ctrl.wasm.disabled = dset
+    mark_dirty_and_refresh(mut ctrl)
+}
+
+/// Report whether `plugin_uuid` is currently enabled.
+pub fn AppController.is_plugin_enabled(ctrl: AppController, plugin_uuid: str) -> bool {
+    pc_plugin.is_plugin_enabled(ctrl.registry, plugin_uuid)
+}
+
+/// Return effective status for `plugin_uuid`.
+pub fn AppController.plugin_status(ctrl: AppController, plugin_uuid: str) -> pc_plugin.PluginStatus {
+    pc_plugin.plugin_status(ctrl.registry, plugin_uuid)
+}
+
+/// Query dynamic select options across `OptionsCache`, built-in providers, and WASM plugins.
+pub fn AppController.dynamic_options(
+    mut ctrl: AppController,
+    options_key: str,
+    current_settings: Map<str, std.json.Value>,
+) -> Vec<pc_plugin.SelectOption> needs { pc_audio.WinAudioSys } {
+    let key = options_key.trim()
+    if (key.is_empty()) {
+        return []
+    }
+    if pc_plugin.options_cache_get(ctrl.registry.options_cache, key) is .Some(hit) {
+        return hit
+    }
+    let built = pc_builtin.builtin_dynamic_options(ctrl.builtins, key, current_settings)
+    if (!built.is_empty()) {
+        pc_plugin.options_cache_put(mut ctrl.registry.options_cache, key, built)
+        return built
+    }
+    let wasm_opts = ctrl.wasm.dynamic_options(key)
+    if (!wasm_opts.is_empty()) {
+        pc_plugin.options_cache_put(mut ctrl.registry.options_cache, key, wasm_opts)
+        return wasm_opts
+    }
+    []
+}
+
+/// Return schema fields currently visible under `settings` (`visibleWhen` filtering).
+pub fn AppController.visible_fields_for_action(
+    ctrl: AppController,
+    action_uuid: str,
+    settings: Map<str, std.json.Value>,
+) -> Vec<pc_plugin.SettingField> {
+    let .Some(desc) = pc_plugin.action_any(ctrl.registry, action_uuid) else {
+        return []
+    }
+    pc_plugin.visible_fields(desc.settings_schema, settings)
+}
+
+// --- Visual Patch & Slot Resolution ---
+
+/// Apply a partial `VisualPatch` onto a slot or dial's live visual state.
+pub fn AppController.apply_visual_patch(
+    mut ctrl: AppController,
+    context: str,
+    patch: pc_plugin.VisualPatch,
+) {
+    let ctx = context.trim()
+    if (ctx.is_empty()) {
+        return
+    }
+    let cur = match ctrl.visuals.lookup(ctx) {
+        .Some(v) => clone_slot_visual(v),
+        .None => default_slot_visual(),
+    }
+    if patch.title is .Some(t) {
+        cur.title = t.clone()
+        cur.has_title = true
+    }
+    if patch.subtitle is .Some(s) {
+        cur.subtitle = s.clone()
+    }
+    if patch.color is .Some(c) {
+        cur.color = c.clone()
+    }
+    if patch.background_color is .Some(bg) {
+        cur.background_color = bg.clone()
+    }
+    if patch.image_uri is .Some(img) {
+        cur.image_uri = img.clone()
+        cur.user_icon = false
+    }
+    if patch.badge is .Some(b) {
+        cur.badge = b.clone()
+    }
+    if patch.full_bleed_art is .Some(fb) {
+        cur.full_bleed_art = fb
+    }
+    if patch.state is .Some(st) {
+        cur.state = st
+    }
+    patch.feedback.for_each { k, v =>
+        cur.feedback.insert(k.clone(), v.clone())
+    }
+    if (!patch.flash.is_empty()) {
+        cur.flash = patch.flash.clone()
+    }
+    ctrl.visuals.insert(ctx, cur)
+    ctrl.snapshot_revision += 1u64
+}
+
+priv fn resolve_slot_asset_uri(ctrl: AppController, plugin_uuid: str, raw_uri: str) -> str {
+    let trimmed = raw_uri.trim()
+    if (trimmed.is_empty()) {
+        return ""
+    }
+    if (pc_tile.is_data_uri(trimmed)
+        || trimmed.starts_with("http://")
+        || trimmed.starts_with("https://")
+        || trimmed.starts_with("/api/asset/")
+        || trimmed.starts_with("builtin://")
+        || trimmed.starts_with("file://")
+        || trimmed.starts_with("iconpack://")) {
+        return trimmed
+    }
+    let flavor = std.path.host_flavor()
+    if (std.path.is_abs_in(flavor, trimmed)) {
+        return trimmed
+    }
+    match ctrl.sdplugin.plugins.lookup(plugin_uuid) {
+        .Some(inst) => {
+            if (inst.bundle.dir.trim().is_empty()) {
+                trimmed
+            } else {
+                std.path.join_in(flavor, inst.bundle.dir.trim(), trimmed)
+            }
+        },
+        .None => trimmed,
+    }
+}
+
+priv fn resolve_slot_render(
+    ctrl: AppController,
+    slot_opt: Option<pc_deck.SlotConfig>,
+    auto_back: bool,
+) -> RenderedSlot {
+    if (auto_back) {
+        let vis = default_slot_visual()
+        vis.title = "Back"
+        vis.color = "#94A3B8"
+        vis.background_color = "#1E293B"
+        vis.image_uri = pc_tile.icon_folder_back()
+        return RenderedSlot {
+            config: .None,
+            visual: vis,
+            action: .None,
+            auto_back: true,
+            disabled: false,
+            unavailable: false,
+            plugin_uuid: "",
+            plugin_name: "",
+        }
+    }
+    let .Some(slot) = slot_opt else {
+        return RenderedSlot {
+            config: .None,
+            visual: default_slot_visual(),
+            action: .None,
+            auto_back: false,
+            disabled: false,
+            unavailable: false,
+            plugin_uuid: "",
+            plugin_name: "",
+        }
+    }
+
+    let action_opt = pc_plugin.action_any(ctrl.registry, slot.action_uuid)
+    let plugin_opt = pc_plugin.plugin_for_action(ctrl.registry, slot.action_uuid)
+    let plugin_uuid = match plugin_opt { .Some(m) => m.uuid.clone(), .None => "" }
+    let plugin_name = match plugin_opt { .Some(m) => m.name.clone(), .None => "" }
+    let is_sd = match plugin_opt { .Some(m) => m.provider == .StreamDeck, .None => false }
+    let disabled = !plugin_uuid.is_empty() && !pc_plugin.is_plugin_enabled(ctrl.registry, plugin_uuid)
+    let unavailable = action_opt.is_none()
+
+    let live_opt = ctrl.visuals.lookup(slot.context)
+    let vis = match live_opt {
+        .Some(live) => clone_slot_visual(live),
+        .None => default_slot_visual(),
+    }
+    let live_has_title = vis.has_title
+    let live_color = vis.color.clone()
+    let live_bg_color = vis.background_color.clone()
+
+    let cfg_title = slot.title.trim()
+    if (!live_has_title) {
+        if (!cfg_title.is_empty()) {
+            vis.title = cfg_title.clone()
+        } else if action_opt is .Some(desc) {
+            if (!desc.default_title.is_empty()) {
+                vis.title = desc.default_title.clone()
+            } else if (!is_sd) {
+                vis.title = desc.name.clone()
+            }
+        }
+    }
+
+    // Base color comes from slot config (or action default); live plugin visual color overrides it.
+    let base_color = if (!slot.color.is_empty()) {
+        slot.color.clone()
+    } else if action_opt is .Some(desc) {
+        desc.default_color.clone()
+    } else {
+        ""
+    }
+    vis.color = if (!live_color.is_empty()) { live_color } else { base_color }
+
+    // Base background comes from slot config; live plugin visual background overrides & clears bg image.
+    if (!live_bg_color.is_empty()) {
+        vis.background_color = live_bg_color
+        vis.background_image = ""
+    } else {
+        vis.background_color = slot.background_color.clone()
+        vis.background_image = slot.background_image.clone()
+    }
+
+    if (!slot.icon.is_empty() && (slot.override_plugin_icon || vis.image_uri.is_empty())) {
+        vis.image_uri = resolve_slot_asset_uri(ctrl, plugin_uuid, slot.icon)
+        vis.user_icon = true
+    } else if (vis.image_uri.is_empty()) {
+        if action_opt is .Some(desc) {
+            let fallback_img = if (!desc.default_image.trim().is_empty()) {
+                desc.default_image.clone()
+            } else {
+                desc.icon.clone()
+            }
+            if (!fallback_img.is_empty()) {
+                vis.image_uri = resolve_slot_asset_uri(ctrl, plugin_uuid, fallback_img)
+                vis.user_icon = false
+            }
+        }
+    } else if (!vis.user_icon) {
+        vis.image_uri = resolve_slot_asset_uri(ctrl, plugin_uuid, vis.image_uri)
+    }
+
+    if (slot.hide_title) {
+        vis.title = ""
+    } else if action_opt is .Some(desc) {
+        if (desc.hide_title
+            && !vis.user_icon
+            && !live_has_title
+            && !vis.image_uri.is_empty()
+            && (cfg_title == desc.default_title || cfg_title == desc.name)) {
+            vis.title = ""
+        }
+    }
+    if (!vis.full_bleed_art) {
+        vis.full_bleed_art = pc_webdeck.is_full_bleed_art(
+            is_sd,
+            vis.user_icon,
+            vis.image_uri,
+            vis.title,
+            vis.subtitle,
+        )
+    }
+
+    RenderedSlot {
+        config: .Some(pc_deck.clone_slot(slot)),
+        visual: vis,
+        action: action_opt,
+        auto_back: false,
+        disabled,
+        unavailable,
+        plugin_uuid,
+        plugin_name,
+    }
+}
+
+priv fn build_snapshot_for_viewport(ctrl: AppController, vp: pc_deck.ViewportState) -> AppSnapshot {
+    let profiles: Vec<ProfileSummary> = []
+    for p in ctrl.deck.config.profiles {
+        profiles.push(ProfileSummary {
+            id: p.id.clone(),
+            name: p.name.clone(),
+            grid: p.grid,
+            dials: p.dials,
+            page_count: p.pages.len(),
+        })
+    }
+
+    let prof_idx: u64 = match pc_deck.find_profile_index(ctrl.deck.config, vp.profile_id) {
+        .Some(i) => i,
+        .None => pc_deck.active_profile_index(ctrl.deck),
+    }
+    let prof = ctrl.deck.config.profiles[prof_idx]
+    let page_names: Vec<str> = []
+    for pg in prof.pages {
+        page_names.push(pg.name.clone())
+    }
+    let clamped_page_idx: u64 = if (vp.page_index < 0 || prof.pages.is_empty()) {
+        0u64
+    } else if (vp.page_index.to_u64() >= prof.pages.len()) {
+        prof.pages.len() - 1u64
+    } else {
+        vp.page_index.to_u64()
+    }
+    let active_page = prof.pages[clamped_page_idx]
+
+    let folders: Vec<FolderSummary> = []
+    prof.folders.for_each { fid, f =>
+        folders.push(FolderSummary { id: fid.clone(), name: f.name.clone() })
+    }
+    folders.sort_by { a, b => std.text.cmp(a.name, b.name) }
+
+    let folder_path: Vec<str> = []
+    let active_folder_id = ""
+    for frame in vp.folder_stack {
+        folder_path.push(frame.folder_name.clone())
+        active_folder_id = frame.folder_id.clone()
+    }
+    let in_folder = !active_folder_id.is_empty()
+
+    let src_slots: Map<str, pc_deck.SlotConfig> = Map.new()
+    let src_dials: Map<str, pc_deck.SlotConfig> = Map.new()
+    if (in_folder) {
+        if prof.folders.lookup(active_folder_id) is .Some(f) {
+            src_slots = pc_deck.clone_slot_map(f.slots)
+            src_dials = pc_deck.clone_slot_map(f.dials)
+        }
+    } else {
+        src_slots = pc_deck.clone_slot_map(active_page.slots)
+        src_dials = pc_deck.clone_slot_map(active_page.dials)
+    }
+
+    let rendered_slots: Map<str, RenderedSlot> = Map.new()
+    for row in 0..prof.grid.rows {
+        for col in 0..prof.grid.cols {
+            let key = pc_deck.slot_key(pc_deck.Coordinates { row, col })
+            let is_auto_back = in_folder && row == 0 && col == 0 && !src_slots.contains(key)
+            let slot_opt = src_slots.lookup(key)
+            if (is_auto_back || slot_opt.is_some()) {
+                rendered_slots.insert(key, resolve_slot_render(ctrl, slot_opt, is_auto_back))
+            }
+        }
+    }
+
+    let rendered_dials: Map<str, RenderedSlot> = Map.new()
+    for d in 0..prof.dials {
+        let dk = pc_deck.dial_key(d)
+        let dial_opt = src_dials.lookup(dk)
+        if (dial_opt.is_some()) {
+            rendered_dials.insert(dk, resolve_slot_render(ctrl, dial_opt, false))
+        }
+    }
+
+    let undo_label = if (!ctrl.undo_stack.is_empty()) {
+        ctrl.undo_stack[ctrl.undo_stack.len() - 1u64].label.clone()
+    } else {
+        ""
+    }
+    let redo_label = if (!ctrl.redo_stack.is_empty()) {
+        ctrl.redo_stack[ctrl.redo_stack.len() - 1u64].label.clone()
+    } else {
+        ""
+    }
+
+    AppSnapshot {
+        profiles,
+        active_profile_id: prof.id.clone(),
+        active_profile_name: prof.name.clone(),
+        grid: prof.grid,
+        dials: prof.dials,
+        page_index: clamped_page_idx.to_i64(),
+        page_count: prof.pages.len(),
+        page_name: active_page.name.clone(),
+        page_names,
+        folder_path,
+        active_folder_id,
+        folders,
+        in_folder,
+        slots: rendered_slots,
+        dial_slots: rendered_dials,
+        color_palette: ctrl.deck.config.color_palette.clone(),
+        disabled_plugins: ctrl.deck.config.disabled_plugins.clone(),
+        plugin_count: pc_plugin.all_manifests(ctrl.registry).len(),
+        action_count: pc_plugin.actions(ctrl.registry).len(),
+        catalog_action_count: pc_plugin.catalog_actions(ctrl.registry).len(),
+        can_undo: !ctrl.undo_stack.is_empty(),
+        can_redo: !ctrl.redo_stack.is_empty(),
+        undo_label,
+        redo_label,
+        history_revision: ctrl.history_rev,
+        screen_locked: ctrl.screen_locked,
+        config_dirty: ctrl.dirty,
+    }
+}
+
+/// Produce an immutable snapshot of the Studio desktop viewport.
+pub fn AppController.snapshot(ctrl: AppController) -> AppSnapshot {
+    build_snapshot_for_viewport(ctrl, ctrl.deck.viewport)
+}
+
+// --- Tile Rendering & Icon Packs (`pc-tile`) ---
+
+/// Build a `pc_tile.TileSpec` for keypad coordinates honoring `full_bleed_art`,
+/// custom icon, title/subtitle, badge pill, and state colors.
+pub fn AppController.render_slot_tile_spec(
+    ctrl: AppController,
+    coords: pc_deck.Coordinates,
+    size: u64,
+) -> pc_tile.TileSpec {
+    let eff_size = if (size == 0u64) { pc_tile.DEFAULT_TILE_SIZE } else { size }
+    let key = pc_deck.slot_key(coords)
+    let snap = ctrl.snapshot()
+    let .Some(rs) = snap.slots.lookup(key) else {
+        return pc_tile.TileSpec {
+            size: eff_size,
+            background: "#111318",
+            accent_color: "#272A34",
+            full_bleed_art: false,
+            active: false,
+            pressed: false,
+            state_label: "",
+            icon_uri: "",
+            title: "",
+            subtitle: "",
+            title_color: "#FFFFFF",
+            subtitle_color: "#94A3B8",
+            title_align: .Bottom,
+            title_size: 0u64,
+            badge_text: "",
+            badge_color: "#38BDF8",
+        }
+    }
+    let bg = if (rs.visual.background_color.is_empty()) { "#14171F" } else { rs.visual.background_color.clone() }
+    let accent = if (rs.visual.color.is_empty()) { "#38BDF8" } else { rs.visual.color.clone() }
+    let is_active = rs.visual.state > 0
+    let badge = if (rs.disabled) {
+        "OFF"
+    } else if (rs.unavailable) {
+        "?"
+    } else {
+        rs.visual.badge.clone()
+    }
+    let state_lbl = if (rs.auto_back) { "BACK" } else if (is_active) { "ON" } else { "" }
+    pc_tile.TileSpec {
+        size: eff_size,
+        background: bg,
+        accent_color: accent.clone(),
+        full_bleed_art: rs.visual.full_bleed_art,
+        active: is_active,
+        pressed: rs.visual.flash == "ok",
+        state_label: state_lbl,
+        icon_uri: rs.visual.image_uri.clone(),
+        title: rs.visual.title.clone(),
+        subtitle: rs.visual.subtitle.clone(),
+        title_color: "#FFFFFF",
+        subtitle_color: "#CBD5E1",
+        title_align: .Bottom,
+        title_size: 0u64,
+        badge_text: badge,
+        badge_color: if (rs.disabled || rs.unavailable) { "#EF4444" } else { accent },
+    }
+}
+
+/// Render a keypad slot tile as an SVG document string.
+pub fn AppController.render_slot_tile_svg(
+    ctrl: AppController,
+    coords: pc_deck.Coordinates,
+    size: u64,
+) -> str {
+    pc_tile.render_tile_svg(ctrl.render_slot_tile_spec(coords, size))
+}
+
+/// Render a keypad slot tile as an RGBA pixel buffer (no icon disk decode needed for offline UI).
+pub fn AppController.render_slot_tile_rgba(
+    ctrl: AppController,
+    coords: pc_deck.Coordinates,
+    size: u64,
+) -> pc_tile.RgbaBuffer {
+    pc_tile.render_tile_rgba(ctrl.render_slot_tile_spec(coords, size), .None)
+}
+
+/// Reload installed icon packs from `ctrl.paths.icon_packs_dir`.
+pub fn AppController.reload_icon_packs(mut ctrl: AppController) needs { std.sys.Fs } fails { AppError } {
+    ctrl.icon_packs.reload() catch {
+        e => fail app_err("reload icon packs: ${pc_tile.tile_error_message(e)}")
+    }
+}
+
+/// Search installed icon packs by query, optional pack ID, and optional category.
+pub fn AppController.search_icons(
+    ctrl: AppController,
+    query: str,
+    pack_id: str,
+    category: str,
+) -> Vec<pc_tile.IconRef> {
+    ctrl.icon_packs.search(pc_tile.SearchOptions {
+        query: query.clone(),
+        pack_id: pack_id.clone(),
+        category: category.clone(),
+        limit: 120u64,
+    })
+}
+
+// --- WebDeck Server & Independent Per-Device Viewports ---
+
+priv fn feedback_str(fb: Map<str, std.json.Value>, key: str) -> str {
+    match fb.lookup(key) {
+        .Some(.Str { value }) => value.clone(),
+        .Some(.Number { value }) => value.text.clone(),
+        _ => "",
+    }
+}
+
+priv fn resolve_iconpack_disk_path(icon_packs: pc_tile.IconPackManager, uri: str) -> str {
+    let rest = uri[11..uri.len()].trim()
+    let q_stripped = try {
+        let qi = rest.find("?")?
+        rest[0..qi].trim()
+    } catch {
+        NotFound => rest,
+    }
+    let slash_idx = q_stripped.find("/") catch {
+        NotFound => return "",
+    }
+    let pack_id = q_stripped[0..slash_idx].trim()
+    let icon_id = q_stripped[(slash_idx + 1u64)..q_stripped.len()].trim()
+    if (pack_id.is_empty() || icon_id.is_empty()) {
+        return ""
+    }
+    let .Some(pk) = icon_packs.get_pack(pack_id) else {
+        return ""
+    }
+    for i in 0..pk.manifest.icons.len() {
+        let ic = pk.manifest.icons[i]
+        if (ic.id == icon_id) {
+            let resolved = pc_tile.resolve_safe_subpath(pk.dir, ic.file) catch {
+                pc_tile.TileError.InvalidPath { .. } => return "",
+                pc_tile.TileError.EmptyInput => return "",
+                pc_tile.TileError.InvalidUri { .. } => return "",
+                pc_tile.TileError.UnsupportedFormat { .. } => return "",
+                pc_tile.TileError.PayloadTooLarge { .. } => return "",
+                pc_tile.TileError.DecodeFailed { .. } => return "",
+                pc_tile.TileError.EncodeFailed { .. } => return "",
+                pc_tile.TileError.IoFailed { .. } => return "",
+                pc_tile.TileError.NotFound { .. } => return "",
+                pc_tile.TileError.InvalidJson { .. } => return "",
+                pc_tile.TileError.InvalidSignature { .. } => return "",
+                pc_tile.TileError.Sha256Mismatch { .. } => return "",
+                pc_tile.TileError.InsecureUrl { .. } => return "",
+                pc_tile.TileError.InvalidArchive { .. } => return "",
+                pc_tile.TileError.InvalidManifest { .. } => return "",
+            }
+            return resolved
+        }
+    }
+    ""
+}
+
+priv fn resolve_webdeck_icon_url(
+    mut wd: pc_webdeck.WebDeckServer,
+    icon_packs: pc_tile.IconPackManager,
+    uri: str,
+) -> str {
+    let trimmed = uri.trim()
+    if (trimmed.is_empty()) {
+        return ""
+    }
+    if (pc_tile.is_data_uri(trimmed)) {
+        return pc_webdeck.normalize_data_image_uri(trimmed)
+    }
+    if (trimmed.starts_with("http://") || trimmed.starts_with("https://") || trimmed.starts_with("/api/asset/")) {
+        return trimmed
+    }
+    if (trimmed.starts_with("builtin://")) {
+        let icon_id = trimmed[10..trimmed.len()].trim()
+        if (pc_tile.find_builtin_icon(icon_id) is .Some(meta)) {
+            return meta.data_uri
+        }
+        return ""
+    }
+    if (trimmed.starts_with("iconpack://")) {
+        let resolved = resolve_iconpack_disk_path(icon_packs, trimmed)
+        if (resolved.is_empty()) {
+            return ""
+        }
+        let mime = pc_tile.content_type_for_ext(pc_tile.path_ext(resolved))
+        if (mime == "application/octet-stream") {
+            return ""
+        }
+        return wd.register_asset(resolved, mime, .None)
+    }
+    let mime = pc_tile.content_type_for_ext(pc_tile.path_ext(trimmed))
+    if (mime == "application/octet-stream") {
+        return ""
+    }
+    wd.register_asset(trimmed, mime, .None)
+}
+
+priv fn build_webdeck_snapshot_from_app_snap(
+    mut wd: pc_webdeck.WebDeckServer,
+    icon_packs: pc_tile.IconPackManager,
+    move snap: AppSnapshot,
+    follow_host: bool,
+) -> pc_webdeck.ClientSnapshot {
+    let profiles: Vec<pc_webdeck.ClientProfile> = []
+    for p in snap.profiles {
+        profiles.push(pc_webdeck.ClientProfile { id: p.id.clone(), name: p.name.clone() })
+    }
+    let slots: Map<str, pc_webdeck.ClientSlot> = Map.new()
+    snap.slots.for_each { k, rs =>
+        let def_title = match rs.action { .Some(a) => a.default_title.clone(), .None => "" }
+        let act_name = match rs.action { .Some(a) => a.name.clone(), .None => "" }
+        let cfg_title = match rs.config { .Some(c) => c.title.clone(), .None => "" }
+        let lbl = pc_webdeck.resolve_slot_label(
+            feedback_str(rs.visual.feedback, "label"),
+            rs.visual.title,
+            cfg_title,
+            def_title,
+            act_name,
+        )
+        let sub = pc_webdeck.resolve_slot_sublabel(
+            feedback_str(rs.visual.feedback, "sublabel"),
+            rs.visual.subtitle,
+        )
+        let norm_img = resolve_webdeck_icon_url(mut wd, icon_packs, rs.visual.image_uri)
+        let norm_bg = resolve_webdeck_icon_url(mut wd, icon_packs, rs.visual.background_image)
+        slots.insert(k.clone(), pc_webdeck.ClientSlot {
+            assigned: rs.config.is_some(),
+            auto_back: rs.auto_back,
+            title: rs.visual.title.clone(),
+            subtitle: rs.visual.subtitle.clone(),
+            color: rs.visual.color.clone(),
+            bg_color: rs.visual.background_color.clone(),
+            bg_image_url: norm_bg,
+            image_url: norm_img,
+            label: lbl,
+            sublabel: sub,
+            full_bleed_art: rs.visual.full_bleed_art,
+            state: rs.visual.state,
+            flash: rs.visual.flash.clone(),
+        })
+    }
+
+    let dial_slots: Vec<pc_webdeck.ClientDial> = []
+    for d in 0..snap.dials {
+        let dk = pc_deck.dial_key(d)
+        let .Some(rs) = snap.dial_slots.lookup(dk) else {
+            dial_slots.push(pc_webdeck.ClientDial {
+                index: d,
+                assigned: false,
+                title: "Dial ${d + 1}",
+                value: "",
+                color: "",
+                bg_color: "",
+                has_indicator: false,
+                indicator_pct: 0.0,
+                push_label: pc_webdeck.resolve_dial_push_label(false, ""),
+            })
+            continue
+        }
+        let has_ind = false
+        let ind_pct = 0.0
+        if rs.visual.feedback.lookup("indicator") is .Some(raw_ind) {
+            if pc_webdeck.parse_dial_indicator(raw_ind) is .Some(pct) {
+                has_ind = true
+                ind_pct = pct
+            }
+        }
+        let push_act = match rs.config {
+            .Some(cfg) => pc_builtin.setting_str(cfg.settings, "pushAction", ""),
+            .None => "",
+        }
+        let val_str = feedback_str(rs.visual.feedback, "value")
+        let eff_val = if (val_str.is_empty()) { rs.visual.subtitle.clone() } else { val_str }
+        dial_slots.push(pc_webdeck.ClientDial {
+            index: d,
+            assigned: true,
+            title: rs.visual.title.clone(),
+            value: eff_val,
+            color: rs.visual.color.clone(),
+            bg_color: rs.visual.background_color.clone(),
+            has_indicator: has_ind,
+            indicator_pct: ind_pct,
+            push_label: pc_webdeck.resolve_dial_push_label(true, push_act),
+        })
+    }
+
+    pc_webdeck.ClientSnapshot {
+        active_profile_id: snap.active_profile_id,
+        active_profile_name: snap.active_profile_name,
+        follow_host,
+        profiles,
+        grid: snap.grid,
+        dials: snap.dials,
+        page_index: snap.page_index,
+        page_count: snap.page_count.to_i64(),
+        page_name: snap.page_name,
+        folder_path: snap.folder_path,
+        in_folder: snap.in_folder,
+        slots,
+        dial_slots,
+    }
+}
+
+/// Build a sanitized `pc_webdeck.ClientSnapshot` for the Studio host viewport.
+pub fn AppController.build_webdeck_snapshot(mut ctrl: AppController) -> pc_webdeck.ClientSnapshot {
+    let snap = ctrl.snapshot()
+    build_webdeck_snapshot_from_app_snap(mut ctrl.webdeck, ctrl.icon_packs, move snap, true)
+}
+
+priv fn resolve_device_app_viewport(ctrl: AppController, dev_vp: pc_webdeck.DeviceViewport) -> pc_deck.ViewportState {
+    if (dev_vp.follow_host) {
+        return clone_viewport(ctrl.deck.viewport)
+    }
+    let frames: Vec<pc_deck.FolderFrame> = []
+    let prof_idx = match pc_deck.find_profile_index(ctrl.deck.config, dev_vp.profile_id) {
+        .Some(i) => i,
+        .None => pc_deck.active_profile_index(ctrl.deck),
+    }
+    let prof = ctrl.deck.config.profiles[prof_idx]
+    for fid in dev_vp.folder_stack {
+        let fname = match prof.folders.lookup(fid) {
+            .Some(f) => f.name.clone(),
+            .None => "Folder",
+        }
+        frames.push(pc_deck.FolderFrame { folder_id: fid.clone(), folder_name: fname })
+    }
+    pc_deck.ViewportState {
+        profile_id: prof.id.clone(),
+        page_index: dev_vp.page_index,
+        folder_stack: frames,
+    }
+}
+
+priv fn pin_device_viewport_if_needed(mut ctrl: AppController, device_id: str) -> bool {
+    let .Some(dev) = ctrl.webdeck.lookup_device(device_id) else {
+        return false
+    }
+    if (!dev.follow_host) {
+        let needs_pin = dev.profile_id.trim().is_empty()
+            || pc_deck.find_profile_index(ctrl.deck.config, dev.profile_id).is_none()
+        if (needs_pin) {
+            let vp = pc_webdeck.DeviceViewport {
+                profile_id: ctrl.deck.viewport.profile_id.clone(),
+                page_index: 0,
+                folder_stack: [],
+                follow_host: false,
+            }
+            return ctrl.webdeck.save_device_viewport(device_id, vp)
+        }
+    }
+    false
+}
+
+/// Build a sanitized `pc_webdeck.ClientSnapshot` honoring a paired device's independent viewport.
+pub fn AppController.build_webdeck_snapshot_for_device(
+    mut ctrl: AppController,
+    device_id: str,
+) -> pc_webdeck.ClientSnapshot {
+    let _ = pin_device_viewport_if_needed(mut ctrl, device_id)
+    let dev_vp = ctrl.webdeck.restore_viewport_for_device(device_id, ctrl.deck.viewport.profile_id)
+    if (dev_vp.follow_host) {
+        let snap = ctrl.snapshot()
+        return build_webdeck_snapshot_from_app_snap(mut ctrl.webdeck, ctrl.icon_packs, move snap, true)
+    }
+    let app_vp = resolve_device_app_viewport(ctrl, dev_vp)
+    let snap = build_snapshot_for_viewport(ctrl, app_vp)
+    build_webdeck_snapshot_from_app_snap(mut ctrl.webdeck, ctrl.icon_packs, move snap, false)
+}
+
+/// Push the latest host snapshot into `ctrl.webdeck`.
+pub fn AppController.refresh_webdeck_snapshot(mut ctrl: AppController) {
+    let snap = ctrl.build_webdeck_snapshot()
+    ctrl.webdeck.set_snapshot(snap)
+}
+
+priv fn decode_b64_seed_32(raw: str) -> Option<[u8; 32]> {
+    let dec = pc_webdeck.base64_std_decode(raw.trim()) catch {
+        pc_webdeck.AuthError { .. } => return .None,
+    }
+    if (dec.len() != 32u64) {
+        return .None
+    }
+    let seed: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 {
+        seed[i] = dec[i]
+    }
+    .Some(seed)
+}
+
+/// Load the persistent base64 Ed25519 WebDeck host seed from the OS keyring (`webdeck.host.ed25519`),
+/// matching Go's `ensureHostIdentity`, or persist the newly generated seed when missing.
+pub fn AppController.load_or_create_webdeck_host_seed(
+    mut ctrl: AppController,
+) needs { pc_secrets.SecretsSys, std.sys.Random } {
+    let seed_opt: Option<[u8; 32]> = match ctrl.secrets.get(pc_webdeck.HOST_SECRET_KEY_NAME) {
+        .Ok(raw_b64) => decode_b64_seed_32(raw_b64),
+        .Err(_) => .None,
+    }
+    match seed_opt {
+        .Some(seed) => {
+            let host_name = ctrl.webdeck.host_name.clone()
+            let wd_cfg = ctrl.webdeck.cfg.clone()
+            let rebuilt_res: Result<pc_webdeck.WebDeckServer, str> = try {
+                .Ok(pc_webdeck.new_webdeck_server(wd_cfg, host_name, ctrl.paths.webdeck_static_dir, .Some(seed))?)
+            } catch {
+                pc_webdeck.AuthError { message } => .Err(message),
+            }
+            match rebuilt_res {
+                .Ok(srv) => {
+                    ctrl.webdeck = srv
+                    let _ = ctrl.log(.Info, "webdeck", "Loaded persistent Ed25519 host identity (${ctrl.webdeck.host_fp})", 0)
+                },
+                .Err(message) => {
+                    let _ = ctrl.log(.Warn, "webdeck", "restore host identity: $message", 0)
+                },
+            }
+        },
+        .None => {
+            let enc_seed = pc_webdeck.base64_std_encode(ctrl.webdeck.host_seed)
+            ctrl.secrets.set(pc_webdeck.HOST_SECRET_KEY_NAME, enc_seed) catch {
+                e => {
+                    let _ = ctrl.log(.Warn, "webdeck", "store host identity: $e", 0)
+                },
+            }
+        },
+    }
+}
+
+priv fn enqueue_tx(mut cli: LiveWebDeckClient, data: [u8]) {
+    if (data.len() == 0u64) {
+        return
+    }
+    cli.tx.push_bytes(data)
+}
+
+priv fn flush_tx(mut cli: LiveWebDeckClient) -> bool needs { std.sys.Net } {
+    for _step in 0..16 {
+        if (cli.tx_off >= cli.tx.len()) {
+            cli.tx.clear()
+            cli.tx_off = 0u64
+            return true
+        }
+        let sent_res: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Net.send_from(cli.fd, cli.tx, cli.tx_off)?)
+        } catch {
+            e => .Err(e),
+        }
+        match sent_res {
+            .Ok(n) => {
+                if (n == 0u64) {
+                    return true
+                }
+                cli.tx_off += n
+                if (cli.tx_off >= cli.tx.len()) {
+                    cli.tx.clear()
+                    cli.tx_off = 0u64
+                    return true
+                }
+            },
+            .Err(std.sys.IoError { kind, .. }) => {
+                return kind == .WouldBlock
+            },
+        }
+    }
+    true
+}
+
+priv fn enqueue_signed_device_snapshot(
+    mut ctrl: AppController,
+    mut cli: LiveWebDeckClient,
+    sid: str,
+    device_id: str,
+) -> bool {
+    let .Some((_, asset_key)) = ctrl.webdeck.session_info(sid) else {
+        return false
+    }
+    let dev_snap = ctrl.build_webdeck_snapshot_for_device(device_id)
+    let signed_snap = pc_webdeck.sign_snapshot_assets(dev_snap, sid, asset_key)
+    let snap_msg = pc_webdeck.encode_server_message(pc_webdeck.ServerMessage {
+        r#type: "snapshot",
+        snapshot: .Some(signed_snap),
+        message: "",
+    })
+    match ctrl.webdeck.encode_signed_frame(sid, snap_msg) {
+        .Ok(frame_json) => {
+            let encoded = pc_webdeck.ws_encode_server_text_frame(frame_json)
+            enqueue_tx(mut cli, encoded.view_of())
+            true
+        },
+        .Err(_) => false,
+    }
+}
+
+/// Bind and mark the WebDeck TCP listener running (non-blocking for UI-loop polling).
+pub fn AppController.webdeck_start(
+    mut ctrl: AppController,
+    port_override: Option<u16>,
+) -> str needs { std.sys.Net } fails { AppError } {
+    ctrl.webdeck_stop()
+    let fd = ctrl.webdeck.bind_listener(port_override) catch {
+        e => {
+            ctrl.webdeck.last_error = "bind webdeck failed: $e"
+            fail app_err(ctrl.webdeck.last_error)
+        }
+    }
+    let _nb_ok = try {
+        std.sys.Net.set_nonblocking(fd, true)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    let addr = ctrl.webdeck.listen_addr.clone()
+    let prev_listener = std.mem.replace(mut ctrl.webdeck_listener, .Some(move fd))
+    match prev_listener {
+        .Some(old_fd) => std.sys.Net.close_quiet(move old_fd),
+        .None => (),
+    }
+    ctrl.refresh_webdeck_snapshot()
+    let _ = ctrl.log(.Info, "webdeck", "Listening on $addr", 0)
+    addr
+}
+
+/// Stop the WebDeck listener and close all active client sockets cleanly.
+pub fn AppController.webdeck_stop(mut ctrl: AppController) needs { std.sys.Net } {
+    let old_clients = std.mem.take(mut ctrl.webdeck_clients)
+    for cli in move old_clients {
+        std.sys.Net.close_quiet(move cli.fd)
+    }
+    match (std.mem.take(mut ctrl.webdeck_listener)) {
+        .Some(fd) => std.sys.Net.close_quiet(move fd),
+        .None => (),
+    }
+    ctrl.webdeck.mark_stopped()
+}
+
+/// Non-blocking pump accepting new LAN/localhost WebDeck connections and servicing HTTP/WS frames.
+pub fn AppController.poll_webdeck_live(
+    mut ctrl: AppController,
+    now_ms: u64,
+) -> bool needs {
+    pc_tls.TlsSys,
+    pc_audio.AudioCodecSys,
+    pc_platform.PlatformDriverSys,
+    pc_wasm.WasmSys,
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.Random,
+    std.sys.Process,
+} {
+    let changed = false
+    if (ctrl.webdeck_listener is .Some(listener)) {
+        for _step in 0..8 {
+            let acc: Option<std.os.Fd> = try {
+                .Some(std.sys.Net.accept(listener)?)
+            } catch {
+                std.sys.IoError { .. } => .None,
+            }
+            match (move acc) {
+                .Some(conn) => {
+                    let nb_ok = try {
+                        std.sys.Net.set_nonblocking(conn, true)?
+                        true
+                    } catch {
+                        std.sys.IoError { .. } => false,
+                    }
+                    if (nb_ok) {
+                        ctrl.webdeck_clients.push(LiveWebDeckClient {
+                            fd: move conn,
+                            rx: std.bytes.Bytes.with_capacity(4096u64),
+                            tx: std.bytes.Bytes.with_capacity(4096u64),
+                            tx_off: 0u64,
+                            close_after_tx: false,
+                            phase: .HttpRead,
+                            peer_ip: "127.0.0.1",
+                        })
+                    } else {
+                        std.sys.Net.close_quiet(move conn)
+                    }
+                },
+                .None => break,
+            }
+        }
+    }
+
+    if (ctrl.webdeck_clients.is_empty()) {
+        return changed
+    }
+
+    let old = std.mem.take(mut ctrl.webdeck_clients)
+    let surviving: Vec<LiveWebDeckClient> = []
+    for cli in move old {
+        let keep = flush_tx(mut cli)
+
+        if (keep && cli.close_after_tx) {
+            if (cli.tx_off >= cli.tx.len()) {
+                keep = false
+            }
+        } else if (keep) {
+            for _rc in 0..4 {
+                let tmp = std.bytes.Bytes.with_capacity(8192u64)
+                let read_res: Result<u64, std.sys.IoError> = try {
+                    .Ok(std.sys.Net.recv_upto(cli.fd, mut tmp, 8192u64)?)
+                } catch {
+                    e => .Err(e),
+                }
+                match read_res {
+                    .Ok(n) => {
+                        if (n == 0u64) {
+                            keep = false
+                            break
+                        }
+                        cli.rx.push_bytes(tmp.view_of())
+                        if (n < 8192u64) {
+                            break
+                        }
+                    },
+                    .Err(std.sys.IoError { kind, .. }) => {
+                        if (kind != .WouldBlock) {
+                            keep = false
+                        }
+                        break
+                    },
+                }
+            }
+        }
+
+        if (keep && !cli.close_after_tx) {
+            match cli.phase {
+                .HttpRead => {
+                    match pc_webdeck.try_parse_http_request_buf(mut cli.rx, cli.peer_ip) {
+                        .None => (),
+                        .Some(.Err(_)) => {
+                            keep = false
+                        },
+                        .Some(.Ok(req)) => {
+                            if (req.path == "/ws") {
+                                match pc_webdeck.build_ws_upgrade_response(req) {
+                                    .Err(msg) => {
+                                        let err_resp = pc_webdeck.http_text_error(403u16, "Forbidden", msg)
+                                        let encoded = pc_webdeck.encode_http_response(err_resp)
+                                        enqueue_tx(mut cli, encoded.view_of())
+                                        cli.close_after_tx = true
+                                    },
+                                    .Ok(upg) => {
+                                        let hello_res: Result<(pc_webdeck.WSAuthHello, [u8; 32]), str> = try {
+                                            .Ok(ctrl.webdeck.create_ws_auth_hello()?)
+                                        } catch {
+                                            pc_webdeck.AuthError { message } => .Err(message),
+                                        }
+                                        match hello_res {
+                                            .Ok((hello, nonce)) => {
+                                                let upg_bytes = pc_webdeck.encode_ws_upgrade_response(upg)
+                                                enqueue_tx(mut cli, upg_bytes.view_of())
+                                                let hello_bytes = pc_webdeck.ws_encode_server_text_frame(std.json.encode(hello))
+                                                enqueue_tx(mut cli, hello_bytes.view_of())
+                                                cli.phase = .WsAuthWait { server_nonce: nonce }
+                                            },
+                                            .Err(_) => { keep = false },
+                                        }
+                                    },
+                                }
+                            } else {
+                                let prev_devs = ctrl.webdeck.cfg.devices.len()
+                                let resp = ctrl.webdeck.dispatch_http(req, now_ms, "")
+                                let encoded = pc_webdeck.encode_http_response(resp)
+                                enqueue_tx(mut cli, encoded.view_of())
+                                cli.close_after_tx = true
+                                if (ctrl.webdeck.cfg.devices.len() != prev_devs) {
+                                    let _ = try { ctrl.save_webdeck_config()?; true } catch { AppError { .. } => false }
+                                    changed = true
+                                }
+                            }
+                        },
+                    }
+                },
+                .WsAuthWait { server_nonce } => {
+                    match pc_webdeck.try_pop_ws_frame(mut cli.rx) {
+                        .None => (),
+                        .Some(.Err(_)) => { keep = false },
+                        .Some(.Ok(frame)) => {
+                            let auth_txt = std.text.from_utf8(frame.payload) catch {
+                                std.Malformed { .. } => {
+                                    keep = false
+                                    ""
+                                },
+                            }
+                            if (keep) {
+                                match ctrl.webdeck.complete_ws_auth(server_nonce, auth_txt, ctrl.deck.viewport.profile_id, "") {
+                                    .Ok((ok_msg, sid)) => {
+                                        let ok_bytes = pc_webdeck.ws_encode_server_text_frame(std.json.encode(ok_msg))
+                                        enqueue_tx(mut cli, ok_bytes.view_of())
+                                        let dev_id = match ctrl.webdeck.session_info(sid) {
+                                            .Some((did, _)) => did,
+                                            .None => "",
+                                        }
+                                        if (!dev_id.is_empty()) {
+                                            let _ = pin_device_viewport_if_needed(mut ctrl, dev_id)
+                                            let _ = try { ctrl.save_webdeck_config()?; true } catch { AppError { .. } => false }
+                                            let dev_vp = ctrl.webdeck.restore_viewport_for_device(dev_id, ctrl.deck.viewport.profile_id)
+                                            let app_vp = resolve_device_app_viewport(ctrl, dev_vp)
+                                            ctrl.wasm_notify_viewport_slots(app_vp)
+                                        }
+                                        if (!dev_id.is_empty() && enqueue_signed_device_snapshot(mut ctrl, mut cli, sid, dev_id)) {
+                                            cli.phase = .WsAuthed {
+                                                sid,
+                                                device_id: dev_id,
+                                                last_snap_rev: ctrl.snapshot_revision,
+                                            }
+                                            let _ = ctrl.log(.Info, "webdeck", "Client authenticated", 0)
+                                            changed = true
+                                        } else {
+                                            let _ = ctrl.webdeck.sessions.remove(sid)
+                                            keep = false
+                                        }
+                                    },
+                                    .Err(msg) => {
+                                        let err_json = pc_webdeck.encode_server_message(pc_webdeck.ServerMessage {
+                                            r#type: "auth_error",
+                                            snapshot: .None,
+                                            message: msg,
+                                        })
+                                        let err_bytes = pc_webdeck.ws_encode_server_text_frame(err_json)
+                                        enqueue_tx(mut cli, err_bytes.view_of())
+                                        let close_bytes = pc_webdeck.ws_encode_server_close_frame()
+                                        enqueue_tx(mut cli, close_bytes.view_of())
+                                        cli.close_after_tx = true
+                                    },
+                                }
+                            }
+                        },
+                    }
+                },
+                .WsAuthed { sid, device_id, last_snap_rev } => {
+                    let cur_rev = last_snap_rev
+                    let sid_owned = sid.clone()
+                    let dev_owned = device_id.clone()
+                    for _f in 0..8 {
+                        if (!keep || cli.close_after_tx) { break }
+                        match pc_webdeck.try_pop_ws_frame(mut cli.rx) {
+                            .None => break,
+                            .Some(.Err(_)) => {
+                                keep = false
+                                break
+                            },
+                            .Some(.Ok(frame)) => {
+                                if (frame.opcode == pc_webdeck.WS_OP_CLOSE) {
+                                    let close_bytes = pc_webdeck.ws_encode_server_close_frame()
+                                    enqueue_tx(mut cli, close_bytes.view_of())
+                                    cli.close_after_tx = true
+                                    break
+                                } else if (frame.opcode == pc_webdeck.WS_OP_PING) {
+                                    let pong_bytes = pc_webdeck.ws_encode_server_pong_frame(frame.payload.view_of())
+                                    enqueue_tx(mut cli, pong_bytes.view_of())
+                                } else if (frame.opcode == pc_webdeck.WS_OP_TEXT) {
+                                    let txt = std.text.from_utf8(frame.payload) catch {
+                                        std.Malformed { .. } => {
+                                            keep = false
+                                            break
+                                        },
+                                    }
+                                    let before_vp: Option<pc_webdeck.DeviceViewport> = match ctrl.webdeck.lookup_device(dev_owned) {
+                                        .Some(d) => .Some(pc_webdeck.device_viewport(d)),
+                                        .None => .None,
+                                    }
+                                    match ctrl.webdeck.handle_signed_client_frame(sid_owned, txt) {
+                                        .ReplyJson(reply) => {
+                                            match ctrl.webdeck.encode_signed_frame(sid_owned, reply) {
+                                                .Ok(fj) => {
+                                                    let fb = pc_webdeck.ws_encode_server_text_frame(fj)
+                                                    enqueue_tx(mut cli, fb.view_of())
+                                                },
+                                                .Err(_) => { keep = false },
+                                            }
+                                        },
+                                        .DispatchAction(cmd) => {
+                                            let is_nav = cmd.r#type == "switchProfile"
+                                                || cmd.r#type == "nextPage"
+                                                || cmd.r#type == "prevPage"
+                                                || cmd.r#type == "closeFolder"
+                                                || cmd.r#type == "setFollowHost"
+                                            let _ = try {
+                                                ctrl.webdeck_dispatch_client_command_live(dev_owned, cmd)?
+                                                true
+                                            } catch {
+                                                AppError { message } => {
+                                                    let _ = ctrl.log(.Warn, "webdeck", message, 0)
+                                                    false
+                                                },
+                                            }
+                                            let after_vp: Option<pc_webdeck.DeviceViewport> = match ctrl.webdeck.lookup_device(dev_owned) {
+                                                .Some(d) => .Some(pc_webdeck.device_viewport(d)),
+                                                .None => .None,
+                                            }
+                                            if after_vp is .Some(avp) {
+                                                ctrl.webdeck.sync_session_viewport(sid_owned, pc_webdeck.clone_device_viewport(avp))
+                                            }
+                                            if (before_vp != after_vp) {
+                                                let _ = try { ctrl.save_webdeck_config()?; true } catch { AppError { .. } => false }
+                                            }
+                                            if (is_nav) {
+                                                let dev_vp = ctrl.webdeck.restore_viewport_for_device(dev_owned, ctrl.deck.viewport.profile_id)
+                                                let app_vp = resolve_device_app_viewport(ctrl, dev_vp)
+                                                ctrl.wasm_notify_viewport_slots(app_vp)
+                                            }
+                                            keep = enqueue_signed_device_snapshot(mut ctrl, mut cli, sid_owned, dev_owned)
+                                            cur_rev = ctrl.snapshot_revision
+                                            changed = true
+                                        },
+                                        .Revoked(reason) => {
+                                            let rev = pc_webdeck.encode_server_message(pc_webdeck.ServerMessage {
+                                                r#type: "auth_revoked",
+                                                snapshot: .None,
+                                                message: reason,
+                                            })
+                                            let rb = pc_webdeck.ws_encode_server_text_frame(rev)
+                                            enqueue_tx(mut cli, rb.view_of())
+                                            let cb = pc_webdeck.ws_encode_server_close_frame()
+                                            enqueue_tx(mut cli, cb.view_of())
+                                            cli.close_after_tx = true
+                                            changed = true
+                                        },
+                                        .Error(msg) => {
+                                            let em = pc_webdeck.encode_server_message(pc_webdeck.ServerMessage {
+                                                r#type: "error",
+                                                snapshot: .None,
+                                                message: msg,
+                                            })
+                                            match ctrl.webdeck.encode_signed_frame(sid_owned, em) {
+                                                .Ok(fj) => {
+                                                    let fb = pc_webdeck.ws_encode_server_text_frame(fj)
+                                                    enqueue_tx(mut cli, fb.view_of())
+                                                },
+                                                .Err(_) => { keep = false },
+                                            }
+                                        },
+                                        .Noop => (),
+                                    }
+                                }
+                            },
+                        }
+                    }
+                    if (keep && !cli.close_after_tx && cur_rev != ctrl.snapshot_revision) {
+                        keep = enqueue_signed_device_snapshot(mut ctrl, mut cli, sid_owned, dev_owned)
+                        cur_rev = ctrl.snapshot_revision
+                    }
+                    cli.phase = .WsAuthed {
+                        sid: sid_owned,
+                        device_id: dev_owned,
+                        last_snap_rev: cur_rev,
+                    }
+                },
+            }
+        }
+
+        if (keep) {
+            keep = flush_tx(mut cli)
+            if (keep && cli.close_after_tx && cli.tx_off >= cli.tx.len()) {
+                keep = false
+            }
+        }
+
+        if (keep) {
+            surviving.push(move cli)
+        } else {
+            if (cli.phase is .WsAuthed { sid, .. }) {
+                let _ = ctrl.webdeck.sessions.remove(sid)
+                changed = true
+            }
+            std.sys.Net.close_quiet(move cli.fd)
+        }
+    }
+    for scli in move surviving {
+        ctrl.webdeck_clients.push(move scli)
+    }
+    changed
+}
+
+/// Open a temporary 6-digit PIN / QR pairing window.
+pub fn AppController.webdeck_open_pairing(
+    mut ctrl: AppController,
+    now_ms: u64,
+    ttl_ms: u64,
+) -> pc_webdeck.ActivePairingWindow needs { std.sys.Random } fails { AppError } {
+    let win = ctrl.webdeck.open_pairing_window(now_ms, ttl_ms) catch {
+        pc_webdeck.AuthError { message } => fail app_err(message)
+    }
+    let _ = ctrl.log(.Info, "webdeck", "Opened pairing window (expires ${win.expires_at_ms}ms)", now_ms.to_i64())
+    win
+}
+
+/// Close any open pairing window.
+pub fn AppController.webdeck_close_pairing(mut ctrl: AppController) {
+    ctrl.webdeck.close_pairing_window()
+}
+
+/// Enumerate active local LAN IPv4 addresses into `ctrl.webdeck_addrs`, ordered identically
+/// to Go `DiscoverLANAddresses()`: primary outbound IPv4 first, then non-virtual, then virtual.
+pub fn AppController.refresh_webdeck_lan_addrs(mut ctrl: AppController) needs { pc_platform.PlatformDriverSys } {
+    let entries = pc_platform.list_lan_ipv4_entries()
+    let seen: Set<str> = Set.new()
+    let primary: Vec<pc_webdeck.InterfaceAddress> = []
+    let regular: Vec<pc_webdeck.InterfaceAddress> = []
+    let virtuals: Vec<pc_webdeck.InterfaceAddress> = []
+
+    for (name, ip, is_primary) in entries {
+        if (seen.contains(ip)) { continue }
+        let _ = seen.insert(ip.clone())
+        let item = pc_webdeck.InterfaceAddress {
+            name: name.clone(),
+            ip: ip.clone(),
+            preferred: is_primary,
+        }
+        if (is_primary) {
+            primary.push(item)
+        } else if (!pc_webdeck.is_virtual_interface_name(name)) {
+            regular.push(item)
+        } else {
+            virtuals.push(item)
+        }
+    }
+
+    let addrs: Vec<pc_webdeck.InterfaceAddress> = []
+    let has_pref = false
+    for item in move primary {
+        has_pref = true
+        addrs.push(move item)
+    }
+    for item in move regular {
+        addrs.push(move item)
+    }
+    for item in move virtuals {
+        addrs.push(move item)
+    }
+    if (!has_pref && !addrs.is_empty()) {
+        addrs[0u64].preferred = true
+    }
+    ctrl.webdeck_addrs = addrs
+}
+
+/// Return current WebDeck status snapshot (including QR `pair_url` and paired devices).
+pub fn AppController.webdeck_status(ctrl: AppController, now_ms: u64) -> pc_webdeck.ServerStatus {
+    ctrl.webdeck.status(now_ms, ctrl.webdeck_addrs.view_of())
+}
+
+/// Update the preferred LAN host IP shown in pairing URLs and QR codes.
+pub fn AppController.webdeck_set_preferred_host(mut ctrl: AppController, host: str) {
+    ctrl.webdeck.cfg.preferred_host = host.trim()
+}
+
+/// Revoke a paired device and drop its sessions.
+pub fn AppController.webdeck_revoke_device(mut ctrl: AppController, device_id: str) -> bool {
+    let ok = ctrl.webdeck.revoke_device(device_id)
+    if (ok) {
+        let _ = ctrl.log(.Info, "webdeck", "Revoked paired device '$device_id'", 0)
+    }
+    ok
+}
+
+/// Convert a Wear OS cubic dial percentage (0..100) to OBS linear volume multiplier (0..1).
+pub fn wear_dial_pct_to_volume(pct: f64) -> f64 {
+    pc_webdeck.wear_pct_to_volume_mul(pct)
+}
+
+/// Convert an OBS linear volume multiplier (0..1) to Wear OS cubic dial percentage (0..100, 0.5% step).
+pub fn wear_volume_to_dial_pct(mul: f64) -> f64 {
+    pc_webdeck.wear_volume_mul_to_pct(mul)
+}
+
+// --- WASM Plugin Host Helpers ---
+
+/// Load a `.wasm` plugin from bytes and refresh the unified registry if actions changed.
+pub fn AppController.wasm_load_bytes(
+    mut ctrl: AppController,
+    path: str,
+    wasm_bytes: [u8],
+) -> bool needs { pc_wasm.WasmSys } fails { AppError } {
+    let added = match ctrl.wasm.load_bytes(path, wasm_bytes) {
+        .Ok(v) => v,
+        .Err(msg) => {
+            let _ = ctrl.log(.Error, "wasm", "load '$path': $msg", 0)
+            fail app_err(msg)
+        },
+    }
+    if (ctrl.wasm.take_actions_changed()) {
+        ctrl.sync_external_plugins()
+    }
+    added
+}
+
+/// Hot-reload all discovered `.wasm` plugins and sync the unified registry.
+pub fn AppController.wasm_reload(mut ctrl: AppController) -> u64 needs { pc_wasm.WasmSys, std.sys.Fs } {
+    let count = ctrl.wasm.reload()
+    let _ = ctrl.wasm.take_actions_changed()
+    ctrl.sync_external_plugins()
+    let _ = ctrl.log(.Info, "wasm", "Reloaded $count WASM plugin(s)", 0)
+    count
+}
+
+/// Replace user-approved extra allowed HTTP/WS hosts for a WASM plugin.
+pub fn AppController.wasm_set_extra_allowed_hosts(
+    mut ctrl: AppController,
+    plugin_uuid: str,
+    hosts: [str],
+) {
+    let pid = plugin_uuid.trim()
+    if (pid.is_empty()) {
+        return
+    }
+    let cleaned = pc_wasm.clean_host_list(hosts)
+    if (cleaned.is_empty()) {
+        let _ = ctrl.wasm.host_config.extra_plugin_hosts.remove(pid)
+    } else {
+        ctrl.wasm.host_config.extra_plugin_hosts.insert(pid, cleaned)
+    }
+    let enc = std.json.encode(ctrl.wasm.host_config)
+    let m: Map<str, std.json.Value> = std.json.decode<Map<str, std.json.Value>>(enc) catch {
+        std.json.Bad { .. } => Map.new(),
+    }
+    ctrl.deck.config.plugin_settings.insert(pc_wasm.HOST_PLUGIN_UUID.clone(), m)
+    ctrl.dirty = true
+}
+
+/// Add an extra directory to WASM plugin discovery search paths.
+pub fn AppController.wasm_add_extra_path(mut ctrl: AppController, path: str) {
+    let t = path.trim()
+    if (t.is_empty()) {
+        return
+    }
+    let next = ctrl.wasm.host_config.extra_paths.clone()
+    next.push(t)
+    ctrl.wasm.host_config.extra_paths = pc_wasm.clean_path_list(next.view_of())
+    ctrl.dirty = true
+}
+
+/// Invoke a WASM plugin's `pc_on_config_action` button action with live `pc-tls` HTTP.
+pub fn AppController.wasm_config_action(
+    mut ctrl: AppController,
+    plugin_uuid: str,
+    action_key: str,
+    settings: Map<str, std.json.Value>,
+) needs { pc_wasm.WasmSys, pc_tls.TlsSys, std.sys.Net, std.sys.Dns } fails { AppError } {
+    let eff_hosts = match ctrl.wasm.instances.get_view(plugin_uuid.trim()) {
+        .Some(inst) => ctrl.wasm.effective_allowed_hosts(plugin_uuid.trim(), inst.allowed_hosts.view_of()),
+        .None => [],
+    }
+    let res = ctrl.wasm.on_config_action_with_http(plugin_uuid, action_key, settings) { req =>
+        pc_wasm.execute_live_http(eff_hosts.view_of(), req)
+    }
+    if res is .Err(msg) {
+        fail app_err(msg)
+    }
+    let _ = ctrl.wasm_drain_outputs()
+}
+
+/// Drain pending visuals, slot settings, nav commands, and logs emitted by WASM plugins.
+pub fn AppController.wasm_drain_outputs(mut ctrl: AppController) -> bool {
+    let changed = false
+    let visuals = ctrl.wasm.drain_visual_patches()
+    for pv in visuals {
+        ctrl.apply_visual_patch(pv.context, pv.patch)
+        changed = true
+    }
+    let settings_updates = ctrl.wasm.drain_slot_settings()
+    for su in settings_updates {
+        if pc_deck.find_slot_by_context(ctrl.deck.config, su.context) is .Some(loc) {
+            let slot = pc_deck.clone_slot(loc.slot)
+            slot.settings = pc_deck.clone_json_map(su.settings)
+            if (loc.is_dial) {
+                let idx_opt: Option<i64> = try {
+                    .Some(pc_deck.parse_dial_key(loc.key)?)
+                } catch {
+                    pc_deck.DeckError { message } => {
+                        let _ = ctrl.log(.Warn, "wasm", "bad dial key: $message", 0)
+                        .None
+                    }
+                }
+                if idx_opt is .Some(idx) {
+                    pc_deck.set_active_dial(mut ctrl.deck, idx, slot) catch {
+                        pc_deck.DeckError { message } => {
+                            let _ = ctrl.log(.Warn, "wasm", "save dial settings: $message", 0)
+                        }
+                    }
+                }
+            } else {
+                let coords_opt: Option<pc_deck.Coordinates> = try {
+                    .Some(pc_deck.parse_slot_key(loc.key)?)
+                } catch {
+                    pc_deck.DeckError { message } => {
+                        let _ = ctrl.log(.Warn, "wasm", "bad slot key: $message", 0)
+                        .None
+                    }
+                }
+                if coords_opt is .Some(coords) {
+                    pc_deck.set_active_slot(mut ctrl.deck, coords, slot) catch {
+                        pc_deck.DeckError { message } => {
+                            let _ = ctrl.log(.Warn, "wasm", "save slot settings: $message", 0)
+                        }
+                    }
+                }
+            }
+            ctrl.dirty = true
+            changed = true
+        }
+    }
+    let navs = ctrl.wasm.drain_nav_commands()
+    for nc in navs {
+        let act = nc.command.action
+        if (act == "nextPage") {
+            let _ = ctrl.next_page(true)
+            changed = true
+        } else if (act == "prevPage") {
+            let _ = ctrl.prev_page(true)
+            changed = true
+        } else if (act == "closeFolder") {
+            let _ = ctrl.close_folder()
+            changed = true
+        } else if (act == "goToPage") {
+            ctrl.go_to_page(nc.command.page) catch {
+                AppError { message } => {
+                    let _ = ctrl.log(.Warn, "wasm", "goToPage nav: $message", 0)
+                }
+            }
+            changed = true
+        } else if (act == "openFolder") {
+            ctrl.open_folder(nc.command.folder_id, nc.command.folder_name) catch {
+                AppError { message } => {
+                    let _ = ctrl.log(.Warn, "wasm", "openFolder nav: $message", 0)
+                }
+            }
+            changed = true
+        } else if (act == "switchProfile") {
+            ctrl.select_profile(nc.command.profile_ref) catch {
+                AppError { message } => {
+                    let _ = ctrl.log(.Warn, "wasm", "switchProfile nav: $message", 0)
+                }
+            }
+            changed = true
+        }
+    }
+    let wasm_logs = ctrl.wasm.drain_logs()
+    for le in wasm_logs {
+        let _ = ctrl.log(.Info, le.plugin_uuid, le.message, 0)
+    }
+    if (ctrl.wasm.take_dynamic_options_changed()) {
+        pc_plugin.options_cache_clear(mut ctrl.registry.options_cache)
+        changed = true
+    }
+    if (ctrl.wasm.take_status_changed()) {
+        changed = true
+    }
+    if (changed) {
+        ctrl.refresh_webdeck_snapshot()
+    }
+    changed
+}
+
+// --- `.sdPlugin` Host Helpers ---
+
+/// Register a loaded `.sdPlugin` bundle and immediately refresh the unified catalog.
+pub fn AppController.sdplugin_register_bundle(
+    mut ctrl: AppController,
+    bundle: pc_sdplugin.LoadedBundle,
+    launch_token: str,
+    initial_state: pc_sdplugin.PluginRunState,
+) {
+    ctrl.sdplugin.register_bundle(bundle, launch_token, initial_state)
+    ctrl.sync_external_plugins()
+}
+
+/// Update Node.js runtime readiness across all loaded `.sdPlugin` bundles.
+pub fn AppController.sdplugin_apply_node_status(
+    mut ctrl: AppController,
+    info: pc_sdplugin.NodeRuntimeInfo,
+) {
+    ctrl.node_info = pc_sdplugin.NodeRuntimeInfo {
+        found: info.found,
+        usable: info.usable,
+        path: info.path.clone(),
+        version: info.version.clone(),
+        major: info.major,
+        source: info.source.clone(),
+        error: info.error.clone(),
+    }
+    let uuids: Vec<str> = []
+    ctrl.sdplugin.plugins.for_each { uid, _ => uuids.push(uid.clone()) }
+    for uid in uuids {
+        ctrl.sdplugin.apply_node_status(uid, info)
+    }
+    ctrl.snapshot_revision += 1u64
+}
+
+priv fn collect_node_path_candidates(os_name: str) -> Vec<str> needs { std.sys.Env } {
+    let flavor = if (std.text.ascii_lower_str(os_name) == "windows") {
+        std.path.PathFlavor.Windows
+    } else {
+        std.path.PathFlavor.Posix
+    }
+    let is_win = flavor == .Windows
+    let exe_name = if (is_win) { "node.exe" } else { "node" }
+    let out: Vec<str> = []
+    let seen: Set<str> = Set.new()
+
+    if (std.sys.Env.var("PATH") is .Some(raw_path)) {
+        let dirs = std.path.split_paths_in(flavor, raw_path)
+        for i in 0..dirs.len() {
+            let d = dirs[i].trim()
+            if (d.is_empty()) { continue }
+            let cand = std.path.join_in(flavor, d, exe_name)
+            let key = if (is_win) { std.text.ascii_lower_str(cand) } else { cand.clone() }
+            if (!seen.contains(key)) {
+                let _ = seen.insert(key)
+                out.push(cand)
+            }
+        }
+    }
+
+    if (is_win) {
+        let fallbacks = [
+            "C:\\Program Files\\nodejs\\node.exe",
+            "C:\\Program Files (x86)\\nodejs\\node.exe",
+        ]
+        for j in 0..fallbacks.len() {
+            let fb = fallbacks[j].clone()
+            let key = std.text.ascii_lower_str(fb)
+            if (!seen.contains(key)) {
+                let _ = seen.insert(key)
+                out.push(fb)
+            }
+        }
+    }
+    out
+}
+
+priv fn probe_node_version_exec(node_path: str) -> Option<str> needs { std.sys.Process } {
+    let cmd = std.sys.command(node_path)
+    cmd.args = ["-v"]
+    let out_opt: Option<std.sys.Output> = try {
+        .Some(std.sys.Process.run(cmd)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.sys.Nonzero { .. } => .None,
+    }
+    match out_opt {
+        .Some(out) => {
+            let txt = out.stdout.trim()
+            if (txt.is_empty()) { .None } else { .Some(txt) }
+        },
+        .None => .None,
+    }
+}
+
+/// Probe custom, managed, `PATH`, and Elgato-bundled Node.js runtimes (>= v20)
+/// and apply the result across all `.sdPlugin` instances.
+pub fn AppController.probe_node_runtime(
+    mut ctrl: AppController,
+) -> pc_sdplugin.NodeRuntimeInfo needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let req_major: i64 = 20
+    let path_cands = collect_node_path_candidates(ctrl.os_name)
+    let pf = match std.sys.Env.var("ProgramFiles") { .Some(v) => v, .None => "" }
+    let elgato_paths = pc_sdplugin.default_elgato_node_paths(ctrl.os_name, pf)
+    let candidates = pc_sdplugin.node_runtime_candidates(
+        ctrl.sdplugin_config.custom_node_path,
+        ctrl.paths.managed_node_dir,
+        path_cands.view_of(),
+        elgato_paths.view_of(),
+        ctrl.os_name,
+    )
+
+    let too_old: Option<pc_sdplugin.NodeRuntimeInfo> = .None
+    let found_info: Option<pc_sdplugin.NodeRuntimeInfo> = .None
+
+    for i in 0..candidates.len() {
+        let (source, path) = candidates[i]
+        let exists = std.sys.Fs.exists(path) ?? false
+        if (!exists) {
+            continue
+        }
+        let .Some(raw_ver) = probe_node_version_exec(path) else {
+            continue
+        }
+        let .Some((ver, major)) = pc_sdplugin.parse_node_version(raw_ver) else {
+            continue
+        }
+        if (major >= req_major) {
+            found_info = .Some(pc_sdplugin.NodeRuntimeInfo {
+                found: true,
+                usable: true,
+                path: path.clone(),
+                version: ver,
+                major,
+                source: source.clone(),
+                error: "",
+            })
+            break
+        }
+        if (too_old.is_none()) {
+            too_old = .Some(pc_sdplugin.NodeRuntimeInfo {
+                found: true,
+                usable: false,
+                path: path.clone(),
+                version: ver.clone(),
+                major,
+                source: source.clone(),
+                error: "Node.js $ver at $path is older than required v$req_major",
+            })
+        }
+    }
+
+    let info = match found_info {
+        .Some(ok) => ok,
+        .None => match too_old {
+            .Some(old) => old,
+            .None => pc_sdplugin.NodeRuntimeInfo {
+                found: false,
+                usable: false,
+                path: "",
+                version: "",
+                major: 0,
+                source: "",
+                error: "Node.js >= v$req_major runtime not found",
+            },
+        },
+    }
+    ctrl.sdplugin_apply_node_status(info)
+    if (info.usable) {
+        let _ = ctrl.log(.Info, "sdplugin", "Node.js ${info.version} ready (${info.source}: ${info.path})", 0)
+    } else {
+        let _ = ctrl.log(.Warn, "sdplugin", info.error, 0)
+    }
+    info
+}
+
+/// Discover and load `.sdPlugin` bundles from `sdplugins_dir`, Elgato, OpenDeck, and `extra_paths`,
+/// apply the active Node.js status, and sync the unified plugin registry.
+pub fn AppController.sdplugin_reload(
+    mut ctrl: AppController,
+) -> u64 needs { std.sys.Fs, std.sys.Env } {
+    let app_data = match std.sys.Env.var("APPDATA") { .Some(v) => v, .None => "" }
+    let xdg_cfg = match std.sys.Env.var("XDG_CONFIG_HOME") { .Some(v) => v, .None => "" }
+    let home = match std.sys.Env.var("HOME") {
+        .Some(v) => v,
+        .None => match std.sys.Env.var("USERPROFILE") { .Some(v) => v, .None => "" },
+    }
+    let elgato_dir = pc_sdplugin.default_elgato_plugins_dir(ctrl.os_name, app_data, home)
+    let opendeck_dir = pc_sdplugin.default_opendeck_plugins_dir(ctrl.os_name, app_data, xdg_cfg, home)
+    let search_paths = pc_sdplugin.discovery_search_paths(
+        ctrl.paths.sdplugins_dir,
+        pc_sdplugin.DiscoveryOptions {
+            scan_elgato: ctrl.sdplugin_config.scan_elgato,
+            scan_opendeck: ctrl.sdplugin_config.scan_opendeck,
+        },
+        elgato_dir,
+        opendeck_dir,
+        ctrl.sdplugin_config.extra_paths.view_of(),
+    )
+    let dirs = pc_sdplugin.discover_bundles(search_paths.view_of(), ctrl.os_name)
+
+    ctrl.sdplugin.plugins = Map.new()
+    ctrl.sdplugin.plugin_tokens = Map.new()
+    ctrl.sdplugin.action_to_plugin = Map.new()
+
+    let loaded: u64 = 0u64
+    for i in 0..dirs.len() {
+        let dir = dirs[i]
+        let bres: Result<pc_sdplugin.LoadedBundle, pc_sdplugin.SDPluginError> = try {
+            .Ok(pc_sdplugin.load_bundle(dir, ctrl.os_name, "amd64")?)
+        } catch {
+            e => .Err(e),
+        }
+        match bres {
+            .Ok(bundle) => {
+                let uid = bundle.uuid.clone()
+                if (ctrl.sdplugin.plugins.contains(uid)) {
+                    continue
+                }
+                let init_state: pc_sdplugin.PluginRunState = if (bundle.is_node && !ctrl.node_info.usable) {
+                    .NeedsNode
+                } else {
+                    .Stopped
+                }
+                ctrl.sdplugin.register_bundle(bundle, "", init_state)
+                if (ctrl.node_info.found) {
+                    ctrl.sdplugin.apply_node_status(uid, ctrl.node_info)
+                }
+                loaded += 1u64
+            },
+            .Err(err) => {
+                let _ = ctrl.log(.Warn, "sdplugin", "load '$dir': ${pc_sdplugin.sdplugin_error_message(err)}", 0)
+            },
+        }
+    }
+    ctrl.sync_external_plugins()
+    let _ = ctrl.log(.Info, "sdplugin", "Discovered $loaded .sdPlugin bundle(s)", 0)
+    loaded
+}
+
+/// Invoke `pc_on_start()` on all running WASM plugins using live HTTP (`pc_wasm.execute_live_http`).
+pub fn AppController.wasm_start_running(
+    mut ctrl: AppController,
+) -> u64 needs { pc_wasm.WasmSys, pc_tls.TlsSys, std.sys.Net, std.sys.Dns } {
+    let uuids: Vec<str> = []
+    ctrl.wasm.instances.for_each { uid, inst =>
+        if (inst.state == .Running) {
+            uuids.push(uid.clone())
+        }
+    }
+    let started: u64 = 0u64
+    for uid in uuids {
+        let eff_hosts = match ctrl.wasm.instances.get_view(uid) {
+            .Some(inst) => ctrl.wasm.effective_allowed_hosts(uid, inst.allowed_hosts.view_of()),
+            .None => [],
+        }
+        let res = ctrl.wasm.on_start_with_http(uid) { req =>
+            pc_wasm.execute_live_http(eff_hosts.view_of(), req)
+        }
+        match res {
+            .Ok(()) => { started += 1u64 },
+            .Err(msg) => {
+                let _ = ctrl.log(.Warn, "wasm", "pc_on_start($uid): $msg", 0)
+            },
+        }
+        let _ = ctrl.wasm_drain_outputs()
+    }
+    if (ctrl.wasm.take_actions_changed()) {
+        ctrl.sync_external_plugins()
+    }
+    started
+}
+
+priv fn collect_wasm_will_appear_events(
+    ctrl: AppController,
+    vp: pc_deck.ViewportState,
+    mut seen_ctx: Set<str>,
+    mut out: Vec<(str, pc_plugin.ActionEvent)>,
+) {
+    let snap = build_snapshot_for_viewport(ctrl, vp)
+    snap.slots.for_each { key, rs =>
+        if (rs.config is .Some(cfg) && rs.action is .Some(act)) {
+            if (act.provider is .Wasm && !seen_ctx.contains(cfg.context)) {
+                let _ = seen_ctx.insert(cfg.context.clone())
+                let coords = pc_deck.parse_slot_key(key) catch {
+                    pc_deck.DeckError { .. } => pc_deck.Coordinates { row: 0, col: 0 },
+                }
+                let ev = pc_plugin.new_key_event(.WillAppear, cfg.context, cfg.action_uuid, coords, cfg.settings)
+                out.push((rs.plugin_uuid.clone(), ev))
+            }
+        }
+    }
+    snap.dial_slots.for_each { key, rs =>
+        if (rs.config is .Some(cfg) && rs.action is .Some(act)) {
+            if (act.provider is .Wasm && !seen_ctx.contains(cfg.context)) {
+                let _ = seen_ctx.insert(cfg.context.clone())
+                let idx = pc_deck.parse_dial_key(key) catch {
+                    pc_deck.DeckError { .. } => 0,
+                }
+                let ev = pc_plugin.new_dial_event(.WillAppear, cfg.context, cfg.action_uuid, idx, 0, cfg.settings)
+                out.push((rs.plugin_uuid.clone(), ev))
+            }
+        }
+    }
+}
+
+priv fn dispatch_wasm_will_appear_batch(
+    mut ctrl: AppController,
+    slot_events: Vec<(str, pc_plugin.ActionEvent)>,
+) needs { pc_wasm.WasmSys, pc_tls.TlsSys, std.sys.Net, std.sys.Dns } {
+    for (puid, ev) in slot_events {
+        let eff_hosts = match ctrl.wasm.instances.get_view(puid) {
+            .Some(inst) => ctrl.wasm.effective_allowed_hosts(puid, inst.allowed_hosts.view_of()),
+            .None => [],
+        }
+        let _ = ctrl.wasm.dispatch_with_http(ev) { req =>
+            pc_wasm.execute_live_http(eff_hosts.view_of(), req)
+        }
+        let _ = ctrl.wasm_drain_outputs()
+    }
+    if (ctrl.wasm.take_actions_changed()) {
+        ctrl.sync_external_plugins()
+    }
+}
+
+/// Dispatch `WillAppear` to running WASM plugins for all slots/dials in `vp`.
+pub fn AppController.wasm_notify_viewport_slots(
+    mut ctrl: AppController,
+    vp: pc_deck.ViewportState,
+) needs { pc_wasm.WasmSys, pc_tls.TlsSys, std.sys.Net, std.sys.Dns } {
+    let seen: Set<str> = Set.new()
+    let events: Vec<(str, pc_plugin.ActionEvent)> = []
+    collect_wasm_will_appear_events(ctrl, vp, mut seen, mut events)
+    dispatch_wasm_will_appear_batch(mut ctrl, events)
+}
+
+/// Dispatch `WillAppear` to running WASM plugins for the active page/folder of every profile
+/// (so WebDeck clients on non-desktop profiles such as Tablet receive live TownCrier visuals).
+pub fn AppController.wasm_notify_all_profile_slots(
+    mut ctrl: AppController,
+) needs { pc_wasm.WasmSys, pc_tls.TlsSys, std.sys.Net, std.sys.Dns } {
+    let seen: Set<str> = Set.new()
+    let events: Vec<(str, pc_plugin.ActionEvent)> = []
+    collect_wasm_will_appear_events(ctrl, clone_viewport(ctrl.deck.viewport), mut seen, mut events)
+    for prof in ctrl.deck.config.profiles {
+        let vp = pc_deck.ViewportState {
+            profile_id: prof.id.clone(),
+            page_index: 0,
+            folder_stack: [],
+        }
+        collect_wasm_will_appear_events(ctrl, vp, mut seen, mut events)
+    }
+    dispatch_wasm_will_appear_batch(mut ctrl, events)
+}
+
+/// Dispatch `WillAppear` to running WASM plugins for all active page/folder slots and dials.
+pub fn AppController.wasm_notify_active_slots(
+    mut ctrl: AppController,
+) needs { pc_wasm.WasmSys, pc_tls.TlsSys, std.sys.Net, std.sys.Dns } {
+    let vp = clone_viewport(ctrl.deck.viewport)
+    ctrl.wasm_notify_viewport_slots(vp)
+}
+
+/// Fire any due WASM interval timers using live HTTP and refresh outputs/catalogs.
+pub fn AppController.poll_wasm_timers(
+    mut ctrl: AppController,
+    now_ms: u64,
+) -> bool needs { pc_wasm.WasmSys, pc_tls.TlsSys, std.sys.Net, std.sys.Dns } {
+    let due = ctrl.wasm.take_due_timers(now_ms)
+    if (due.is_empty()) {
+        return false
+    }
+    let changed = false
+    for (uid, timer_id, slot_ctx) in due {
+        let eff_hosts = match ctrl.wasm.instances.get_view(uid) {
+            .Some(inst) => ctrl.wasm.effective_allowed_hosts(uid, inst.allowed_hosts.view_of()),
+            .None => [],
+        }
+        let res = ctrl.wasm.tick_timer_with_http(uid, timer_id, slot_ctx) { req =>
+            pc_wasm.execute_live_http(eff_hosts.view_of(), req)
+        }
+        if (res is .Err(msg)) {
+            let _ = ctrl.log(.Warn, "wasm", "timer $uid/$timer_id: $msg", 0)
+        }
+        if (ctrl.wasm_drain_outputs()) {
+            changed = true
+        }
+    }
+    if (ctrl.wasm.take_actions_changed()) {
+        ctrl.sync_external_plugins()
+        ctrl.wasm_notify_all_profile_slots()
+        changed = true
+    }
+    changed
+}
+
+priv fn hydrate_wasm_global_secrets(mut ctrl: AppController) needs { pc_secrets.SecretsSys } {
+    let manifests = ctrl.wasm.manifests()
+    for m in manifests {
+        if (m.global_settings_schema.is_empty()) { continue }
+        let cur = ctrl.wasm.get_global_settings(m.uuid)
+        let updated = false
+        for f in m.global_settings_schema {
+            if (f.field_type != .Password) { continue }
+            let secret_key = "plugin.global.${m.uuid}.${f.key}"
+            match ctrl.secrets.get(secret_key) {
+                .Ok(val) => {
+                    if (!val.is_empty()) {
+                        cur.insert(f.key.clone(), .Str { value: val })
+                        updated = true
+                    }
+                },
+                .Err(_) => (),
+            }
+        }
+        if (updated) {
+            ctrl.wasm.set_global_settings(m.uuid, cur)
+        }
+    }
+}
+
+priv fn collect_obs_slot(
+    slot: pc_deck.SlotConfig,
+    mut seen_ctx: Set<str>,
+    mut out_slots: Vec<pc_deck.SlotConfig>,
+    mut out_scenes: Vec<str>,
+    mut out_inputs: Vec<str>,
+) {
+    if (!slot.action_uuid.starts_with(pc_builtin.OBS_PLUGIN_UUID)) {
+        return
+    }
+    if (seen_ctx.contains(slot.context)) {
+        return
+    }
+    let _ = seen_ctx.insert(slot.context.clone())
+    let sc = pc_builtin.setting_str(slot.settings, "sceneName", "").trim()
+    if (!sc.is_empty() && !out_scenes.contains(sc)) {
+        out_scenes.push(sc)
+    }
+    let inp = pc_builtin.setting_str(slot.settings, "inputName", "").trim()
+    if (!inp.is_empty() && !out_inputs.contains(inp)) {
+        out_inputs.push(inp)
+    }
+    out_slots.push(pc_deck.clone_slot(slot))
+}
+
+/// Hydrate OBS scene item / audio volume / mute states for all OBS slots & dials across all profiles
+/// and apply live `VisualPatch` updates so Studio, Pop-Out Pad, and WebDeck show live ACTIVE/HIDDEN/25% badges.
+pub fn AppController.obs_refresh_all_slot_visuals(
+    mut ctrl: AppController,
+) needs { pc_tls.TlsSys, std.sys.Net, std.sys.Clock } {
+    let seen_ctx: Set<str> = Set.new()
+    let obs_slots: Vec<pc_deck.SlotConfig> = []
+    let scenes: Vec<str> = []
+    let inputs: Vec<str> = []
+
+    for prof in ctrl.deck.config.profiles {
+        for pg in prof.pages {
+            pg.slots.for_each { _k, sl =>
+                collect_obs_slot(sl, mut seen_ctx, mut obs_slots, mut scenes, mut inputs)
+            }
+            pg.dials.for_each { _k, dl =>
+                collect_obs_slot(dl, mut seen_ctx, mut obs_slots, mut scenes, mut inputs)
+            }
+        }
+        prof.folders.for_each { _fid, f =>
+            f.slots.for_each { _k, sl =>
+                collect_obs_slot(sl, mut seen_ctx, mut obs_slots, mut scenes, mut inputs)
+            }
+            f.dials.for_each { _k, dl =>
+                collect_obs_slot(dl, mut seen_ctx, mut obs_slots, mut scenes, mut inputs)
+            }
+        }
+    }
+
+    let connected = ctrl.builtins.obs.status.state == .Connected
+    if (connected) {
+        if (!ctrl.builtins.obs.state.program_scene.is_empty() && !scenes.contains(ctrl.builtins.obs.state.program_scene)) {
+            scenes.push(ctrl.builtins.obs.state.program_scene.clone())
+        }
+        pc_builtin.obs_hydrate_targets_live(mut ctrl.builtins.obs, scenes.view_of(), inputs.view_of(), 800)
+    }
+
+    for i in 0..obs_slots.len() {
+        let sl = obs_slots[i]
+        let patch = pc_builtin.obs_build_visual_patch(
+            ctrl.builtins.obs.state,
+            connected,
+            sl.action_uuid,
+            sl.settings,
+            "",
+        )
+        ctrl.apply_visual_patch(sl.context, patch)
+    }
+    ctrl.refresh_webdeck_snapshot()
+}
+
+/// Run startup discovery for WebDeck, Node.js, WASM plugins (+ live `pc_on_start`/`WillAppear`),
+/// `.sdPlugin` bundles, icon packs, and OBS auto-connect.
+pub fn AppController.startup_discover(
+    mut ctrl: AppController,
+) needs {
+    pc_wasm.WasmSys,
+    pc_tls.TlsSys,
+    pc_secrets.SecretsSys,
+    pc_platform.PlatformDriverSys,
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Process,
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Clock,
+    std.sys.Random,
+} {
+    ctrl.refresh_webdeck_lan_addrs()
+    ctrl.load_or_create_webdeck_host_seed()
+    if (ctrl.webdeck.cfg.enabled) {
+        let _ = try {
+            let _ = ctrl.webdeck_start(.None)?
+            true
+        } catch {
+            AppError { message } => {
+                let _ = ctrl.log(.Warn, "webdeck", "startup bind failed: $message", 0)
+                false
+            },
+        }
+    }
+    let _ = ctrl.probe_node_runtime()
+    let _ = ctrl.wasm_reload()
+    hydrate_wasm_global_secrets(mut ctrl)
+    let _ = ctrl.wasm_start_running()
+    ctrl.sync_external_plugins()
+    ctrl.wasm_notify_all_profile_slots()
+    let _ = ctrl.sdplugin_reload()
+    ctrl.reload_icon_packs() catch {
+        AppError { message } => {
+            let _ = ctrl.log(.Warn, "iconpack", "$message", 0)
+        },
+    }
+    let obs_settings = ctrl.get_plugin_global_settings(pc_builtin.OBS_PLUGIN_UUID)
+    let obs_cfg = pc_builtin.obs_load_connection_config(obs_settings)
+    if (obs_cfg.auto_connect) {
+        pc_builtin.obs_connect(mut ctrl.builtins.obs, obs_cfg, 1500) catch {
+            pc_builtin.BuiltinError { message } => {
+                let _ = ctrl.log(.Warn, "obs", "auto-connect failed: $message", 0)
+            },
+        }
+        ctrl.obs_refresh_all_slot_visuals()
+    }
+    ctrl.sync_external_plugins()
+}
+
+/// Extract declarative inspector fields from an Elgato `.sdPlugin` Property Inspector HTML page.
+pub fn sdplugin_extract_html_schema(html_text: str, action_uuid: str) -> Vec<pc_plugin.SettingField> {
+    pc_sdplugin.extract_html_schema(html_text, action_uuid)
+}
+
+/// Process an inbound `.sdPlugin` WebSocket JSON message and apply visual/settings/log outputs.
+pub fn AppController.sdplugin_handle_inbound(
+    mut ctrl: AppController,
+    peer_id: str,
+    raw_json: str,
+) -> Vec<pc_sdplugin.HostEventOut> fails { AppError } {
+    let outs = ctrl.sdplugin.handle_inbound(peer_id, raw_json) catch {
+        e => fail app_err(pc_sdplugin.sdplugin_error_message(e))
+    }
+    for i in 0..outs.len() {
+        match outs[i] {
+            .UpdateVisual { context, patch } => {
+                ctrl.apply_visual_patch(context, patch)
+            },
+            .SaveSettings { context, settings } => {
+                if pc_deck.find_slot_by_context(ctrl.deck.config, context) is .Some(loc) {
+                    let cp = pc_deck.clone_slot(loc.slot)
+                    cp.settings = pc_deck.clone_json_map(settings)
+                    if (loc.is_dial) {
+                        let idx_opt: Option<i64> = try {
+                            .Some(pc_deck.parse_dial_key(loc.key)?)
+                        } catch {
+                            pc_deck.DeckError { message } => {
+                                let _ = ctrl.log(.Warn, "sdplugin", "bad dial key: $message", 0)
+                                .None
+                            }
+                        }
+                        if idx_opt is .Some(idx) {
+                            pc_deck.set_active_dial(mut ctrl.deck, idx, cp) catch {
+                                pc_deck.DeckError { message } => {
+                                    let _ = ctrl.log(.Warn, "sdplugin", "save dial settings: $message", 0)
+                                }
+                            }
+                        }
+                    } else {
+                        let coords_opt: Option<pc_deck.Coordinates> = try {
+                            .Some(pc_deck.parse_slot_key(loc.key)?)
+                        } catch {
+                            pc_deck.DeckError { message } => {
+                                let _ = ctrl.log(.Warn, "sdplugin", "bad slot key: $message", 0)
+                                .None
+                            }
+                        }
+                        if coords_opt is .Some(coords) {
+                            pc_deck.set_active_slot(mut ctrl.deck, coords, cp) catch {
+                                pc_deck.DeckError { message } => {
+                                    let _ = ctrl.log(.Warn, "sdplugin", "save slot settings: $message", 0)
+                                }
+                            }
+                        }
+                    }
+                    ctrl.dirty = true
+                }
+            },
+            .SaveGlobalSettings { plugin_uuid, settings } => {
+                ctrl.apply_plugin_global_settings(plugin_uuid, settings)
+            },
+            .Log { plugin_uuid, message } => {
+                let src = if (plugin_uuid.is_empty()) { "sdplugin" } else { plugin_uuid.clone() }
+                let _ = ctrl.log(.Info, src, message, 0)
+            },
+            .SwitchProfile { profile } => {
+                ctrl.select_profile(profile) catch {
+                    AppError { message } => {
+                        let _ = ctrl.log(.Warn, "sdplugin", "switchProfile: $message", 0)
+                    }
+                }
+            },
+            _ => (),
+        }
+    }
+    ctrl.refresh_webdeck_snapshot()
+    outs
+}
+
+/// Open an action's `.sdPlugin` HTML Property Inspector in WebView2 (or browser fallback).
+pub fn AppController.sdplugin_open_pi(
+    mut ctrl: AppController,
+    coords: pc_deck.Coordinates,
+) -> (pc_platform.PIOpenMode, pc_plugin.PropertyInspectorSession) needs {
+    pc_platform.WebView2Sys,
+    pc_platform.PlatformDriverSys,
+    std.sys.Process,
+    std.sys.Random,
+} fails { AppError } {
+    let .Some(slot) = pc_deck.get_active_slot(ctrl.deck, coords) else {
+        fail app_err("slot (${coords.row},${coords.col}) is empty")
+    }
+    ctrl.sdplugin.open_action_pi(
+        mut ctrl.pi_viewer,
+        slot.context,
+        slot.action_uuid,
+        .Keypad,
+        coords,
+        0,
+        slot.settings,
+    ) catch {
+        e => fail app_err(pc_sdplugin.sdplugin_error_message(e))
+    }
+}
+
+/// Close all open WebView2 Property Inspector windows.
+pub fn AppController.sdplugin_close_all_pi(mut ctrl: AppController) needs { pc_platform.WebView2Sys } {
+    pc_sdplugin.close_all_pi(mut ctrl.pi_viewer)
+}
+
+// --- Curated Plugin Catalog & App Updater (`pc-pluginmgr`) ---
+
+/// Parse an unsigned curated catalog JSON payload (useful for offline tests or verified blobs).
+pub fn AppController.load_curated_catalog_json(
+    mut ctrl: AppController,
+    payload: [u8],
+) -> u64 fails { AppError } {
+    let entries = pc_pluginmgr.parse_curated_catalog_json(payload) catch {
+        e => fail app_err(pc_pluginmgr.pluginmgr_error_message(e))
+    }
+    let count = entries.len()
+    ctrl.curated_catalog = entries
+    let _ = ctrl.log(.Info, "pluginmgr", "Loaded $count curated catalog plugin(s)", 0)
+    count
+}
+
+/// Collect installed external plugin summaries for catalog reconciliation & updates.
+pub fn AppController.installed_external_plugins(ctrl: AppController) -> Vec<pc_pluginmgr.InstalledPluginInfo> {
+    let out: Vec<pc_pluginmgr.InstalledPluginInfo> = []
+    for ws in ctrl.wasm.plugins() {
+        out.push(pc_pluginmgr.InstalledPluginInfo {
+            uuid: ws.uuid.clone(),
+            name: ws.name.clone(),
+            version: ws.version.clone(),
+            kind: .Wasm,
+            path_or_dir: ws.path.clone(),
+            user_managed: true,
+            repository: "",
+            asset_name: "",
+        })
+    }
+    for sd in ctrl.sdplugin.plugin_statuses() {
+        out.push(pc_pluginmgr.InstalledPluginInfo {
+            uuid: sd.uuid.clone(),
+            name: sd.name.clone(),
+            version: sd.version.clone(),
+            kind: .StreamDeck,
+            path_or_dir: sd.dir.clone(),
+            user_managed: true,
+            repository: "",
+            asset_name: "",
+        })
+    }
+    out
+}
+
+/// Reconcile the loaded curated catalog against currently installed external plugins.
+pub fn AppController.reconcile_curated_catalog(
+    ctrl: AppController,
+    latest_versions: Map<str, str>,
+) -> Vec<pc_pluginmgr.ReconciledEntry> {
+    let installed = ctrl.installed_external_plugins()
+    pc_pluginmgr.reconcile_catalog(
+        ctrl.curated_catalog.view_of(),
+        installed.view_of(),
+        latest_versions,
+        ctrl.app_version,
+    )
+}
+
+/// Run an offline GitHub Release app update check and cache the result on `ctrl.app_update`.
+pub fn AppController.check_app_update_offline(
+    mut ctrl: AppController,
+    release_json: str,
+    checksums_text: str,
+    os_name: str,
+    arch_name: str,
+) -> pc_pluginmgr.AppUpdateStatus {
+    let st = pc_pluginmgr.check_app_update_from_json(
+        ctrl.app_version,
+        release_json,
+        checksums_text,
+        os_name,
+        arch_name,
+    )
+    ctrl.app_update = .Some(st.clone())
+    st
+}
+
+// --- Platform, Hotkeys, Screen Lock, Single-Instance & Secrets ---
+
+/// Rebuild validated global hotkey bindings for all assigned slots in the active container.
+pub fn AppController.sync_hotkeys(mut ctrl: AppController) -> bool {
+    let bindings: Vec<pc_platform.HotkeyBinding> = []
+    let prof = pc_deck.active_profile(ctrl.deck)
+    let in_folder = pc_deck.is_in_folder(ctrl.deck)
+    let slots = if (in_folder) {
+        match pc_deck.current_folder_id(ctrl.deck) {
+            .Some(fid) => match prof.folders.lookup(fid) {
+                .Some(f) => f.slots.clone(),
+                .None => Map.new(),
+            },
+            .None => Map.new(),
+        }
+    } else {
+        prof.pages[pc_deck.active_page_index(ctrl.deck)].slots.clone()
+    }
+    slots.for_each { key, slot =>
+        if (slot.hotkey.trim().is_empty()) {
+            return
+        }
+        let coords_opt: Option<pc_deck.Coordinates> = try {
+            .Some(pc_deck.parse_slot_key(key)?)
+        } catch {
+            pc_deck.DeckError { .. } => .None,
+        }
+        if coords_opt is .Some(coords) {
+            bindings.push(pc_platform.HotkeyBinding {
+                row: coords.row.to_u32(),
+                col: coords.col.to_u32(),
+                hotkey: slot.hotkey.clone(),
+            })
+        }
+    }
+    ctrl.hotkeys.sync_bindings(bindings.view_of())
+}
+
+/// Apply synced global hotkey bindings to the native OS backend.
+pub fn AppController.apply_hotkeys_os(mut ctrl: AppController) -> i32 needs { pc_platform.HotkeySys } {
+    let should_suspend = ctrl.screen_locked && !ctrl.deck.config.allow_actions_while_locked
+    ctrl.hotkeys.set_suspended(should_suspend)
+    ctrl.hotkeys.apply_os()
+}
+
+/// Update screen-lock state and auto-suspend global hotkeys unless allowed while locked.
+pub fn AppController.set_screen_locked(mut ctrl: AppController, locked: bool) {
+    if (ctrl.screen_locked == locked) {
+        return
+    }
+    ctrl.screen_locked = locked
+    let suspend = locked && !ctrl.deck.config.allow_actions_while_locked
+    ctrl.hotkeys.set_suspended(suspend)
+    let msg = if (locked) { "OS session locked — actions gated" } else { "OS session unlocked — actions resumed" }
+    let _ = ctrl.log(.Info, "screenlock", msg, 0)
+    ctrl.snapshot_revision += 1u64
+}
+
+/// Store a credential via the controller's `KeyringStore` (in-memory in tests).
+pub fn AppController.set_secret(
+    mut ctrl: AppController,
+    key: str,
+    value: str,
+) needs { pc_secrets.SecretsSys } fails { AppError } {
+    ctrl.secrets.set(key, value) catch {
+        e => fail app_err("store secret '$key': $e")
+    }
+}
+
+/// Retrieve a credential via the controller's `KeyringStore`.
+pub fn AppController.get_secret(
+    mut ctrl: AppController,
+    key: str,
+) -> str needs { pc_secrets.SecretsSys } fails { AppError } {
+    ctrl.secrets.get(key) catch {
+        e => fail app_err("read secret '$key': $e")
+    }
+}
+
+/// Delete a credential via the controller's `KeyringStore`.
+pub fn AppController.delete_secret(
+    mut ctrl: AppController,
+    key: str,
+) needs { pc_secrets.SecretsSys } fails { AppError } {
+    ctrl.secrets.delete(key) catch {
+        e => fail app_err("delete secret '$key': $e")
+    }
+}
+
+/// Acquire the OS single-instance lock.
+pub fn single_instance_try_lock(name_or_path: str) -> bool needs { pc_platform.SingleInstanceSys } {
+    pc_platform.try_acquire_os_lock(name_or_path)
+}
+
+/// Release the OS single-instance lock.
+pub fn single_instance_unlock() needs { pc_platform.SingleInstanceSys } {
+    pc_platform.release_os_lock()
+}
+
+// --- Action Execution Pipeline (Pure/Offline & Live) ---
+
+priv fn apply_builtin_outputs(mut ctrl: AppController, out: pc_builtin.BuiltinOutputs) {
+    for vu in out.visuals {
+        ctrl.apply_visual_patch(vu.context, vu.patch)
+    }
+    for (src, msg) in out.logs {
+        let _ = ctrl.log(.Info, src, msg, 0)
+    }
+    for (pid, settings) in out.global_settings_updates {
+        ctrl.apply_plugin_global_settings(pid, settings)
+    }
+    if (out.config_dirty) {
+        ctrl.dirty = true
+    }
+    if (out.deck_changed || !out.visuals.is_empty()) {
+        ctrl.snapshot_revision += 1u64
+        let _ = ctrl.sync_hotkeys()
+        ctrl.refresh_webdeck_snapshot()
+    }
+}
+
+priv fn check_not_screen_locked(ctrl: AppController) fails { AppError } {
+    if (ctrl.screen_locked && !ctrl.deck.config.allow_actions_while_locked) {
+        fail app_err("action blocked while OS screen is locked")
+    }
+}
+
+priv fn dispatch_pure_event(
+    mut ctrl: AppController,
+    ev: pc_plugin.ActionEvent,
+) fails { AppError } {
+    let route = pc_plugin.resolve_dispatch(ctrl.registry, ev) catch {
+        pc_plugin.PluginError { message } => fail app_err(message)
+    }
+    match route.provider_kind {
+        .Builtin => {
+            let out = pc_builtin.new_outputs()
+            if (route.plugin_uuid == pc_builtin.CORE_PLUGIN_UUID) {
+                pc_builtin.core_dispatch_pure(mut ctrl.builtins.core, mut ctrl.deck, ev, mut out, 0) catch {
+                    pc_builtin.BuiltinError { message } => {
+                        apply_builtin_outputs(mut ctrl, out)
+                        fail app_err(message)
+                    }
+                }
+                apply_builtin_outputs(mut ctrl, out)
+                return
+            }
+            if (route.plugin_uuid == pc_builtin.OBS_PLUGIN_UUID) {
+                if (ev.event_type == .KeyDown || ev.event_type == .DialPress || ev.event_type == .DialRotate) {
+                    let _ = pc_builtin.obs_plan_action_requests(ctrl.builtins.obs.state, ev) catch {
+                        pc_builtin.BuiltinError { message } => fail app_err(message)
+                    }
+                    let obs_conn = ctrl.builtins.obs.status.state == .Connected
+                    let patch = pc_builtin.obs_build_visual_patch(ctrl.builtins.obs.state, obs_conn, ev.action_uuid, ev.settings, "ok")
+                    ctrl.apply_visual_patch(ev.context, patch)
+                }
+                return
+            }
+            if (route.plugin_uuid == pc_builtin.APPS_PLUGIN_UUID) {
+                if (ev.event_type == .KeyDown) {
+                    let sub = pc_builtin.apps_initial_subtitle(ev)
+                    let p = pc_plugin.empty_visual_patch()
+                    if (!sub.is_empty()) {
+                        p.subtitle = .Some(sub)
+                    }
+                    p.flash = "ok"
+                    ctrl.apply_visual_patch(ev.context, p)
+                }
+                return
+            }
+            if (route.plugin_uuid == pc_builtin.SOUNDBOARD_PLUGIN_UUID) {
+                let _ = pc_builtin.soundboard_dispatch_control(mut ctrl.builtins.soundboard, ev, mut out)
+                apply_builtin_outputs(mut ctrl, out)
+                return
+            }
+        },
+        .StreamDeck => {
+            let outs = ctrl.sdplugin.dispatch_event(ev) catch {
+                e => fail app_err(pc_sdplugin.sdplugin_error_message(e))
+            }
+            for o in outs {
+                if o is .UpdateVisual { context, patch } {
+                    ctrl.apply_visual_patch(context, patch)
+                }
+            }
+        },
+        .Wasm => {
+            let _ = ctrl.log(.Debug, "wasm", "pure trigger queued for ${ev.action_uuid}", 0)
+        },
+    }
+}
+
+/// Offline-safe keypad press (`keyDown`) suitable for deterministic unit tests and UI previews.
+pub fn AppController.trigger_slot_pure(mut ctrl: AppController, coords: pc_deck.Coordinates) fails { AppError } {
+    check_not_screen_locked(ctrl)?
+    let slot_opt = pc_deck.get_active_slot(ctrl.deck, coords)
+    if (pc_deck.is_in_folder(ctrl.deck) && coords.row == 0 && coords.col == 0 && slot_opt.is_none()) {
+        let _ = ctrl.close_folder()
+        return
+    }
+    let .Some(slot) = slot_opt else {
+        return
+    }
+    let ev = pc_plugin.new_key_event(.KeyDown, slot.context, slot.action_uuid, coords, slot.settings)
+    dispatch_pure_event(mut ctrl, ev)?
+}
+
+/// Offline-safe keypad release (`keyUp`).
+pub fn AppController.release_slot_pure(mut ctrl: AppController, coords: pc_deck.Coordinates) fails { AppError } {
+    let .Some(slot) = pc_deck.get_active_slot(ctrl.deck, coords) else {
+        return
+    }
+    let ev = pc_plugin.new_key_event(.KeyUp, slot.context, slot.action_uuid, coords, slot.settings)
+    dispatch_pure_event(mut ctrl, ev)?
+}
+
+/// Offline-safe rotary encoder dial rotation (`dialRotate`).
+pub fn AppController.rotate_dial_pure(mut ctrl: AppController, index: i64, ticks: i64) fails { AppError } {
+    check_not_screen_locked(ctrl)?
+    let clamped = pc_webdeck.clamp_dial_ticks(ticks)
+    if (clamped == 0) {
+        return
+    }
+    let .Some(slot) = pc_deck.get_active_dial(ctrl.deck, index) else {
+        return
+    }
+    let ev = pc_plugin.new_dial_event(.DialRotate, slot.context, slot.action_uuid, index, clamped, slot.settings)
+    dispatch_pure_event(mut ctrl, ev)?
+}
+
+/// Offline-safe rotary encoder dial push (`dialPress`).
+pub fn AppController.push_dial_pure(mut ctrl: AppController, index: i64) fails { AppError } {
+    check_not_screen_locked(ctrl)?
+    let .Some(slot) = pc_deck.get_active_dial(ctrl.deck, index) else {
+        return
+    }
+    let ev = pc_plugin.new_dial_event(.DialPress, slot.context, slot.action_uuid, index, 0, slot.settings)
+    dispatch_pure_event(mut ctrl, ev)?
+}
+
+/// Full live action event dispatcher routing built-ins, WASM, and `.sdPlugin`.
+pub fn AppController.dispatch_live_event(
+    mut ctrl: AppController,
+    ev: pc_plugin.ActionEvent,
+) needs {
+    pc_tls.TlsSys,
+    pc_audio.AudioCodecSys,
+    pc_platform.PlatformDriverSys,
+    pc_wasm.WasmSys,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Clock,
+    std.sys.Process,
+} fails { AppError } {
+    let route = pc_plugin.resolve_dispatch(ctrl.registry, ev) catch {
+        pc_plugin.PluginError { message } => fail app_err(message)
+    }
+    match route.provider_kind {
+        .Builtin => {
+            let out = pc_builtin.new_outputs()
+            let handled = pc_builtin.dispatch_builtin_event(mut ctrl.builtins, mut ctrl.deck, ev, mut out, 0) catch {
+                pc_builtin.BuiltinError { message } => {
+                    apply_builtin_outputs(mut ctrl, out)
+                    fail app_err(message)
+                }
+            }
+            apply_builtin_outputs(mut ctrl, out)
+            if (!handled) {
+                fail app_err("unhandled built-in action '${ev.action_uuid}'")
+            }
+            if (route.plugin_uuid == pc_builtin.OBS_PLUGIN_UUID) {
+                ctrl.obs_refresh_all_slot_visuals()
+            }
+        },
+        .Wasm => {
+            let eff_hosts = match ctrl.wasm.instances.get_view(route.plugin_uuid) {
+                .Some(inst) => ctrl.wasm.effective_allowed_hosts(route.plugin_uuid, inst.allowed_hosts.view_of()),
+                .None => [],
+            }
+            let res = ctrl.wasm.dispatch_with_http(ev) { req =>
+                pc_wasm.execute_live_http(eff_hosts.view_of(), req)
+            }
+            if res is .Err(msg) {
+                fail app_err(msg)
+            }
+            let _ = ctrl.wasm_drain_outputs()
+        },
+        .StreamDeck => {
+            let outs = ctrl.sdplugin.dispatch_event(ev) catch {
+                e => fail app_err(pc_sdplugin.sdplugin_error_message(e))
+            }
+            for o in outs {
+                if o is .UpdateVisual { context, patch } {
+                    ctrl.apply_visual_patch(context, patch)
+                }
+            }
+        },
+    }
+}
+
+/// Live keypad press (`keyDown`).
+pub fn AppController.trigger_slot(
+    mut ctrl: AppController,
+    coords: pc_deck.Coordinates,
+) needs {
+    pc_tls.TlsSys,
+    pc_audio.AudioCodecSys,
+    pc_platform.PlatformDriverSys,
+    pc_wasm.WasmSys,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Clock,
+    std.sys.Process,
+} fails { AppError } {
+    check_not_screen_locked(ctrl)?
+    let slot_opt = pc_deck.get_active_slot(ctrl.deck, coords)
+    if (pc_deck.is_in_folder(ctrl.deck) && coords.row == 0 && coords.col == 0 && slot_opt.is_none()) {
+        let _ = ctrl.close_folder()
+        return
+    }
+    let .Some(slot) = slot_opt else {
+        return
+    }
+    let ev = pc_plugin.new_key_event(.KeyDown, slot.context, slot.action_uuid, coords, slot.settings)
+    ctrl.dispatch_live_event(ev)?
+}
+
+/// Live keypad release (`keyUp`).
+pub fn AppController.release_slot(
+    mut ctrl: AppController,
+    coords: pc_deck.Coordinates,
+) needs {
+    pc_tls.TlsSys,
+    pc_audio.AudioCodecSys,
+    pc_platform.PlatformDriverSys,
+    pc_wasm.WasmSys,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Clock,
+    std.sys.Process,
+} fails { AppError } {
+    let .Some(slot) = pc_deck.get_active_slot(ctrl.deck, coords) else {
+        return
+    }
+    let ev = pc_plugin.new_key_event(.KeyUp, slot.context, slot.action_uuid, coords, slot.settings)
+    ctrl.dispatch_live_event(ev)?
+}
+
+/// Live rotary encoder dial rotation (`dialRotate`).
+pub fn AppController.rotate_dial(
+    mut ctrl: AppController,
+    index: i64,
+    ticks: i64,
+) needs {
+    pc_tls.TlsSys,
+    pc_audio.AudioCodecSys,
+    pc_platform.PlatformDriverSys,
+    pc_wasm.WasmSys,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Clock,
+    std.sys.Process,
+} fails { AppError } {
+    check_not_screen_locked(ctrl)?
+    let clamped = pc_webdeck.clamp_dial_ticks(ticks)
+    if (clamped == 0) {
+        return
+    }
+    let .Some(slot) = pc_deck.get_active_dial(ctrl.deck, index) else {
+        return
+    }
+    let ev = pc_plugin.new_dial_event(.DialRotate, slot.context, slot.action_uuid, index, clamped, slot.settings)
+    ctrl.dispatch_live_event(ev)?
+}
+
+/// Live rotary encoder dial push (`dialPress`).
+pub fn AppController.push_dial(
+    mut ctrl: AppController,
+    index: i64,
+) needs {
+    pc_tls.TlsSys,
+    pc_audio.AudioCodecSys,
+    pc_platform.PlatformDriverSys,
+    pc_wasm.WasmSys,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Clock,
+    std.sys.Process,
+} fails { AppError } {
+    check_not_screen_locked(ctrl)?
+    let .Some(slot) = pc_deck.get_active_dial(ctrl.deck, index) else {
+        return
+    }
+    let ev = pc_plugin.new_dial_event(.DialPress, slot.context, slot.action_uuid, index, 0, slot.settings)
+    ctrl.dispatch_live_event(ev)?
+}
+
+/// Route a WebDeck `ClientCommand` against a paired device's independent viewport
+/// (updating its persisted viewport without snapping back to the desktop host view).
+pub fn AppController.webdeck_dispatch_client_command_pure(
+    mut ctrl: AppController,
+    device_id: str,
+    cmd: pc_webdeck.ClientCommand,
+) fails { AppError } {
+    let vp = ctrl.webdeck.restore_viewport_for_device(device_id, ctrl.deck.viewport.profile_id)
+    if (cmd.r#type == "switchProfile") {
+        if (!cmd.profile_id.trim().is_empty()) {
+            vp.profile_id = cmd.profile_id.trim()
+            vp.page_index = 0
+            vp.folder_stack = []
+            vp.follow_host = false
+            let _ = ctrl.webdeck.save_device_viewport(device_id, vp)
+        }
+        return
+    }
+    if (cmd.r#type == "setFollowHost") {
+        if (cmd.follow_host) {
+            vp.follow_host = true
+            vp.page_index = 0
+            vp.folder_stack = []
+        } else {
+            if (vp.follow_host || vp.profile_id.trim().is_empty() || pc_deck.find_profile_index(ctrl.deck.config, vp.profile_id).is_none()) {
+                let next_stack: Vec<str> = []
+                for fr in ctrl.deck.viewport.folder_stack {
+                    next_stack.push(fr.folder_id.clone())
+                }
+                vp.profile_id = ctrl.deck.viewport.profile_id.clone()
+                vp.page_index = ctrl.deck.viewport.page_index
+                vp.folder_stack = next_stack
+            }
+            vp.follow_host = false
+        }
+        let _ = ctrl.webdeck.save_device_viewport(device_id, vp)
+        return
+    }
+    if (cmd.r#type == "nextPage" || cmd.r#type == "prevPage") {
+        let prof_idx = match pc_deck.find_profile_index(ctrl.deck.config, vp.profile_id) {
+            .Some(i) => i,
+            .None => pc_deck.active_profile_index(ctrl.deck),
+        }
+        let count = ctrl.deck.config.profiles[prof_idx].pages.len().to_i64()
+        if (count > 0) {
+            if (cmd.r#type == "nextPage") {
+                vp.page_index = (vp.page_index + 1) % count
+            } else {
+                vp.page_index = if (vp.page_index <= 0) { count - 1 } else { vp.page_index - 1 }
+            }
+            vp.folder_stack = []
+            vp.follow_host = false
+            let _ = ctrl.webdeck.save_device_viewport(device_id, vp)
+        }
+        return
+    }
+    if (cmd.r#type == "closeFolder") {
+        if (!vp.folder_stack.is_empty()) {
+            let popped = vp.folder_stack.pop() catch {
+                NotFound { .. } => return,
+            }
+            let _ = popped
+            let _ = ctrl.webdeck.save_device_viewport(device_id, vp)
+        }
+        return
+    }
+    if (cmd.r#type == "keyDown") {
+        let saved_vp = clone_viewport(ctrl.deck.viewport)
+        if (!vp.follow_host) {
+            let frames: Vec<pc_deck.FolderFrame> = []
+            for fid in vp.folder_stack {
+                frames.push(pc_deck.FolderFrame { folder_id: fid.clone(), folder_name: fid.clone() })
+            }
+            ctrl.deck.viewport = pc_deck.ViewportState {
+                profile_id: vp.profile_id.clone(),
+                page_index: vp.page_index,
+                folder_stack: frames,
+            }
+        }
+        let res: Result<(), AppError> = try {
+            ctrl.trigger_slot_pure(pc_deck.Coordinates { row: cmd.row, col: cmd.col })?
+            .Ok(())
+        } catch {
+            e => .Err(e)
+        }
+        if (!vp.follow_host) {
+            let next_stack: Vec<str> = []
+            for fr in ctrl.deck.viewport.folder_stack {
+                next_stack.push(fr.folder_id.clone())
+            }
+            vp.profile_id = ctrl.deck.viewport.profile_id.clone()
+            vp.page_index = ctrl.deck.viewport.page_index
+            vp.folder_stack = next_stack
+            let _ = ctrl.webdeck.save_device_viewport(device_id, vp)
+            ctrl.deck.viewport = saved_vp
+        }
+        res?
+        return
+    }
+    if (cmd.r#type == "keyUp") {
+        ctrl.release_slot_pure(pc_deck.Coordinates { row: cmd.row, col: cmd.col })?
+        return
+    }
+    if (cmd.r#type == "dialRotate") {
+        ctrl.rotate_dial_pure(cmd.dial, cmd.ticks)?
+        return
+    }
+    if (cmd.r#type == "dialPress") {
+        ctrl.push_dial_pure(cmd.dial)?
+    }
+}
+
+/// Pure/offline UI loop poll: checks WASM `take_actions_changed()` -> `sync_external_plugins()`
+/// and drains queued WASM visuals, slot settings, nav commands, and logs.
+pub fn AppController.tick_pure(mut ctrl: AppController) -> bool {
+    let changed = false
+    if (ctrl.wasm.take_actions_changed()) {
+        ctrl.sync_external_plugins()
+        changed = true
+    }
+    if (ctrl.wasm_drain_outputs()) {
+        changed = true
+    }
+    changed
+}
+
+/// Execute an authenticated WebDeck client command live against `ctrl`
+/// while preserving independent per-device viewport state.
+pub fn AppController.webdeck_dispatch_client_command_live(
+    mut ctrl: AppController,
+    device_id: str,
+    cmd: pc_webdeck.ClientCommand,
+) needs {
+    pc_tls.TlsSys,
+    pc_audio.AudioCodecSys,
+    pc_platform.PlatformDriverSys,
+    pc_wasm.WasmSys,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Clock,
+    std.sys.Process,
+} fails { AppError } {
+    let vp = ctrl.webdeck.restore_viewport_for_device(device_id, ctrl.deck.viewport.profile_id)
+    if (cmd.r#type == "switchProfile" || cmd.r#type == "setFollowHost" || cmd.r#type == "nextPage" || cmd.r#type == "prevPage" || cmd.r#type == "closeFolder") {
+        ctrl.webdeck_dispatch_client_command_pure(device_id, cmd)?
+        return
+    }
+    if (cmd.r#type == "keyDown") {
+        let saved_vp = clone_viewport(ctrl.deck.viewport)
+        if (!vp.follow_host) {
+            let frames: Vec<pc_deck.FolderFrame> = []
+            for fid in vp.folder_stack {
+                frames.push(pc_deck.FolderFrame { folder_id: fid.clone(), folder_name: fid.clone() })
+            }
+            ctrl.deck.viewport = pc_deck.ViewportState {
+                profile_id: vp.profile_id.clone(),
+                page_index: vp.page_index,
+                folder_stack: frames,
+            }
+        }
+        let res: Result<(), AppError> = try {
+            ctrl.trigger_slot(pc_deck.Coordinates { row: cmd.row, col: cmd.col })?
+            .Ok(())
+        } catch {
+            e => .Err(e),
+        }
+        if (!vp.follow_host) {
+            let next_stack: Vec<str> = []
+            for fr in ctrl.deck.viewport.folder_stack {
+                next_stack.push(fr.folder_id.clone())
+            }
+            vp.profile_id = ctrl.deck.viewport.profile_id.clone()
+            vp.page_index = ctrl.deck.viewport.page_index
+            vp.folder_stack = next_stack
+            let _ = ctrl.webdeck.save_device_viewport(device_id, vp)
+            ctrl.deck.viewport = saved_vp
+        }
+        res?
+        return
+    }
+    if (cmd.r#type == "keyUp") {
+        ctrl.release_slot(pc_deck.Coordinates { row: cmd.row, col: cmd.col })?
+        return
+    }
+    if (cmd.r#type == "dialRotate") {
+        ctrl.rotate_dial(cmd.dial, cmd.ticks)?
+        return
+    }
+    if (cmd.r#type == "dialPress") {
+        ctrl.push_dial(cmd.dial)?
+    }
+}
+
+/// Live UI loop poll: polls OS screen-lock events, global hotkeys, non-blocking WebDeck
+/// HTTP/WebSocket traffic, due WASM timers, catalog refresh, and queued WASM outputs.
+pub fn AppController.tick(mut ctrl: AppController) -> bool needs {
+    pc_platform.HotkeySys,
+    pc_platform.ScreenLockSys,
+    pc_tls.TlsSys,
+    pc_audio.AudioCodecSys,
+    pc_platform.PlatformDriverSys,
+    pc_wasm.WasmSys,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Clock,
+    std.sys.Process,
+    std.sys.Random,
+} {
+    let changed = false
+    let now_ms = std.sys.Clock.now() / 1_000_000u64
+    match pc_platform.poll_screen_lock_event() {
+        .Locked => {
+            ctrl.set_screen_locked(true)
+            changed = true
+        },
+        .Unlocked => {
+            ctrl.set_screen_locked(false)
+            changed = true
+        },
+        .None => (),
+    }
+    let hk_id = pc_platform.HotkeySys.poll()
+    if (hk_id > 0) {
+        if ctrl.hotkeys.lookup_by_id(hk_id) is .Some((row, col)) {
+            let _ = ctrl.trigger_slot(pc_deck.Coordinates { row: row.to_i64(), col: col.to_i64() }) catch {
+                AppError { message } => {
+                    let _ = ctrl.log(.Warn, "hotkey", message, 0)
+                }
+            }
+            changed = true
+        }
+    }
+    if (ctrl.poll_webdeck_live(now_ms)) {
+        changed = true
+    }
+    if (ctrl.poll_wasm_timers(now_ms)) {
+        changed = true
+    }
+    if (ctrl.tick_pure()) {
+        changed = true
+    }
+    changed
+}

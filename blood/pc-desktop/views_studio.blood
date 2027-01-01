@@ -1,0 +1,633 @@
+namespace pc_desktop
+
+// Primary Studio chrome, 3-column Virtual Deck view (Catalog | Deck Grid + Dials | Inspector),
+// distraction-free Pop-Out Pad mode, and bottom status bar.
+
+pub fn draw_header_and_nav(s: DesktopState, mut v: ui.View<DesktopMsg>) {
+    let hdr_st = v.style(ui.Style {
+        bg: .Some(pc_kit.header_surface())
+        border_w: 0.0
+        pad: ui.Insets.xy(14.0, 9.0)
+    })
+    let nav_st = v.style(ui.Style {
+        bg: .Some(pc_kit.panel_bg())
+        pad: ui.Insets.xy(14.0, 4.0)
+    })
+    let logo_txt = v.style(ui.Style {
+        font: ui.Font.sized(16.0, ui.FACE_BOLD)
+        color: .Some(pc_kit.fg())
+    })
+    let lbl_muted = pc_kit.st_muted(mut v)
+
+    v.col("top_chrome", ui.Box.col(0.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+        // Top Header Bar
+        v.row("hdr", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center).with_style(hdr_st)) { mut v =>
+            // Brand wordmark + version badge
+            v.row("brand", ui.Box.row(6.0).with_w(.Hug).with_h(.Hug).with_align(.Center)) { mut v =>
+                let mark_st = v.style(ui.Style {
+                    bg: .Some(pc_kit.primary_tint())
+                    border_w: 1.0
+                    border: .Some(pc_kit.primary())
+                    radius: 6.0
+                })
+                v.row("mk", ui.Box.row(0.0).with_w(.Fixed { pt: 24.0 }).with_h(.Fixed { pt: 24.0 }).with_align(.Center).with_justify(.Center).with_style(mark_st)) { mut v =>
+                    pc_kit.draw_icon(mut v, "li", .Grid, 13.0, pc_kit.primary())
+                }
+                v.text("nm", "PoundControl", logo_txt)
+                pc_kit.badge(mut v, "ver", s.version_str, pc_kit.primary_tint(), pc_kit.primary(), .Some(pc_kit.deep_sky()), true)
+            }
+
+            v.spacer("sp1", .Fixed { pt: 6.0 }, .Fixed { pt: 1.0 })
+
+            // Profile selector + Add Profile + Grid Size
+            v.text("pl", "Profile:", lbl_muted)
+            pc_kit.dropdown(
+                mut v,
+                "prof_dd",
+                s.profiles.view_of(),
+                s.selected_profile_idx,
+                s.open_dropdown is .Profile,
+                148.0,
+                .ToggleDropdown { dd: .Profile },
+                |idx: u64| -> DesktopMsg { .PickProfile { index: idx } },
+            )
+            pc_kit.btn(mut v, "prof_add", "", .Icon, .Some(.Plus), false, .OpenModal { modal: .NewProfile })
+            pc_kit.btn(mut v, "grid_btn", "Grid", .Secondary, .Some(.Grid), false, .OpenModal { modal: .GridSize })
+
+            v.space()
+
+            // Undo / Redo
+            pc_kit.btn(mut v, "undo_b", "", .Icon, .Some(.Undo), false, .Undo)
+            pc_kit.btn(mut v, "redo_b", "", .Icon, .Some(.Redo), false, .Redo)
+
+            // OBS Status Pill
+            let obs_dot = if (s.obs_connected) { pc_kit.success() } else { pc_kit.muted() }
+            let obs_bg = if (s.obs_connected) { pc_kit.success_bg() } else { pc_kit.subtle_bg() }
+            let obs_bd = if (s.obs_connected) { pc_kit.success_border() } else { pc_kit.border() }
+            let obs_lbl = if (s.obs_connected) { "OBS: ${s.obs_status_text}" } else { "OBS: Offline" }
+            v.row("obs_pill_wrap", ui.Box.row(0.0).with_w(.Hug).with_h(.Hug)) { mut v =>
+                v.on_click(.SetSettingsTab { tab: .Obs })
+                pc_kit.status_pill(mut v, "obs_pill", obs_dot, obs_lbl, obs_bg, pc_kit.fg(), .Some(obs_bd))
+            }
+
+            // Web Deck Status Pill
+            let wd_dot = if (s.webdeck_running) { pc_kit.success() } else { pc_kit.muted() }
+            let wd_bg = if (s.webdeck_running) { pc_kit.success_bg() } else { pc_kit.subtle_bg() }
+            let wd_bd = if (s.webdeck_running) { pc_kit.success_border() } else { pc_kit.border() }
+            let wd_lbl = if (s.webdeck_running) { "Web Deck: :${s.webdeck_port} (${s.webdeck_connected})" } else { "Web Deck: Off" }
+            v.row("wd_pill_wrap", ui.Box.row(0.0).with_w(.Hug).with_h(.Hug)) { mut v =>
+                v.on_click(.SetSettingsTab { tab: .WebDeck })
+                pc_kit.status_pill(mut v, "wd_pill", wd_dot, wd_lbl, wd_bg, pc_kit.fg(), .Some(wd_bd))
+            }
+
+            // Run Mode + Logs + Pop-Out Pad
+            pc_kit.checkbox(mut v, "run_chk", "Run Mode", s.run_mode, .ToggleRunMode)
+            pc_kit.btn(mut v, "logs_b", "", .Icon, .Some(.Logs), false, .OpenModal { modal: .Logs })
+            pc_kit.btn(mut v, "pop_b", "Pop-Out Pad", .Secondary, .Some(.Popout), s.popout_window_open || s.popout_mode, .TogglePopoutMode)
+        }
+
+        pc_kit.divider(mut v, "hdr_div")
+
+        // Secondary Nav Tabs Bar (Control | Plugins | Settings)
+        v.row("nav", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center).with_style(nav_st)) { mut v =>
+            pc_kit.nav_tab(mut v, "tab_ctrl", "Control", .Some(.Grid), s.active_tab is .Control, .SetPrimaryTab { tab: .Control })
+            pc_kit.nav_tab(mut v, "tab_plug", "Plugins", .Some(.Plugins), s.active_tab is .Plugins, .SetPrimaryTab { tab: .Plugins })
+            pc_kit.nav_tab(mut v, "tab_set", "Settings", .Some(.Settings), s.active_tab is .Settings, .SetPrimaryTab { tab: .Settings })
+            v.space()
+            if (s.update_available) {
+                pc_kit.btn(mut v, "upd_pill", "Update v${s.update_latest_version}", .Primary, .Some(.Download), false, .OpenModal { modal: .Update })
+            }
+            if (s.screen_locked) {
+                pc_kit.badge(mut v, "lk_bdg", "LOCKED", pc_kit.warning_bg(), pc_kit.warning(), .Some(pc_kit.warning_border()), true)
+            }
+            pc_kit.btn(mut v, "cur_b", "Curated Plugins", .Ghost, .Some(.Download), false, .OpenModal { modal: .CuratedPlugins })
+            pc_kit.btn(mut v, "save_b", "Save", .Ghost, .Some(.Save), false, .SaveConfig)
+        }
+
+        pc_kit.divider(mut v, "nav_div")
+    }
+}
+
+pub fn draw_status_bar(s: DesktopState, mut v: ui.View<DesktopMsg>) {
+    let bar_st = v.style(ui.Style {
+        bg: .Some(pc_kit.header_surface())
+        pad: ui.Insets.xy(14.0, 5.0)
+    })
+    let txt_st = pc_kit.st_caption(mut v)
+    let sel_desc = match (s.selection) {
+        .Keypad { row, col } => "Selected: (${row}, ${col})"
+        .Dial { index } => "Selected: Dial ${index + 1}"
+    }
+    let wd_desc = if (s.webdeck_running) { "Web Deck: :${s.webdeck_port} (${s.webdeck_connected})" } else { "Web Deck: Off" }
+    let line = "${s.status_message}  •  ${sel_desc}  •  Grid: ${s.grid_cols}x${s.grid_rows}  •  Plugins: ${s.plugins.len()}  •  ${wd_desc}"
+
+    v.col("sbar_wrap", ui.Box.col(0.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+        pc_kit.divider(mut v, "sbar_div")
+        v.row("sbar", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center).with_style(bar_st)) { mut v =>
+            v.text("st", line, txt_st)
+            v.space()
+            if (s.node_ready) {
+                v.text("nd", s.node_label, txt_st)
+            }
+        }
+    }
+}
+
+fn draw_action_catalog(s: DesktopState, mut v: ui.View<DesktopMsg>) {
+    let panel_st = v.style(ui.Style {
+        bg: .Some(pc_kit.panel_bg())
+        pad: ui.Insets.all(10.0)
+    })
+    let title_st = pc_kit.st_title(mut v)
+    let muted_st = pc_kit.st_muted(mut v)
+    let q = std.text.ascii_lower_str(s.catalog_query.trim())
+
+    v.col("cat_col", ui.Box.col(8.0).with_w(.Fixed { pt: 268.0 }).with_h(.Fill).with_style(panel_st)) { mut v =>
+        v.text("ct", "Action Catalog", title_st)
+        v.text("cs", "Click an action to assign to the selected slot", muted_st)
+        pc_kit.search_input(
+            mut v,
+            "cat_srch",
+            "Search plugins or actions...",
+            s.catalog_query,
+            .Fill,
+            { move text => .SetCatalogQuery { text } },
+            .Some(.ClearCatalogQuery),
+        )
+        pc_kit.divider(mut v, "cat_div")
+
+        v.scroll("cat_sc", ui.Box.col(5.0).with_w(.Fill).with_h(.Fill)) { mut v =>
+            for gi in 0..s.catalog_groups.len() {
+                let grp = s.catalog_groups[gi]
+                // Strictly hide `hidden: true` actions from the Studio catalog palette!
+                let visible_items: Vec<pc_kit.CatalogActionItem> = []
+                let matched_uuids: Vec<str> = []
+                for ai in 0..grp.actions.len() {
+                    let act = grp.actions[ai]
+                    if (act.hidden) { continue }
+                    let hit = q.is_empty()
+                        || std.text.ascii_lower_str(act.name).contains(q)
+                        || std.text.ascii_lower_str(act.tooltip).contains(q)
+                        || std.text.ascii_lower_str(grp.name).contains(q)
+                    if (hit) {
+                        let act_img = s.icon_textures.lookup(act.icon_uri) ?? ui.ImageId.none()
+                        visible_items.push(pc_kit.CatalogActionItem {
+                            id: act.uuid.clone()
+                            name: act.name.clone()
+                            subtitle: act.tooltip.clone()
+                            icon: act.icon
+                            image_id: act_img
+                        })
+                        matched_uuids.push(act.uuid.clone())
+                    }
+                }
+                if (!q.is_empty() && visible_items.is_empty()) {
+                    continue
+                }
+                let on_cfg: Option<DesktopMsg> = if (grp.has_settings) {
+                    .Some(.OpenPluginSettings { plugin_uuid: grp.plugin_uuid.clone() })
+                } else {
+                    .None
+                }
+                let grp_img = s.icon_textures.lookup(grp.icon_uri) ?? ui.ImageId.none()
+                pc_kit.catalog_group(
+                    mut v,
+                    "cg_${gi}",
+                    grp.name,
+                    .Some(grp.icon),
+                    grp_img,
+                    visible_items.len(),
+                    if (!q.is_empty()) { true } else { grp.expanded },
+                    visible_items.view_of(),
+                    .ToggleCatalogGroup { index: gi },
+                    on_cfg,
+                    |idx: u64| -> DesktopMsg {
+                        if (idx < matched_uuids.len()) {
+                            .PickCatalogAction { action_uuid: matched_uuids[idx].clone() }
+                        } else {
+                            .Noop
+                        }
+                    },
+                )
+            }
+        }
+    }
+}
+
+fn draw_deck_grid_and_dials(s: DesktopState, mut v: ui.View<DesktopMsg>, tile_sz: f32, show_coords: bool) {
+    let cols = std.num.max<i64>(1, s.grid_cols)
+    let rows = std.num.max<i64>(1, s.grid_rows)
+
+    v.col("deck_inner", ui.Box.col(8.0).with_w(.Hug).with_h(.Hug).with_align(.Center)) { mut v =>
+        // Keypad rows
+        for r in 0..rows {
+            v.row("dr_${r}", ui.Box.row(8.0).with_w(.Hug).with_h(.Hug).with_align(.Center)) { mut v =>
+                for c in 0..cols {
+                    let is_sel = match (s.selection) {
+                        .Keypad { row, col } => row == r && col == c
+                        .Dial { .. } => false
+                    }
+                    let slot_key = "${r},${c}"
+                    let is_pressed = s.pressed_slot_key == slot_key
+                    let props = match (slot_index_for(s.slots.view_of(), r, c)) {
+                        .Some(idx) => {
+                            let sl = s.slots[idx]
+                            let cap = if (!show_coords || sl.full_bleed_art) {
+                                ""
+                            } else if (!sl.hotkey.is_empty()) {
+                                "(${r}, ${c}) • ${pc_kit.compact_hotkey(sl.hotkey)}"
+                            } else {
+                                "(${r}, ${c})"
+                            }
+                            let sl_img = s.icon_textures.lookup(sl.icon_uri) ?? ui.ImageId.none()
+                            pc_kit.DeckKeyProps {
+                                title: sl.title.clone()
+                                subtitle: sl.subtitle.clone()
+                                caption: cap
+                                badge_text: sl.badge_text.clone()
+                                accent_hex: sl.accent_hex.clone()
+                                bg_hex: sl.bg_hex.clone()
+                                icon: sl.icon
+                                image_id: sl_img
+                                full_bleed_art: sl.full_bleed_art
+                                assigned: sl.assigned
+                                active: sl.active
+                                selected: is_sel && !s.popout_mode
+                                pressed: is_pressed
+                                state_dot_color: if (sl.active) { .Some(pc_kit.success()) } else { .None }
+                                size_pt: tile_sz
+                            }
+                        }
+                        .None => pc_kit.DeckKeyProps {
+                            title: ""
+                            subtitle: ""
+                            caption: if (show_coords) { "(${r}, ${c})" } else { "" }
+                            assigned: false
+                            selected: is_sel && !s.popout_mode
+                            pressed: is_pressed
+                            size_pt: tile_sz
+                        }
+                    }
+                    pc_kit.deck_key_tile(
+                        mut v,
+                        "k_${r}_${c}",
+                        props,
+                        .SelectSlot { row: r, col: c },
+                    )
+                }
+            }
+        }
+
+        // Virtual Rotary Dials Strip
+        if (!s.dials.is_empty()) {
+            v.col("dials_sec", ui.Box.col(6.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+                let dl_lbl = pc_kit.st_label(mut v)
+                v.text("dl_hd", "Virtual Dials (Encoders)", dl_lbl)
+                let dial_w = std.num.max<f32>(122.0, (cols.to_f32() * tile_sz + (cols - 1).to_f32() * 8.0 - (s.dials.len() - 1u64).to_f32() * 8.0) / s.dials.len().to_f32())
+                v.row("dial_row", ui.Box.row(8.0).with_w(.Hug).with_h(.Hug).with_align(.Center)) { mut v =>
+                    for di in 0..s.dials.len() {
+                        let dl = s.dials[di]
+                        let is_sel = match (s.selection) {
+                            .Dial { index } => index == dl.index
+                            .Keypad { .. } => false
+                        }
+                        let dprops = pc_kit.DialTileProps {
+                            title: dl.title.clone()
+                            feedback_label: dl.feedback_label.clone()
+                            feedback_sublabel: dl.feedback_sublabel.clone()
+                            push_label: dl.push_label.clone()
+                            value_norm: dl.value_norm
+                            accent_hex: dl.accent_hex.clone()
+                            selected: is_sel && !s.popout_mode
+                            width_pt: std.num.min<f32>(dial_w, 178.0)
+                        }
+                        pc_kit.dial_tile(
+                            mut v,
+                            "d_${dl.index}",
+                            dprops,
+                            .SelectDial { index: dl.index },
+                            .DialRotate { index: dl.index, ticks: -1 },
+                            .DialPush { index: dl.index },
+                            .DialRotate { index: dl.index, ticks: 1 },
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn draw_deck_stage(s: DesktopState, mut v: ui.View<DesktopMsg>) {
+    let stage_st = v.style(ui.Style {
+        bg: .Some(pc_kit.bg())
+        pad: ui.Insets.all(14.0)
+    })
+    let tray_st = v.style(ui.Style {
+        bg: .Some(pc_kit.header_surface())
+        border_w: 1.0
+        border: .Some(pc_kit.border())
+        radius: 14.0
+        pad: ui.Insets.all(14.0)
+    })
+    let heading_st = pc_kit.st_section_title(mut v)
+    let mode_st = pc_kit.st_muted(mut v)
+    let tile_sz: f32 = if (s.grid_cols >= 6 || s.grid_rows >= 4) { 94.0 } else { 112.0 }
+
+    v.col("stage_col", ui.Box.col(10.0).with_w(.Fill).with_h(.Fill).with_align(.Center).with_justify(.Center).with_style(stage_st)) { mut v =>
+        v.col("tray", ui.Box.col(10.0).with_w(.Hug).with_h(.Hug).with_style(tray_st)) { mut v =>
+            // Stage header: Virtual Deck (5x3) + Edit/Run hint
+            v.row("stg_hdr", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                v.text("vh", "Virtual Deck (${s.grid_cols}x${s.grid_rows})", heading_st)
+                v.space()
+                v.text(
+                    "mh",
+                    if (s.run_mode) { "Run Mode: click triggers action" } else { "Edit Mode: click any slot to inspect" },
+                    mode_st,
+                )
+            }
+
+            // Folder breadcrumb & Page tabs row
+            v.row("pg_row", ui.Box.row(6.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                if (s.in_folder) {
+                    pc_kit.btn(mut v, "fld_back", "Back", .Secondary, .Some(.Back), false, .BackFolder)
+                    let bc = std.text.join(s.folder_path, " / ")
+                    pc_kit.badge(mut v, "fld_bc", bc, pc_kit.purple_bg(), pc_kit.purple(), .Some(pc_kit.purple_border()), true)
+                }
+                pc_kit.btn(mut v, "pg_prev", "", .Icon, .Some(.ChevronLeft), false, .PrevPage)
+                for pi in 0..s.page_names.len() {
+                    pc_kit.sub_tab(
+                        mut v,
+                        "pt_${pi}",
+                        s.page_names[pi],
+                        pi == s.active_page_idx,
+                        .Normal,
+                        .SelectPage { index: pi },
+                    )
+                }
+                pc_kit.btn(mut v, "pg_next", "", .Icon, .Some(.ChevronRight), false, .NextPage)
+                pc_kit.btn(mut v, "pg_add", "", .Icon, .Some(.Plus), false, .AddPage)
+                v.space()
+                pc_kit.badge(mut v, "pg_ind", "Page ${s.active_page_idx + 1u64} / ${std.num.max<u64>(1u64, s.page_names.len())}", pc_kit.subtle_bg(), pc_kit.fg_secondary(), .Some(pc_kit.border()), true)
+            }
+
+            draw_deck_grid_and_dials(s, mut v, tile_sz, true)
+        }
+    }
+}
+
+fn draw_inspector(s: DesktopState, mut v: ui.View<DesktopMsg>) {
+    let panel_st = v.style(ui.Style {
+        bg: .Some(pc_kit.panel_bg())
+        pad: ui.Insets.all(12.0)
+    })
+    let title_st = pc_kit.st_title(mut v)
+    let big_st = pc_kit.st_section_title(mut v)
+    let muted_st = pc_kit.st_muted(mut v)
+    let lbl_st = pc_kit.st_label(mut v)
+
+    let (slot_hdr, is_assigned, action_name, action_meta, action_desc, is_sd, is_multi, is_folder): (str, bool, str, str, str, bool, bool, bool) = match (s.selection) {
+        .Keypad { row, col } => match (slot_index_for(s.slots.view_of(), row, col)) {
+            .Some(idx) => {
+                let sl = s.slots[idx]
+                (
+                    "Slot: Row ${row}, Col ${col} (Keypad)",
+                    sl.assigned,
+                    if (sl.assigned) { sl.action_name.clone() } else { "Empty Slot" },
+                    if (sl.assigned) { "${sl.plugin_name} • ${sl.action_uuid}" } else { "Pick an action from the left catalog" },
+                    sl.action_desc.clone(),
+                    sl.is_sdplugin,
+                    sl.is_multi_action,
+                    sl.is_folder,
+                )
+            }
+            .None => ("Slot: Row ${row}, Col ${col} (Keypad)", false, "Empty Slot", "Unassigned", "", false, false, false)
+        }
+        .Dial { index } => {
+            if (index.to_u64() < s.dials.len()) {
+                let dl = s.dials[index.to_u64()]
+                (
+                    "Dial ${index + 1} (Encoder)",
+                    true,
+                    dl.title.clone(),
+                    "${dl.plugin_name} • Encoder",
+                    "Rotate adjusts cubic volume curve; push triggers mute/reset.",
+                    false,
+                    false,
+                    false,
+                )
+            } else {
+                ("Dial ${index + 1} (Encoder)", false, "Empty Dial", "Unassigned", "", false, false, false)
+            }
+        }
+    }
+
+    v.col("insp_col", ui.Box.col(8.0).with_w(.Fixed { pt: 320.0 }).with_h(.Fill).with_style(panel_st)) { mut v =>
+        v.text("ih", "Action Inspector", title_st)
+        v.text("is", slot_hdr, muted_st)
+        pc_kit.divider(mut v, "i_div1")
+
+        v.scroll("insp_sc", ui.Box.col(10.0).with_w(.Fill).with_h(.Fill)) { mut v =>
+            v.col("act_meta", ui.Box.col(2.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+                v.text("an", action_name, big_st)
+                v.text("am", pc_kit.safe_truncate(action_meta, 44u64), muted_st)
+                if (!action_desc.is_empty()) {
+                    v.text("ad", action_desc, pc_kit.st_secondary(mut v))
+                }
+            }
+
+            if (is_assigned) {
+                // Quick specialist triggers
+                if (is_multi) {
+                    pc_kit.btn(mut v, "edit_seq", "Edit Multi-Action Sequence...", .Primary, .Some(.Edit), false, .OpenModal { modal: .MultiAction })
+                }
+                if (is_sd) {
+                    pc_kit.btn(mut v, "open_pi", "Open Property Inspector (WebView2)", .Primary, .Some(.ExternalLink), false, .OpenActionPI)
+                }
+                if (is_folder) {
+                    pc_kit.btn(mut v, "open_fld", "Open Folder Contents", .Secondary, .Some(.Folder), false, .TriggerSelected)
+                }
+
+                // General collapsible section (Title + visibleWhen-filtered schema fields)
+                pc_kit.section_label(mut v, "sec_gen", "GENERAL") { mut v =>
+                    pc_kit.btn(mut v, "tog_gen", "", .Ghost, .Some(if (s.inspector_general_open) { .ChevronUp } else { .ChevronDown }), false, .ToggleInspectorGeneral)
+                }
+                if (s.inspector_general_open) {
+                    v.col("gen_body", ui.Box.col(8.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+                        v.text("tl", "Title", lbl_st)
+                        pc_kit.text_input(
+                            mut v,
+                            "inp_title",
+                            "Button title...",
+                            s.inspector_title,
+                            .Fill,
+                            { move text => .SetInspectorTitle { text } },
+                        )
+
+                        for fi in 0..s.inspector_fields.len() {
+                            let fld = s.inspector_fields[fi]
+                            if (!fld.visible) { continue }
+                            v.text("fl_${fi}", fld.label, lbl_st)
+                            if (fld.field_type == "dynamicSelect") {
+                                let cur_idx: u64 = 0u64
+                                for oi in 0..s.obs_scenes.len() {
+                                    if (s.obs_scenes[oi] == fld.value) { cur_idx = oi }
+                                }
+                                pc_kit.searchable_select(
+                                    mut v,
+                                    "ss_${fi}",
+                                    s.obs_scenes.view_of(),
+                                    cur_idx,
+                                    s.inspector_scene_query,
+                                    s.open_dropdown is .SceneSelect,
+                                    292.0,
+                                    .ToggleDropdown { dd: .SceneSelect },
+                                    { move text => .SetInspectorSceneQuery { text } },
+                                    |idx: u64| -> DesktopMsg { .PickSceneOption { index: idx } },
+                                )
+                            } else if (fld.key == "targetOutput") {
+                                let opts = target_output_options()
+                                pc_kit.dropdown(
+                                    mut v,
+                                    "to_dd",
+                                    opts.view_of(),
+                                    s.inspector_target_idx,
+                                    s.open_dropdown is .TargetOutput,
+                                    292.0,
+                                    .ToggleDropdown { dd: .TargetOutput },
+                                    |idx: u64| -> DesktopMsg { .PickTargetOutput { index: idx } },
+                                )
+                            } else if (fld.field_type == "hotkey") {
+                                v.row("hk_row", ui.Box.row(6.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                                    pc_kit.badge(mut v, "hk_val", if (s.inspector_hotkey.is_empty()) { "(none)" } else { s.inspector_hotkey }, pc_kit.input_bg(), pc_kit.fg(), .Some(pc_kit.border()), false)
+                                    v.space()
+                                    pc_kit.btn(mut v, "hk_cap", "Capture...", .Secondary, .Some(.Edit), false, .OpenModal { modal: .HotkeyCapture })
+                                }
+                            } else {
+                                v.text("fv_${fi}", fld.value, pc_kit.st_secondary(mut v))
+                            }
+                            if (!fld.help.is_empty()) {
+                                v.text("fh_${fi}", fld.help, muted_st)
+                            }
+                        }
+
+                        // Global Hotkey capture trigger
+                        v.row("ghk", ui.Box.row(6.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                            v.text("gl", "Hotkey:", lbl_st)
+                            pc_kit.badge(mut v, "gb", if (s.inspector_hotkey.is_empty()) { "None" } else { s.inspector_hotkey }, pc_kit.subtle_bg(), pc_kit.fg_secondary(), .Some(pc_kit.border()), false)
+                            v.space()
+                            pc_kit.btn(mut v, "ghk_b", "Bind...", .Secondary, .Some(.Edit), false, .OpenModal { modal: .HotkeyCapture })
+                        }
+                    }
+                }
+
+                pc_kit.divider(mut v, "i_div_app")
+
+                // Appearance collapsible section (Icon Picker + Accent Swatches)
+                pc_kit.section_label(mut v, "sec_app", "APPEARANCE") { mut v =>
+                    pc_kit.btn(mut v, "tog_app", "", .Ghost, .Some(if (s.inspector_appearance_open) { .ChevronUp } else { .ChevronDown }), false, .ToggleInspectorAppearance)
+                }
+                if (s.inspector_appearance_open) {
+                    v.col("app_body", ui.Box.col(8.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+                        v.text("icl", "Button Icon", lbl_st)
+                        v.row("ic_row", ui.Box.row(6.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                            let ic_txt = if (s.inspector_icon_uri.is_empty()) { "(default)" } else { pc_kit.safe_truncate(s.inspector_icon_uri, 20u64) }
+                            pc_kit.badge(mut v, "ic_u", ic_txt, pc_kit.input_bg(), pc_kit.fg_secondary(), .Some(pc_kit.border()), false)
+                            v.space()
+                            pc_kit.btn(mut v, "ic_pick", "Pick...", .Secondary, .Some(.Image), false, .OpenModal { modal: .IconPicker })
+                        }
+                        pc_kit.checkbox(mut v, "ovr_ic", "Override live plugin icon", s.inspector_override_icon, .ToggleInspectorOverrideIcon)
+                        v.text("acl", "Accent Color", lbl_st)
+                        let swatches = pc_kit.default_swatches()
+                        pc_kit.color_swatch_picker(
+                            mut v,
+                            "acc_pk",
+                            s.inspector_accent_hex,
+                            swatches.view_of(),
+                            { move text => .SetInspectorAccent { text } },
+                            { hx => .SetInspectorAccent { text: hx.clone() } },
+                            .Some(.ClearInspectorAccent),
+                        )
+                    }
+                }
+            }
+        }
+
+        // Bottom inspector action buttons
+        if (is_assigned) {
+            pc_kit.divider(mut v, "i_div_bot")
+            v.row("act_row1", ui.Box.row(6.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+                pc_kit.btn(mut v, "seq_b", "Sequence", .Secondary, .Some(.Sliders), false, .OpenModal { modal: .MultiAction })
+                v.space()
+                pc_kit.btn(mut v, "pi_b", "PI", .Secondary, .Some(.ExternalLink), false, .OpenActionPI)
+            }
+            v.row("act_row2", ui.Box.row(6.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+                pc_kit.btn(mut v, "sv_b", "Save", .Primary, .Some(.Save), false, .SaveInspector)
+                pc_kit.btn(mut v, "tr_b", "Trigger", .Secondary, .Some(.Play), false, .TriggerSelected)
+                v.space()
+                pc_kit.btn(mut v, "cl_b", "Clear", .Danger, .Some(.Trash), false, .ClearSelected)
+            }
+        }
+    }
+}
+
+pub fn draw_studio_deck_view(s: DesktopState, mut v: ui.View<DesktopMsg>) {
+    v.row("studio_3col", ui.Box.row(0.0).with_w(.Fill).with_h(.Fill)) { mut v =>
+        draw_action_catalog(s, mut v)
+        let sep_st = v.style(ui.Style { bg: .Some(pc_kit.border_subtle()) })
+        v.rect("sep_l", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: sep_st })
+        draw_deck_stage(s, mut v)
+        v.rect("sep_r", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: sep_st })
+        draw_inspector(s, mut v)
+    }
+}
+
+pub fn draw_popout_pad_view(s: DesktopState, mut v: ui.View<DesktopMsg>) {
+    let hdr_st = v.style(ui.Style {
+        bg: .Some(pc_kit.header_surface())
+        pad: ui.Insets.xy(14.0, 10.0)
+    })
+    let body_st = v.style(ui.Style {
+        bg: .Some(pc_kit.bg())
+        pad: ui.Insets.all(14.0)
+    })
+    let tray_st = v.style(ui.Style {
+        bg: .Some(pc_kit.header_surface())
+        border_w: 1.0
+        border: .Some(pc_kit.border())
+        radius: 14.0
+        pad: ui.Insets.all(14.0)
+    })
+    let prof_name = if (s.selected_profile_idx < s.profiles.len()) { s.profiles[s.selected_profile_idx] } else { "Default" }
+    let pg_total = std.num.max<u64>(1u64, s.page_names.len())
+    let title_st = pc_kit.st_title(mut v)
+
+    v.col("popout_root", ui.Box.fill()) { mut v =>
+        v.row("pop_hdr", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center).with_style(hdr_st)) { mut v =>
+            v.text("pt", "${prof_name} • Page ${s.active_page_idx + 1u64} / ${pg_total}", title_st)
+            v.space()
+            pc_kit.dropdown(
+                mut v,
+                "pop_prof",
+                s.profiles.view_of(),
+                s.selected_profile_idx,
+                s.open_dropdown is .Profile,
+                140.0,
+                .ToggleDropdown { dd: .Profile },
+                |idx: u64| -> DesktopMsg { .PickProfile { index: idx } },
+            )
+            if (s.in_folder) {
+                pc_kit.btn(mut v, "pop_bk", "Back", .Secondary, .Some(.Back), false, .BackFolder)
+            }
+            pc_kit.btn(mut v, "pop_pr", "", .Icon, .Some(.ChevronLeft), false, .PrevPage)
+            pc_kit.btn(mut v, "pop_nx", "", .Icon, .Some(.ChevronRight), false, .NextPage)
+            pc_kit.btn(mut v, "pop_exit", "Studio", .Primary, .Some(.Grid), false, .TogglePopoutMode)
+        }
+        pc_kit.divider(mut v, "pop_div")
+        v.col("pop_body", ui.Box.col(0.0).with_w(.Fill).with_h(.Fill).with_align(.Center).with_justify(.Center).with_style(body_st)) { mut v =>
+            v.col("pop_tray", ui.Box.col(10.0).with_w(.Hug).with_h(.Hug).with_style(tray_st)) { mut v =>
+                let tile_sz: f32 = if (s.compact_window) { 112.0 } else { 112.0 }
+                draw_deck_grid_and_dials(s, mut v, tile_sz, false)
+            }
+        }
+    }
+}

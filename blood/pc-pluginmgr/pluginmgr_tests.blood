@@ -1,0 +1,337 @@
+namespace pc_pluginmgr
+
+// Unit tests for curated plugin catalog parsing, Ed25519 + SHA-256 verification,
+// URL safety, SemVer comparison, reconciliation/install routing, and GitHub Releases updater.
+
+test "semver comparison" {
+    assert compare_versions("v1.2.3", "1.2.3") == 0
+    assert compare_versions("1.10.0", "1.2.9") == 1
+    assert compare_versions("0.2.0", "0.2.1") == -1
+    assert compare_versions("1.0.0-alpha.1", "1.0.0-alpha.2") == -1
+    assert compare_versions("1.0.0-alpha", "1.0.0-beta") == -1
+    assert compare_versions("1.0.0-rc.1", "1.0.0") == -1
+    assert compare_versions("1.0.0+build.1", "1.0.0+build.2") == 0
+    assert is_newer_version("v0.3.0", "0.2.1")
+    assert !is_newer_version("0.2.1", "0.2.1")
+    assert !is_newer_version("", "0.2.1")
+}
+
+test "curated catalog parsing and filter" {
+    let raw = """
+{
+      "version": 1,
+      "plugins": [
+        {
+          "id": "com.github.mrpoundsign.poundcontrol.twitch",
+          "name": "Twitch",
+          "kind": "wasm",
+          "author": "PoundControl",
+          "category": "Streaming",
+          "description": "Twitch controls",
+          "repository": "https://github.com/mrpoundsign/PoundControl-Twitch",
+          "assetName": "poundcontrol-twitch.wasm",
+          "allowedHosts": ["id.twitch.tv", "api.twitch.tv"],
+          "featured": true
+        },
+        {
+          "id": "com.github.mrpoundsign.poundcontrol.TWITCH",
+          "name": "Duplicate Twitch",
+          "kind": "wasm"
+        },
+        {
+          "id": "com.example.sd",
+          "name": "Alpha SD",
+          "kind": "sdplugin",
+          "author": "Alice",
+          "category": "Audio",
+          "repository": "https://github.com/alice/alpha-sd",
+          "featured": false
+        },
+        {
+          "id": "com.example.builtin",
+          "name": "Ignored Builtin",
+          "kind": "builtin"
+        }
+      ]
+    }
+"""
+    let entries = parse_curated_catalog_json(std.bytes.of_str(raw).view_of())?
+    assert entries.len() == 2
+    // Featured first
+    assert entries[0].id == "com.github.mrpoundsign.poundcontrol.twitch"
+    assert entries[0].featured
+    assert entries[0].allowed_hosts.len() == 2
+    assert entries[1].id == "com.example.sd"
+    assert entries[1].kind == .StreamDeck
+
+    let filtered = filter_curated(entries.view_of(), "sdplugin")
+    assert filtered.len() == 1
+    assert filtered[0].name == "Alpha SD"
+}
+
+test "sha256 and url safety" {
+    let msg = std.bytes.of_str("abc")
+    let expected = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    assert sha256_hex(msg.view_of()) == expected
+    assert verify_sha256_hex(msg.view_of(), expected)
+    assert verify_sha256_hex(msg.view_of(), "BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD")
+    assert !verify_sha256_hex(msg.view_of(), "0000000000000000000000000000000000000000000000000000000000000000")
+    assert !verify_sha256_hex(msg.view_of(), "short")
+
+    validate_download_url("https://github.com/mrpoundsign/PoundControl-Plugins/releases/latest/download/catalog.json", false)?
+    validate_download_url("http://127.0.0.1:8080/catalog.json", true)?
+    validate_download_url("http://localhost:8080/catalog.json", true)?
+    validate_download_url("http://[::1]:8080/catalog.json", true)?
+
+    let remote_http = match (try validate_download_url("http://example.com/a.wasm", true)) {
+        .Err(.InsecureUrl { .. }) => true,
+        _ => false,
+    }
+    assert remote_http
+
+    let local_disallowed = match (try validate_download_url("http://127.0.0.1:8080/a.wasm", false)) {
+        .Err(.InsecureUrl { .. }) => true,
+        _ => false,
+    }
+    assert local_disallowed
+}
+
+test "ed25519 signed catalog verification" {
+    provide { crypto.Unaudited } {
+        let seed: [u8; 32] = [
+            1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16,
+            17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32,
+        ]
+        let sk = crypto.ed25519.SecretKey.new(seed)
+        let pk_res: Result<crypto.ed25519.PublicKey, crypto.Error> = try {
+            .Ok(sk.public_key()?)
+        } catch {
+            e => .Err(e)
+        }
+        let payload_str = "{\"version\":1,\"plugins\":[{\"id\":\"com.test.p\",\"name\":\"Test\",\"kind\":\"wasm\"}]}"
+        let payload_bytes = std.bytes.of_str(payload_str)
+        let sig_res: Result<crypto.ed25519.Signature, crypto.Error> = try {
+            .Ok(sk.sign(payload_bytes.view_of())?)
+        } catch {
+            e => .Err(e)
+        }
+        sk.wipe()
+        let pk = match pk_res {
+            .Ok(k) => k,
+            .Err(_) => {
+                assert false
+                return
+            },
+        }
+        let sig = match sig_res {
+            .Ok(s) => s,
+            .Err(_) => {
+                assert false
+                return
+            },
+        }
+        let pk_bytes = pk.to_bytes()
+        let pk_b64url = std.enc.base64_str(pk_bytes[0..32], .UrlNoPad)
+        let sig_bytes = sig.to_bytes()
+
+        let payload_b64 = std.enc.base64_str(payload_bytes.view_of(), .Standard)
+        let sig_b64 = std.enc.base64_str(sig_bytes[0..64], .Standard)
+        let env = "{\"payload\":\"$payload_b64\",\"signature\":\"$sig_b64\"}"
+
+        let verified = verify_signed_catalog(std.bytes.of_str(env).view_of(), pk_b64url)?
+        let parsed = parse_curated_catalog_json(verified.view_of())?
+        assert parsed.len() == 1
+        assert parsed[0].id == "com.test.p"
+
+        // Tampered payload rejected
+        let tampered_b64 = std.enc.base64_str(std.bytes.of_str("{\"version\":1,\"plugins\":[]}").view_of(), .Standard)
+        let bad_env = "{\"payload\":\"$tampered_b64\",\"signature\":\"$sig_b64\"}"
+        let rejected = match (try verify_signed_catalog(std.bytes.of_str(bad_env).view_of(), pk_b64url)) {
+            .Err(.InvalidSignature { .. }) => true,
+            _ => false,
+        }
+        assert rejected
+
+        // Wrong public key rejected (DEFAULT_CATALOG_PUBLIC_KEY)
+        let wrong_key = match (try verify_signed_catalog(std.bytes.of_str(env).view_of(), DEFAULT_CATALOG_PUBLIC_KEY)) {
+            .Err(.InvalidSignature { .. }) => true,
+            _ => false,
+        }
+        assert wrong_key
+    }
+}
+
+test "reconciliation and install routing" {
+    let entries: Vec<CuratedEntry> = [
+        CuratedEntry {
+            id: "com.example.wasm",
+            name: "Wasm Plugin",
+            kind: .Wasm,
+            repository: "https://github.com/mrpoundsign/example-wasm",
+            asset_name: "example.wasm",
+            allowed_hosts: ["api.example.com"],
+            featured: true,
+        },
+        CuratedEntry {
+            id: "com.example.sd",
+            name: "SD Plugin",
+            kind: .StreamDeck,
+            repository: "https://github.com/mrpoundsign/example-sd",
+            min_app_version: "0.3.0",
+        },
+    ]
+    let installed: Vec<InstalledPluginInfo> = [
+        InstalledPluginInfo {
+            uuid: "com.example.wasm",
+            name: "Wasm Plugin",
+            version: "1.0.0",
+            kind: .Wasm,
+            path_or_dir: "/plugins/wasm/example.wasm",
+            user_managed: true,
+            repository: "",
+            asset_name: "",
+        },
+    ]
+    let latest: Map<str, str> = Map.new()
+    latest.insert("com.example.wasm", "1.2.0")
+
+    let rec = reconcile_catalog(entries.view_of(), installed.view_of(), latest, "0.2.1")
+    assert rec.len() == 2
+    assert rec[0].status == .UpdateAvailable { latest: "1.2.0" }
+    assert rec[1].status == .IncompatibleAppVersion { min_version: "0.3.0" }
+
+    let wasm_route = plan_curated_install(entries[0], "0.2.1", false)?
+    let is_wasm_route = match wasm_route {
+        .InstallWasm { owner, repo, asset_name, .. } => {
+            owner == "mrpoundsign" && repo == "example-wasm" && asset_name == "example.wasm"
+        },
+        _ => false,
+    }
+    assert is_wasm_route
+
+    let too_old = match (try plan_curated_install(entries[1], "0.2.1", false)) {
+        .Err(.AppTooOld { .. }) => true,
+        _ => false,
+    }
+    assert too_old
+
+    let sd_route = plan_curated_install(entries[1], "0.3.0", false)?
+    let is_sd_route = match sd_route {
+        .InstallStreamDeck { entry } => entry.id == "com.example.sd",
+        _ => false,
+    }
+    assert is_sd_route
+
+    // Uninstall blocks non-user-managed plugin
+    let ext = InstalledPluginInfo {
+        uuid: "com.external.x",
+        name: "External",
+        version: "1.0.0",
+        kind: .StreamDeck,
+        path_or_dir: "/elgato/x.sdPlugin",
+        user_managed: false,
+        repository: "",
+        asset_name: "",
+    }
+    let blocked = match (try plan_uninstall(ext)) {
+        .Err(.NotManaged { .. }) => true,
+        _ => false,
+    }
+    assert blocked
+
+    // Update summary check ignores non-user-managed plugins
+    let repo_versions: Map<str, str> = Map.new()
+    repo_versions.insert("mrpoundsign/example-wasm", "1.5.0")
+    let sum = check_plugin_updates([installed[0].clone(), ext], entries.view_of(), [], repo_versions)
+    assert sum.checked_count == 1
+    assert sum.updates.len() == 1
+    assert sum.updates[0].latest_version == "1.5.0"
+    assert sum.updates[0].source == "curated"
+}
+
+test "github releases updater" {
+    let release_json = """
+{
+        "tag_name": "v0.3.0",
+        "name": "PoundControl v0.3.0",
+        "body": "Faster deck rendering",
+        "html_url": "https://github.com/mrpoundsign/PoundControl/releases/tag/v0.3.0",
+        "draft": false,
+        "prerelease": false,
+        "assets": [
+            {
+                "name": "SHA256SUMS.txt",
+                "browser_download_url": "https://github.com/mrpoundsign/PoundControl/releases/download/v0.3.0/SHA256SUMS.txt",
+                "size": 512
+            },
+            {
+                "name": "PoundControl-0.3.0-windows-amd64-setup.exe",
+                "browser_download_url": "https://github.com/mrpoundsign/PoundControl/releases/download/v0.3.0/PoundControl-0.3.0-windows-amd64-setup.exe",
+                "size": 12000000,
+                "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            },
+            {
+                "name": "PoundControl-0.3.0-linux-amd64.AppImage",
+                "browser_download_url": "https://github.com/mrpoundsign/PoundControl/releases/download/v0.3.0/PoundControl-0.3.0-linux-amd64.AppImage",
+                "size": 15000000
+            },
+            {
+                "name": "PoundControl-0.3.0-darwin-arm64.dmg",
+                "browser_download_url": "https://github.com/mrpoundsign/PoundControl/releases/download/v0.3.0/PoundControl-0.3.0-darwin-arm64.dmg",
+                "size": 14000000
+            }
+        ]
+    }
+"""
+    let checksums = """
+bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb  PoundControl-0.3.0-linux-amd64.AppImage
+cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc *PoundControl-0.3.0-darwin-arm64.dmg
+"""
+
+    let win_status = check_app_update_from_json("0.2.1", release_json, checksums, "windows", "amd64")
+    let win_ok = match win_status {
+        .UpdateAvailable { latest, asset, expected_sha256, .. } => {
+            match asset {
+                .Some(a) => latest == "0.3.0" && a.name.contains("windows-amd64-setup.exe") && expected_sha256 == "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                .None => false,
+            }
+        },
+        _ => false,
+    }
+    assert win_ok
+
+    let lin_status = check_app_update_from_json("0.2.1", release_json, checksums, "linux", "amd64")
+    let lin_ok = match lin_status {
+        .UpdateAvailable { asset, expected_sha256, .. } => {
+            match asset {
+                .Some(a) => a.name.contains("linux-amd64.AppImage") && expected_sha256 == "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                .None => false,
+            }
+        },
+        _ => false,
+    }
+    assert lin_ok
+
+    let mac_status = check_app_update_from_json("0.2.1", release_json, checksums, "darwin", "arm64")
+    let mac_ok = match mac_status {
+        .UpdateAvailable { asset, expected_sha256, .. } => {
+            match asset {
+                .Some(a) => a.name.contains("darwin-arm64.dmg") && expected_sha256 == "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+                .None => false,
+            }
+        },
+        _ => false,
+    }
+    assert mac_ok
+
+    let same_status = check_app_update_from_json("0.3.0", release_json, checksums, "linux", "amd64")
+    assert same_status == .UpToDate { current: "0.3.0", latest: "0.3.0" }
+
+    let draft_json = "{\"tag_name\":\"v0.9.0\",\"draft\":true,\"assets\":[]}"
+    let draft_status = check_app_update_from_json("0.2.1", draft_json, "", "linux", "amd64")
+    let is_skipped = match draft_status {
+        .Skipped { .. } => true,
+        _ => false,
+    }
+    assert is_skipped
+}

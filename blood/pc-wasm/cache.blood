@@ -1,0 +1,194 @@
+namespace pc_wasm
+
+// Compiled WASM cache directory pruning policy and helpers matching pkg/wasmplugin/cache.go.
+// Note: pc-wasm executes plugins via the zero-dependency C99 VM (wasm_vm.c) with lazy
+// per-function pre-decoding, so no native JIT cache files are emitted on disk; this module
+// preserves cache pruning compatibility for cleaning legacy wazero cache directories.
+
+pub const DEFAULT_WASM_CACHE_MAX_BYTES: u64 = 268435456u64 // 256 MiB
+pub const DEFAULT_WASM_CACHE_MAX_ENTRIES: u64 = 64u64
+pub const DEFAULT_WASM_CACHE_ORPHAN_TMP_MAX_AGE_MS: i64 = 600000i64 // 10 minutes
+
+/// Retention policy for pruning legacy compiled WASM cache directories.
+@derive(std.Eq, Copy, std.Show)
+pub struct WasmCachePrunePolicy {
+    pub max_bytes: u64,
+    pub max_entries: u64,
+    pub orphan_tmp_max_age_ms: i64,
+}
+
+/// Default prune policy (256 MiB, 64 entries, 10m orphan tmp TTL).
+pub fn default_wasm_cache_prune_policy() -> WasmCachePrunePolicy {
+    WasmCachePrunePolicy {
+        max_bytes: DEFAULT_WASM_CACHE_MAX_BYTES,
+        max_entries: DEFAULT_WASM_CACHE_MAX_ENTRIES,
+        orphan_tmp_max_age_ms: DEFAULT_WASM_CACHE_ORPHAN_TMP_MAX_AGE_MS,
+    }
+}
+
+/// Summary counters returned by `prune_wasm_cache_dir`.
+@derive(std.Eq, Copy, std.Show)
+pub struct WasmCachePruneStats {
+    pub stale_dirs_removed: u64,
+    pub entries_removed: u64,
+    pub orphan_tmps_removed: u64,
+    pub bytes_freed: u64,
+}
+
+/// Return true if `name` is an exact 64-character hexadecimal SHA-256 filename.
+pub fn is_hex_sha256_name(name: str) -> bool {
+    if (name.len() != 64u64) {
+        return false
+    }
+    for i in 0..64u64 {
+        let b = name.byte(i)
+        let is_digit = b >= '0' && b <= '9'
+        let is_lower = b >= 'a' && b <= 'f'
+        let is_upper = b >= 'A' && b <= 'F'
+        if (!is_digit && !is_lower && !is_upper) {
+            return false
+        }
+    }
+    true
+}
+
+/// Return true if `name` matches `<64-hex-sha256>.<random>.tmp` emitted by wazero's filecache.
+pub fn is_wasm_cache_tmp_name(name: str) -> bool {
+    if (!name.ends_with(".tmp")) {
+        return false
+    }
+    let dot = name.find(".") catch { NotFound => return false }
+    is_hex_sha256_name(name[0..dot].clone())
+}
+
+struct CacheFileEntry {
+    name: str,
+    path: str,
+    size: u64,
+}
+
+/// Prune stale `wazero-*` sibling version dirs, orphaned `*.tmp` files, and excess cached
+/// entries in `active_subdir` inside `root_dir`. Refuses to prune unless `active_subdir` is a
+/// single segment that exists inside `root_dir`.
+pub fn prune_wasm_cache_dir(
+    root_dir: str,
+    active_subdir: str,
+    policy: WasmCachePrunePolicy,
+) -> WasmCachePruneStats needs { std.sys.Fs } {
+    let stats = WasmCachePruneStats {
+        stale_dirs_removed: 0u64,
+        entries_removed: 0u64,
+        orphan_tmps_removed: 0u64,
+        bytes_freed: 0u64,
+    }
+    let root = root_dir.trim()
+    let active = active_subdir.trim()
+    if (root.is_empty() || active.is_empty() || active == "." || active == ".." || active.contains("/") || active.contains("\\")) {
+        return stats
+    }
+    let active_path = std.path.join(root, active)
+    if (!fs_exists(active_path)) {
+        return stats
+    }
+
+    // 1. Remove stale wazero-* sibling directories.
+    let root_entries = std.sys.Fs.list(root) catch { std.sys.IoError { .. } => [] }
+    for ent in root_entries {
+        if (ent.name == active || !ent.name.starts_with("wazero-")) {
+            continue
+        }
+        let stale_path = std.path.join(root, ent.name)
+        let is_dir = ent.kind == .Dir
+        if (is_dir) {
+            let sub_items = std.sys.Fs.list(stale_path) catch { std.sys.IoError { .. } => [] }
+            let stale_bytes: u64 = 0u64
+            let all_ok = true
+            for sub in sub_items {
+                let sp = std.path.join(stale_path, sub.name)
+                let raw = std.sys.Fs.read(sp) catch { std.sys.IoError { .. } => [] }
+                stale_bytes += raw.len()
+                let _ = std.sys.Fs.remove(sp) catch { std.sys.IoError { .. } => { all_ok = false } }
+            }
+            if (all_ok) {
+                let _ = std.sys.Fs.remove(stale_path) catch { std.sys.IoError { .. } => { all_ok = false } }
+            }
+            if (all_ok) {
+                stats.stale_dirs_removed += 1u64
+                stats.bytes_freed += stale_bytes
+            }
+        }
+    }
+
+    // 2. Collect orphan tmp files and SHA-256 entries inside active_subdir.
+    let sub_entries = std.sys.Fs.list(active_path) catch { std.sys.IoError { .. } => [] }
+    let entries: Vec<CacheFileEntry> = []
+    let total_bytes: u64 = 0u64
+    for ent in sub_entries {
+        if (ent.kind == .Dir) {
+            continue
+        }
+        let full = std.path.join(active_path, ent.name)
+        if (is_wasm_cache_tmp_name(ent.name)) {
+            let raw = std.sys.Fs.read(full) catch { std.sys.IoError { .. } => [] }
+            if ((std.sys.Fs.remove(full) catch { std.sys.IoError { .. } => { continue } }) == ()) {
+                stats.orphan_tmps_removed += 1u64
+                stats.bytes_freed += raw.len()
+            }
+            continue
+        }
+        if (!is_hex_sha256_name(ent.name)) {
+            continue
+        }
+        let raw = std.sys.Fs.read(full) catch { std.sys.IoError { .. } => continue }
+        let sz = raw.len()
+        total_bytes += sz
+        entries.push(CacheFileEntry {
+            name: ent.name.clone(),
+            path: full,
+            size: sz,
+        })
+    }
+
+    let over_entries = policy.max_entries > 0u64 && entries.len() > policy.max_entries
+    let over_bytes = policy.max_bytes > 0u64 && total_bytes > policy.max_bytes
+    if (!over_entries && !over_bytes) {
+        return stats
+    }
+
+    // Deterministic pruning by filename order (portable across MemFs and real filesystems).
+    entries.sort_by { a, b =>
+        if (a.name < b.name) {
+            .Less
+        } else if (a.name > b.name) {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+
+    let remaining = entries.len()
+    for e in entries {
+        let still_over_e = policy.max_entries > 0u64 && remaining > policy.max_entries
+        let still_over_b = policy.max_bytes > 0u64 && total_bytes > policy.max_bytes
+        if (!still_over_e && !still_over_b) {
+            break
+        }
+        let removed = try {
+            std.sys.Fs.remove(e.path)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        if (removed) {
+            remaining -= 1u64
+            if (total_bytes >= e.size) {
+                total_bytes -= e.size
+            } else {
+                total_bytes = 0u64
+            }
+            stats.entries_removed += 1u64
+            stats.bytes_freed += e.size
+        }
+    }
+    stats
+}

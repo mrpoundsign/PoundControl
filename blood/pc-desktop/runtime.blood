@@ -1,0 +1,1245 @@
+namespace pc_desktop
+
+// Live runtime bridge between pc_app.AppController and DesktopState.
+
+pub fn icon_for_action_uuid(uuid: str) -> pc_kit.IconKind {
+    let low = std.text.ascii_lower_str(uuid)
+    if (low.contains("mute") || low.contains("panic")) { .MicOff }
+    else if (low.contains("mic")) { .Mic }
+    else if (low.contains("scene") || low.contains("stream")) { .Broadcast }
+    else if (low.contains("volume") || low.contains("soundboard.play")) { .Volume }
+    else if (low.contains("stop")) { .Stop }
+    else if (low.contains("replay") || low.contains("refresh")) { .Refresh }
+    else if (low.contains("folder")) { .Folder }
+    else if (low.contains("multiaction") || low.contains("media") || low.contains("play")) { .Play }
+    else if (low.contains("page.next")) { .ChevronRight }
+    else if (low.contains("page.prev")) { .ChevronLeft }
+    else if (low.contains("counter") || low.contains("delay")) { .Plus }
+    else if (low.contains("http") || low.contains("open_url") || low.contains("ws")) { .Link }
+    else if (low.contains("exec") || low.contains("hotkey") || low.contains("type")) { .Terminal }
+    else if (low.contains("visibility")) { .Eye }
+    else if (low.contains("shield")) { .Shield }
+    else if (low.contains("twitch")) { .Wifi }
+    else { .Grid }
+}
+
+pub fn accent_for_plugin(plugin_uuid: str, is_sd: bool) -> str {
+    if (is_sd) { return "#FBBF24" }
+    let low = std.text.ascii_lower_str(plugin_uuid)
+    if (low.contains("obs")) { "#38BDF8" }
+    else if (low.contains("soundboard")) { "#F97316" }
+    else if (low.contains("core")) { "#22C55E" }
+    else if (low.contains("apps")) { "#14B8A6" }
+    else if (low.contains("twitch")) { "#A855F7" }
+    else { "#38BDF8" }
+}
+
+priv fn resolve_plugin_asset_uri(raw_uri: str, base_dir: str) -> str {
+    let trimmed = raw_uri.trim()
+    if (trimmed.is_empty()) { return "" }
+    if (pc_tile.is_data_uri(trimmed) || trimmed.starts_with("builtin://") || trimmed.starts_with("file://")) {
+        return trimmed
+    }
+    let flavor = std.path.host_flavor()
+    if (std.path.is_abs_in(flavor, trimmed) || base_dir.trim().is_empty()) {
+        return trimmed
+    }
+    std.path.join_in(flavor, base_dir.trim(), trimmed)
+}
+
+priv fn plugin_bundle_dir(ctrl: pc_app.AppController, plugin_uuid: str) -> str {
+    match (ctrl.sdplugin.plugins.lookup(plugin_uuid)) {
+        .Some(inst) => inst.bundle.dir.clone()
+        .None => ""
+    }
+}
+
+priv fn resolve_manifest_icon_uri(ctrl: pc_app.AppController, m: pc_plugin.Manifest) -> str {
+    let base_dir = plugin_bundle_dir(ctrl, m.uuid)
+    if (!m.category_icon.trim().is_empty()) {
+        return resolve_plugin_asset_uri(m.category_icon, base_dir)
+    }
+    if (!m.icon.trim().is_empty()) {
+        return resolve_plugin_asset_uri(m.icon, base_dir)
+    }
+    for i in 0..m.actions.len() {
+        let a = m.actions[i]
+        if (!a.icon.trim().is_empty()) {
+            return resolve_plugin_asset_uri(a.icon, base_dir)
+        }
+        if (!a.default_image.trim().is_empty()) {
+            return resolve_plugin_asset_uri(a.default_image, base_dir)
+        }
+    }
+    ""
+}
+
+pub const DESKTOP_PREFS_PLUGIN_UUID: str = "com.github.mrpoundsign.poundcontrol.desktop"
+
+priv fn json_val_to_display_str(v: std.json.Value) -> str {
+    match (v) {
+        .Str { value } => value.clone()
+        .Number { value } => value.text.clone()
+        .Bool { value } => if (value) { "true" } else { "false" }
+        .Null => ""
+        _ => std.json.encode(v)
+    }
+}
+
+priv fn display_str_to_json_val(ft: pc_plugin.FieldType, raw: str) -> std.json.Value {
+    match (ft) {
+        .Bool => .Bool { value: raw.trim() == "true" }
+        .Number => {
+            let trimmed = raw.trim()
+            if (trimmed.is_empty()) {
+                .Number { value: std.json.Number { text: "0" } }
+            } else {
+                .Number { value: std.json.Number { text: trimmed } }
+            }
+        }
+        _ => .Str { value: raw.clone() }
+    }
+}
+
+priv fn plugin_secret_key(plugin_uuid: str, key: str) -> str {
+    "plugin.global.${plugin_uuid}.${key}"
+}
+
+priv fn read_desktop_bool_pref(ctrl: pc_app.AppController, key: str, default_val: bool) -> bool {
+    let prefs = ctrl.get_plugin_global_settings(DESKTOP_PREFS_PLUGIN_UUID)
+    match (prefs.lookup(key)) {
+        .Some(.Bool { value }) => value
+        .Some(.Str { value }) => {
+            let low = std.text.ascii_lower_str(value.trim())
+            if (low == "true" || low == "1") { true } else if (low == "false" || low == "0") { false } else { default_val }
+        }
+        _ => default_val
+    }
+}
+
+/// Populate `has_saved_secret` flags for password fields in `s.plugin_configs` from OS keyring.
+pub fn hydrate_plugin_config_secrets(mut s: DesktopState, mut ctrl: pc_app.AppController) needs { pc_secrets.SecretsSys } {
+    for pi in 0..s.plugin_configs.len() {
+        let uid = s.plugin_configs[pi].uuid.clone()
+        for fi in 0..s.plugin_configs[pi].fields.len() {
+            if (s.plugin_configs[pi].fields[fi].field_type == .Password) {
+                let sk = plugin_secret_key(uid, s.plugin_configs[pi].fields[fi].key)
+                let saved = match ctrl.secrets.get(sk) {
+                    .Ok(val) => !val.is_empty()
+                    .Err(_) => false
+                }
+                s.plugin_configs[pi].fields[fi].has_saved_secret = saved
+            }
+        }
+    }
+}
+
+priv fn rebuild_plugin_configs(
+    ctrl: pc_app.AppController,
+    prev: [PluginConfigVM],
+    force_reload: bool,
+) -> Vec<PluginConfigVM> {
+    let prev_by_uuid: Map<str, PluginConfigVM> = Map.new()
+    for i in 0..prev.len() {
+        prev_by_uuid.insert(prev[i].uuid.clone(), prev[i].clone())
+    }
+
+    let all_mans = pc_plugin.all_manifests(ctrl.registry)
+    let out: Vec<PluginConfigVM> = []
+    for i in 0..all_mans.len() {
+        let m = all_mans[i]
+        if (m.uuid == pc_builtin.OBS_PLUGIN_UUID) { continue }
+        if (m.global_settings_schema.is_empty()) { continue }
+        if (!ctrl.is_plugin_enabled(m.uuid)) { continue }
+
+        let kind_lbl = match (m.provider) {
+            .Builtin => "Built-in"
+            .StreamDeck => ".sdPlugin"
+            .Wasm => "WASM"
+        }
+        let stored = ctrl.get_plugin_global_settings(m.uuid)
+        let prev_opt = prev_by_uuid.lookup(m.uuid)
+        let keep_edits = match (prev_opt) {
+            .Some(pc) => !force_reload && pc.dirty
+            .None => false
+        }
+
+        let fields: Vec<PluginConfigFieldVM> = []
+        for fi in 0..m.global_settings_schema.len() {
+            let f = m.global_settings_schema[fi]
+            let def_str = match (f.default_value) {
+                .Some(dv) => json_val_to_display_str(dv)
+                .None => if (f.field_type == .Bool) { "false" } else { "" }
+            }
+            let stored_val = match (stored.lookup(f.key)) {
+                .Some(sv) => json_val_to_display_str(sv)
+                .None => def_str.clone()
+            }
+            let eff_val = if (f.field_type == .Password) { "" } else { stored_val }
+            let has_saved = false
+            let revealed = false
+            let clear_secret = false
+            if (prev_opt is .Some(prev_pc)) {
+                for pf in prev_pc.fields {
+                    if (pf.key == f.key) {
+                        has_saved = pf.has_saved_secret
+                        revealed = pf.revealed
+                        if (keep_edits) {
+                            eff_val = pf.value.clone()
+                            clear_secret = pf.clear_secret
+                        }
+                        break
+                    }
+                }
+            }
+            let opts: Vec<pc_plugin.SelectOption> = []
+            for o in f.options {
+                opts.push(pc_plugin.SelectOption { label: o.label.clone(), value: o.value.clone() })
+            }
+            if (opts.is_empty() && !f.options_key.trim().is_empty()) {
+                if (pc_plugin.options_cache_get(ctrl.registry.options_cache, f.options_key) is .Some(cached)) {
+                    for co in cached {
+                        opts.push(pc_plugin.SelectOption { label: co.label.clone(), value: co.value.clone() })
+                    }
+                } else {
+                    let wasm_opts = ctrl.wasm.dynamic_options(f.options_key)
+                    for wo in wasm_opts {
+                        opts.push(pc_plugin.SelectOption { label: wo.label.clone(), value: wo.value.clone() })
+                    }
+                }
+            }
+            fields.push(PluginConfigFieldVM {
+                key: f.key.clone()
+                label: f.label.clone()
+                field_type: f.field_type
+                section: if (f.section.trim().is_empty()) { "General" } else { f.section.clone() }
+                value: eff_val
+                default_value: def_str
+                placeholder: f.placeholder.clone()
+                help: f.help.clone()
+                options: opts
+                options_key: f.options_key.clone()
+                has_saved_secret: has_saved
+                revealed
+                clear_secret
+                required: f.required
+            })
+        }
+        out.push(PluginConfigVM {
+            uuid: m.uuid.clone()
+            name: m.name.clone()
+            version: m.version.clone()
+            author: m.author.clone()
+            description: m.description.clone()
+            kind_label: kind_lbl
+            icon_uri: resolve_manifest_icon_uri(ctrl, m)
+            fields
+            dirty: keep_edits
+        })
+    }
+    out.sort_by { a, b =>
+        std.text.cmp(std.text.ascii_lower_str(a.name), std.text.ascii_lower_str(b.name))
+    }
+    out
+}
+
+/// Synchronize the UI DesktopState view models from the live AppController snapshot.
+pub fn sync_state_from_controller(mut s: DesktopState, ctrl: pc_app.AppController, now_ms: u64) {
+    let snap = ctrl.snapshot()
+    s.version_str = "v${ctrl.app_version}"
+    s.grid_cols = snap.grid.cols
+    s.grid_rows = snap.grid.rows
+    s.page_names = snap.page_names
+    s.active_page_idx = std.num.max<i64>(0, snap.page_index).to_u64()
+    s.folder_path = snap.folder_path
+    s.in_folder = snap.in_folder
+    s.can_undo = snap.can_undo
+    s.can_redo = snap.can_redo
+    s.screen_locked = snap.screen_locked
+    s.allow_while_locked = ctrl.deck.config.allow_actions_while_locked
+    s.keep_in_tray_on_close = read_desktop_bool_pref(ctrl, "keepInTrayOnClose", true)
+    s.start_minimized_to_tray = read_desktop_bool_pref(ctrl, "startMinimizedToTray", false)
+    s.color_palette = ctrl.deck.config.color_palette.clone()
+    s.config_path = if (ctrl.paths.config_path.is_empty()) { "(in-memory store)" } else { ctrl.paths.config_path.clone() }
+    s.active_hotkeys_count = ctrl.hotkeys.registered.len()
+
+    let profs: Vec<str> = []
+    let sel_pi: u64 = 0u64
+    for i in 0..snap.profiles.len() {
+        profs.push(snap.profiles[i].name.clone())
+        if (snap.profiles[i].id == snap.active_profile_id) {
+            sel_pi = i
+        }
+    }
+    s.profiles = profs
+    s.selected_profile_idx = sel_pi
+
+    // Sync slots
+    let next_slots: Vec<SlotCardVM> = []
+    for r in 0..snap.grid.rows {
+        for c in 0..snap.grid.cols {
+            let key = pc_deck.slot_key(pc_deck.Coordinates { row: r, col: c })
+            match (snap.slots.lookup(key)) {
+                .Some(rs) => {
+                    match (rs.config) {
+                        .Some(cfg) => {
+                            let act_name = match (rs.action) {
+                                .Some(a) => a.name.clone()
+                                .None => cfg.action_uuid.clone()
+                            }
+                            let act_desc = match (rs.action) {
+                                .Some(a) => a.tooltip.clone()
+                                .None => ""
+                            }
+                            let is_sd = match (rs.action) {
+                                .Some(a) => a.provider is .StreamDeck
+                                .None => false
+                            }
+                            let is_ma = cfg.action_uuid == pc_builtin.ACTION_MULTI_ACTION
+                            let is_fld = cfg.action_uuid == pc_app.ACTION_FOLDER_OPEN_UUID
+                            let title = rs.visual.title.clone()
+                            let accent = if (!rs.visual.color.is_empty()) {
+                                rs.visual.color.clone()
+                            } else {
+                                accent_for_plugin(rs.plugin_uuid, is_sd)
+                            }
+                            next_slots.push(SlotCardVM {
+                                row: r
+                                col: c
+                                title
+                                subtitle: rs.visual.subtitle.clone()
+                                hotkey: cfg.hotkey.clone()
+                                badge_text: rs.visual.badge.clone()
+                                accent_hex: accent
+                                bg_hex: rs.visual.background_color.clone()
+                                icon: .Some(icon_for_action_uuid(cfg.action_uuid))
+                                action_uuid: cfg.action_uuid.clone()
+                                plugin_uuid: rs.plugin_uuid.clone()
+                                plugin_name: rs.plugin_name.clone()
+                                action_name: act_name
+                                action_desc: act_desc
+                                target_output: ""
+                                scene_name: ""
+                                assigned: true
+                                active: rs.visual.state > 0
+                                full_bleed_art: rs.visual.full_bleed_art
+                                is_sdplugin: is_sd
+                                is_multi_action: is_ma
+                                is_folder: is_fld
+                                icon_uri: rs.visual.image_uri.clone()
+                                override_live_icon: rs.visual.user_icon
+                                settings_summary: ""
+                            })
+                        }
+                        .None => ()
+                    }
+                }
+                .None => ()
+            }
+        }
+    }
+    s.slots = next_slots
+
+    // Sync rotary dials
+    let next_dials: Vec<DialCardVM> = []
+    for di in 0..snap.dials {
+        let key = pc_deck.dial_key(di)
+        match (snap.dial_slots.lookup(key)) {
+            .Some(rs) => {
+                let d_title = match (rs.config) {
+                    .Some(cfg) => if (!cfg.title.is_empty()) { cfg.title.clone() } else { "Dial ${di + 1}" }
+                    .None => "Dial ${di + 1}"
+                }
+                let d_uuid = match (rs.config) {
+                    .Some(cfg) => cfg.action_uuid.clone()
+                    .None => ""
+                }
+                let d_accent = if (!rs.visual.color.is_empty()) {
+                    rs.visual.color.clone()
+                } else {
+                    accent_for_plugin(rs.plugin_uuid, false)
+                }
+                next_dials.push(DialCardVM {
+                    index: di
+                    title: d_title
+                    feedback_label: if (!rs.visual.subtitle.is_empty()) { rs.visual.subtitle.clone() } else { "Ready" }
+                    feedback_sublabel: rs.plugin_name.clone()
+                    push_label: "Push"
+                    value_norm: 0.75
+                    accent_hex: d_accent
+                    action_uuid: d_uuid
+                    plugin_name: rs.plugin_name.clone()
+                    muted: false
+                })
+            }
+            .None => ()
+        }
+    }
+    s.dials = next_dials
+
+    // Sync action catalog groups (hidden: true already filtered by ctrl.catalog_groups()!)
+    let exp_map: Map<str, bool> = Map.new()
+    for gi in 0..s.catalog_groups.len() {
+        exp_map.insert(s.catalog_groups[gi].name.clone(), s.catalog_groups[gi].expanded)
+    }
+    let groups = ctrl.catalog_groups()
+    let next_groups: Vec<CatalogGroupVM> = []
+    for gi in 0..groups.len() {
+        let g = groups[gi]
+        let grp_plugin_uuid = if (!g.actions.is_empty() && !g.actions[0u64].plugin_uuid.trim().is_empty()) {
+            g.actions[0u64].plugin_uuid.clone()
+        } else {
+            g.category.clone()
+        }
+        let man_opt = pc_plugin.manifest(ctrl.registry, grp_plugin_uuid)
+        let grp_base_dir = plugin_bundle_dir(ctrl, grp_plugin_uuid)
+        let prov_kind = match (man_opt) {
+            .Some(m) => match (m.provider) {
+                .Builtin => "builtin"
+                .Wasm => "wasm"
+                .StreamDeck => "sdplugin"
+            }
+            .None => "builtin"
+        }
+        let grp_has_settings = match (man_opt) {
+            .Some(m) => m.uuid == pc_builtin.OBS_PLUGIN_UUID || !m.global_settings_schema.is_empty()
+            .None => false
+        }
+        let grp_icon_uri = match (man_opt) {
+            .Some(m) => {
+                if (!m.category_icon.trim().is_empty()) {
+                    resolve_plugin_asset_uri(m.category_icon, grp_base_dir)
+                } else if (!m.icon.trim().is_empty()) {
+                    resolve_plugin_asset_uri(m.icon, grp_base_dir)
+                } else {
+                    ""
+                }
+            }
+            .None => ""
+        }
+        if (grp_icon_uri.is_empty()) {
+            for ai in 0..g.actions.len() {
+                let a = g.actions[ai]
+                if (a.hidden) { continue }
+                let adir = plugin_bundle_dir(ctrl, a.plugin_uuid)
+                if (!a.icon.trim().is_empty()) {
+                    grp_icon_uri = resolve_plugin_asset_uri(a.icon, adir)
+                    break
+                }
+                if (!a.default_image.trim().is_empty()) {
+                    grp_icon_uri = resolve_plugin_asset_uri(a.default_image, adir)
+                    break
+                }
+            }
+        }
+        let grp_fallback_icon = if (!g.actions.is_empty()) {
+            icon_for_action_uuid(g.actions[0u64].uuid)
+        } else {
+            pc_kit.IconKind.Plugins
+        }
+
+        let acts: Vec<CatalogActionVM> = []
+        for ai in 0..g.actions.len() {
+            let a = g.actions[ai]
+            if (a.hidden) { continue }
+            let adir = plugin_bundle_dir(ctrl, a.plugin_uuid)
+            let act_icon_uri = if (!a.icon.trim().is_empty()) {
+                resolve_plugin_asset_uri(a.icon, adir)
+            } else if (!a.default_image.trim().is_empty()) {
+                resolve_plugin_asset_uri(a.default_image, adir)
+            } else {
+                grp_icon_uri.clone()
+            }
+            acts.push(CatalogActionVM {
+                uuid: a.uuid.clone()
+                plugin_uuid: a.plugin_uuid.clone()
+                name: a.name.clone()
+                tooltip: a.tooltip.clone()
+                icon: .Some(icon_for_action_uuid(a.uuid))
+                icon_uri: act_icon_uri
+                hidden: false
+            })
+        }
+        let exp = match (exp_map.lookup(g.category)) {
+            .Some(b) => b
+            .None => gi == 0u64
+        }
+        next_groups.push(CatalogGroupVM {
+            plugin_uuid: grp_plugin_uuid
+            name: g.category.clone()
+            provider_kind: prov_kind
+            icon: grp_fallback_icon
+            icon_uri: grp_icon_uri
+            has_settings: grp_has_settings
+            expanded: exp
+            actions: acts
+        })
+    }
+    s.catalog_groups = next_groups
+
+    // Sync plugins overview (including WASM allowedHosts and any failed WASM loads)
+    let wasm_statuses = ctrl.wasm.plugins()
+    let wasm_hosts_by_uuid: Map<str, str> = Map.new()
+    let all_allowed_hosts: Vec<str> = []
+    let seen_hosts: Set<str> = Set.new()
+    for wi in 0..wasm_statuses.len() {
+        let ws = wasm_statuses[wi]
+        let row_hosts: Vec<str> = []
+        for hi in 0..ws.allowed_hosts.len() {
+            let h = ws.allowed_hosts[hi].trim()
+            if (h.is_empty()) { continue }
+            row_hosts.push(h.clone())
+            let hkey = std.text.ascii_lower_str(h)
+            if (!seen_hosts.contains(hkey)) {
+                let _ = seen_hosts.insert(hkey)
+                all_allowed_hosts.push(h)
+            }
+        }
+        for ui in 0..ws.user_allowed_hosts.len() {
+            let h = ws.user_allowed_hosts[ui].trim()
+            if (h.is_empty()) { continue }
+            row_hosts.push(h.clone())
+            let hkey = std.text.ascii_lower_str(h)
+            if (!seen_hosts.contains(hkey)) {
+                let _ = seen_hosts.insert(hkey)
+                all_allowed_hosts.push(h)
+            }
+        }
+        wasm_hosts_by_uuid.insert(ws.uuid.clone(), std.text.join(row_hosts, ", "))
+    }
+
+    let all_mans = pc_plugin.all_manifests(ctrl.registry)
+    let next_plugins: Vec<PluginRowVM> = []
+    let seen_plugin_uuids: Set<str> = Set.new()
+    for i in 0..all_mans.len() {
+        let m = all_mans[i]
+        let _ = seen_plugin_uuids.insert(m.uuid.clone())
+        let enabled = ctrl.is_plugin_enabled(m.uuid)
+        let kind_lbl = match (m.provider) {
+            .Builtin => "Built-in"
+            .StreamDeck => ".sdPlugin"
+            .Wasm => "WASM"
+        }
+        let st_lbl = match (ctrl.plugin_status(m.uuid)) {
+            .Required => "Required"
+            .Enabled => "Active"
+            .Disabled => "Disabled"
+            .Error { message } => message
+        }
+        let hosts_lbl = match (wasm_hosts_by_uuid.lookup(m.uuid)) {
+            .Some(h) => h
+            .None => if (m.uuid == pc_builtin.OBS_PLUGIN_UUID) {
+                ctrl.builtins.obs.status.address.clone()
+            } else {
+                ""
+            }
+        }
+        next_plugins.push(PluginRowVM {
+            uuid: m.uuid.clone()
+            name: m.name.clone()
+            kind_label: kind_lbl
+            description: m.description.clone()
+            action_count: m.actions.len()
+            enabled
+            required: m.required
+            allowed_hosts: hosts_lbl
+            is_sdplugin: m.provider is .StreamDeck
+            pi_url: ""
+            status_label: st_lbl
+            icon_uri: resolve_manifest_icon_uri(ctrl, m)
+            has_settings: m.uuid == pc_builtin.OBS_PLUGIN_UUID || !m.global_settings_schema.is_empty()
+        })
+    }
+    for wi in 0..wasm_statuses.len() {
+        let ws = wasm_statuses[wi]
+        if (seen_plugin_uuids.contains(ws.uuid)) { continue }
+        let err_lbl = if (!ws.error.is_empty()) {
+            "Error: ${ws.error}"
+        } else {
+            pc_wasm.plugin_run_state_str(ws.state)
+        }
+        let hosts_lbl = match (wasm_hosts_by_uuid.lookup(ws.uuid)) {
+            .Some(h) => h
+            .None => ""
+        }
+        next_plugins.push(PluginRowVM {
+            uuid: ws.uuid.clone()
+            name: ws.name.clone()
+            kind_label: "WASM"
+            description: ws.path.clone()
+            action_count: std.num.max<i64>(0, ws.action_count).to_u64()
+            enabled: ws.state is .Running
+            required: false
+            allowed_hosts: hosts_lbl
+            is_sdplugin: false
+            pi_url: ""
+            status_label: err_lbl
+            icon_uri: ""
+            has_settings: false
+        })
+    }
+    s.plugins = next_plugins
+    s.plugin_configs = rebuild_plugin_configs(ctrl, s.plugin_configs.view_of(), false)
+    if (!s.plugin_configs.is_empty()) {
+        let found_sel = for pci in 0..s.plugin_configs.len() {
+            if (s.plugin_configs[pci].uuid == s.selected_plugin_cfg_uuid) {
+                break true
+            }
+        } else {
+            false
+        }
+        if (!found_sel) {
+            s.selected_plugin_cfg_uuid = s.plugin_configs[0u64].uuid.clone()
+        }
+    } else {
+        s.selected_plugin_cfg_uuid = ""
+    }
+    s.wasm_allowed_hosts = std.text.join(all_allowed_hosts, ", ")
+    s.wasm_extra_paths = std.text.join(ctrl.wasm.host_config.extra_paths, ", ")
+
+    // Sync installed icon packs (replace stale docshots fixture data)
+    let installed_packs = ctrl.icon_packs.list_packs()
+    let next_packs: Vec<IconPackVM> = []
+    for ipi in 0..installed_packs.len() {
+        let pk = installed_packs[ipi]
+        next_packs.push(IconPackVM {
+            id: pk.manifest.id.clone()
+            name: pk.manifest.name.clone()
+            version: pk.manifest.version.clone()
+            author: pk.manifest.author.clone()
+            license: pk.manifest.license.clone()
+            icon_count: pk.manifest.icons.len()
+            description: pk.manifest.attribution.clone()
+            verified: true
+        })
+    }
+    s.icon_packs = next_packs
+
+    // Sync OBS & WebDeck status
+    let obs_addr = ctrl.builtins.obs.status.address.trim()
+    if (!obs_addr.is_empty()) {
+        let parts = obs_addr.split(":")
+        if (parts.len() == 2u64) {
+            s.obs_host = parts[0u64].clone()
+            s.obs_port = parts[1u64].clone()
+        }
+    }
+    let obs_conn = ctrl.builtins.obs.status.state is .Connected
+    s.obs_connected = obs_conn
+    s.obs_status_text = if (obs_conn) {
+        if (!ctrl.builtins.obs.status.obs_version.is_empty()) {
+            "Live (${ctrl.builtins.obs.status.obs_version})"
+        } else {
+            "Live"
+        }
+    } else {
+        "Offline"
+    }
+
+    let wd_st = ctrl.webdeck_status(now_ms)
+    s.webdeck_running = wd_st.running
+    s.webdeck_enabled = ctrl.webdeck.cfg.enabled
+    s.webdeck_port = "${ctrl.webdeck.cfg.port}"
+    let pref_host = ctrl.webdeck.cfg.preferred_host.trim()
+    s.webdeck_bind_idx = if (ctrl.webdeck.cfg.bind_mode == .Localhost) {
+        1u64
+    } else if (!pref_host.is_empty()) {
+        2u64
+    } else {
+        0u64
+    }
+    let next_ifaces: Vec<str> = ["Auto (All LAN Interfaces)"]
+    let sel_iface_idx: u64 = 0u64
+    let has_loopback = false
+    for ai in 0..ctrl.webdeck_addrs.len() {
+        let a = ctrl.webdeck_addrs[ai]
+        if (a.ip == "127.0.0.1") { has_loopback = true }
+        let idx = next_ifaces.len()
+        next_ifaces.push("${a.ip} (${a.name})")
+        if (!pref_host.is_empty() && a.ip == pref_host) {
+            sel_iface_idx = idx
+        }
+    }
+    if (!has_loopback) {
+        let idx = next_ifaces.len()
+        next_ifaces.push("127.0.0.1 (Loopback)")
+        if (pref_host == "127.0.0.1") {
+            sel_iface_idx = idx
+        }
+    }
+    s.webdeck_ifaces = next_ifaces
+    s.webdeck_iface_idx = if (sel_iface_idx < s.webdeck_ifaces.len()) { sel_iface_idx } else { 0u64 }
+    s.webdeck_access_url = wd_st.access_url.clone()
+    s.webdeck_fingerprint = wd_st.host_fingerprint.clone()
+    s.webdeck_pairing_open = wd_st.pairing_open
+    s.webdeck_pin = wd_st.pin.clone()
+    s.webdeck_pin_expires = if (wd_st.pairing_open && wd_st.pairing_expires_at_ms > now_ms) {
+        let rem_s = (wd_st.pairing_expires_at_ms - now_ms) / 1000u64
+        "Expires in ~${rem_s}s"
+    } else {
+        ""
+    }
+    s.webdeck_pair_url = wd_st.pair_url.clone()
+    refresh_webdeck_qr_cache(mut s)
+    match wd_st.pending_pair {
+        .Some(pp) => {
+            s.webdeck_pending_attempt_id = pp.attempt_id.clone()
+            s.webdeck_pending_device = pp.device_name.clone()
+            s.webdeck_pending_sas = pp.sas.clone()
+            s.webdeck_pending_fp = pp.client_fingerprint.clone()
+        }
+        .None => {
+            s.webdeck_pending_attempt_id = ""
+            s.webdeck_pending_device = ""
+            s.webdeck_pending_sas = ""
+            s.webdeck_pending_fp = ""
+        }
+    }
+    s.webdeck_connected = wd_st.connected_clients
+
+    // Sync real paired devices (replace stale docshots fixture entries)
+    let online_devs: Set<str> = Set.new()
+    ctrl.webdeck.sessions.for_each { _sid, sess =>
+        let _ = online_devs.insert(sess.device_id.clone())
+    }
+    let next_devs: Vec<DeviceRowVM> = []
+    for di in 0..ctrl.webdeck.cfg.devices.len() {
+        let dev = ctrl.webdeck.cfg.devices[di]
+        let is_online = online_devs.contains(dev.id)
+        let prof_lbl = if (!dev.profile_id.is_empty()) {
+            match pc_deck.find_profile_index(ctrl.deck.config, dev.profile_id) {
+                .Some(pi) => ctrl.deck.config.profiles[pi].name.clone()
+                .None => dev.profile_id.clone()
+            }
+        } else {
+            snap.active_profile_name.clone()
+        }
+        let vp_lbl = if (dev.follow_host) {
+            "Following Host"
+        } else {
+            "Page ${dev.page_index + 1}"
+        }
+        next_devs.push(DeviceRowVM {
+            id: dev.id.clone()
+            name: dev.name.clone()
+            fingerprint: dev.fingerprint.clone()
+            connected: is_online
+            last_seen: dev.last_seen.clone()
+            profile_label: prof_lbl
+            viewport_label: vp_lbl
+            follow_host: dev.follow_host
+        })
+    }
+    s.webdeck_devices = next_devs
+
+    // Sync Node runtime info
+    s.node_ready = ctrl.node_info.usable
+    s.node_label = if (ctrl.node_info.usable) {
+        if (!ctrl.node_info.source.is_empty()) {
+            "Node.js ${ctrl.node_info.version} (${ctrl.node_info.source})"
+        } else {
+            "Node.js ${ctrl.node_info.version} ready"
+        }
+    } else if (!ctrl.node_info.error.is_empty()) {
+        ctrl.node_info.error.clone()
+    } else {
+        "Node.js not found"
+    }
+
+    // Sync logs
+    let log_snap = ctrl.log_snapshot()
+    let next_logs: Vec<LogRowVM> = []
+    for li in 0..log_snap.len() {
+        let e = log_snap[li]
+        next_logs.push(LogRowVM {
+            seq: e.seq
+            timestamp: "${e.timestamp_ms}"
+            level: pc_app.log_level_badge(e.level)
+            source: e.source.clone()
+            message: e.message.clone()
+        })
+    }
+    s.logs = next_logs
+
+    // Sync app update banner
+    match (ctrl.app_update) {
+        .Some(.UpdateAvailable { latest, release_notes, .. }) => {
+            s.update_available = true
+            s.update_latest_version = latest.clone()
+            s.update_notes = release_notes.clone()
+        }
+        .Some(_) => ()
+        .None => ()
+    }
+}
+
+/// Process queued PendingCmd items against the live AppController.
+pub fn process_pending_cmds(mut s: DesktopState, mut ctrl: pc_app.AppController) needs {
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Clock,
+    std.sys.Dns,
+    std.sys.Process,
+    std.sys.Random,
+    std.sys.Net,
+    pc_tls.TlsSys,
+    pc_secrets.SecretsSys,
+    pc_audio.WinAudioSys,
+    pc_audio.PulseAudioSys,
+    pc_audio.AudioCodecSys,
+    pc_platform.HotkeySys,
+    pc_platform.PlatformDriverSys,
+    pc_platform.TraySys,
+    pc_platform.WebView2Sys,
+    pc_wasm.WasmSys,
+} {
+    let cmds = std.mem.take(mut s.pending_cmds)
+    if (cmds.is_empty()) { return }
+    let changed = false
+
+    for i in 0..cmds.len() {
+        let cmd = cmds[i]
+        match (cmd) {
+            .None => ()
+            .Quit => { s.want_quit = true }
+            .SaveConfig => {
+                ctrl.save_config_fast() catch {
+                    pc_app.AppError { message } => set_toast(mut s, "Save failed: $message", true)
+                }
+            }
+            .Undo => {
+                if (ctrl.undo()) { changed = true }
+            }
+            .Redo => {
+                if (ctrl.redo()) { changed = true }
+            }
+            .SelectProfile { index } => {
+                let snap = ctrl.snapshot()
+                if (index < snap.profiles.len()) {
+                    ctrl.select_profile(snap.profiles[index].id) catch {
+                        pc_app.AppError { message } => set_toast(mut s, message, true)
+                    }
+                    changed = true
+                }
+            }
+            .CreateProfile { name } => {
+                let _ = ctrl.create_profile(name, pc_deck.GridSize { cols: s.grid_cols, rows: s.grid_rows }, 4) catch {
+                    pc_app.AppError { message } => {
+                        set_toast(mut s, message, true)
+                        ""
+                    }
+                }
+                changed = true
+            }
+            .ResizeGrid { cols, rows } => {
+                ctrl.resize_grid(pc_deck.GridSize { cols, rows }) catch {
+                    pc_app.AppError { message } => set_toast(mut s, message, true)
+                }
+                changed = true
+            }
+            .PrevPage => {
+                let _ = ctrl.prev_page(true)
+                changed = true
+            }
+            .NextPage => {
+                let _ = ctrl.next_page(true)
+                changed = true
+            }
+            .GoPage { index } => {
+                ctrl.go_to_page((index + 1u64).to_i64()) catch {
+                    pc_app.AppError { message } => set_toast(mut s, message, true)
+                }
+                changed = true
+            }
+            .AddPage => {
+                let _ = ctrl.add_page("")
+                changed = true
+            }
+            .BackFolder => {
+                let _ = ctrl.close_folder()
+                changed = true
+            }
+            .TriggerSlot { row, col } => {
+                ctrl.trigger_slot(pc_deck.Coordinates { row, col }) catch {
+                    pc_app.AppError { message } => set_toast(mut s, message, true)
+                }
+                changed = true
+            }
+            .ClearSlot { row, col } => {
+                let _ = ctrl.clear_slot(pc_deck.Coordinates { row, col })
+                changed = true
+            }
+            .RotateDial { index, ticks } => {
+                ctrl.rotate_dial(index, ticks) catch {
+                    pc_app.AppError { message } => set_toast(mut s, message, true)
+                }
+                changed = true
+            }
+            .PushDial { index } => {
+                ctrl.push_dial(index) catch {
+                    pc_app.AppError { message } => set_toast(mut s, message, true)
+                }
+                changed = true
+            }
+            .AssignAction { action_uuid } => {
+                if (s.selection is .Keypad { row, col }) {
+                    let _ = ctrl.assign_slot(pc_deck.Coordinates { row, col }, action_uuid, "") catch {
+                        pc_app.AppError { message } => {
+                            set_toast(mut s, message, true)
+                            pc_deck.new_slot("", "")
+                        }
+                    }
+                    changed = true
+                }
+            }
+            .SaveInspector => {
+                if (s.selection is .Keypad { row, col }) {
+                    let c = pc_deck.Coordinates { row, col }
+                    if (ctrl.snapshot().slots.lookup(pc_deck.slot_key(c)) is .Some(rs)) {
+                        if (rs.config is .Some(cfg)) {
+                            let next = pc_deck.clone_slot(cfg)
+                            next.title = s.inspector_title.clone()
+                            next.color = s.inspector_accent_hex.clone()
+                            next.hotkey = s.inspector_hotkey.clone()
+                            ctrl.update_slot(c, next) catch {
+                                pc_app.AppError { message } => set_toast(mut s, message, true)
+                            }
+                            changed = true
+                        }
+                    }
+                }
+            }
+            .TogglePlugin { uuid, enabled } => {
+                ctrl.set_plugin_enabled(uuid, enabled) catch {
+                    pc_app.AppError { message } => set_toast(mut s, message, true)
+                }
+                changed = true
+            }
+            .ReloadPlugins => {
+                let _ = ctrl.probe_node_runtime()
+                let wc = ctrl.wasm_reload()
+                let _ = ctrl.wasm_start_running()
+                ctrl.wasm_notify_all_profile_slots()
+                let sc = ctrl.sdplugin_reload()
+                ctrl.sync_external_plugins()
+                set_toast(mut s, "Reloaded $wc WASM, $sc .sdPlugin(s)", false)
+                changed = true
+            }
+            .OpenActionPI { plugin_uuid: _, action_uuid: _ } => {
+                if (s.selection is .Keypad { row, col }) {
+                    let _pi_ok = try {
+                        let _ = ctrl.sdplugin_open_pi(pc_deck.Coordinates { row, col })?
+                        true
+                    } catch {
+                        pc_app.AppError { message } => {
+                            set_toast(mut s, "PI open: $message", true)
+                            false
+                        }
+                    }
+                }
+            }
+            .ObsConnect => {
+                let port = std.num.parse_i64(s.obs_port.trim()) catch {
+                    std.Malformed { .. } => pc_builtin.OBS_DEFAULT_PORT
+                    std.Overflow { .. } => pc_builtin.OBS_DEFAULT_PORT
+                }
+                let eff_host = if (s.obs_host.trim().is_empty()) { pc_builtin.OBS_DEFAULT_HOST } else { s.obs_host.trim() }
+                let eff_port = if (port > 0 && port <= 65535) { port } else { pc_builtin.OBS_DEFAULT_PORT }
+                let obs_cfg = pc_builtin.ObsConnectionConfig {
+                    host: eff_host,
+                    port: eff_port,
+                    auto_connect: s.obs_auto_reconnect,
+                }
+                let pw_opt = if (!s.obs_password.is_empty() && s.obs_password != "••••••••") {
+                    s.obs_password.clone()
+                } else {
+                    ""
+                }
+                if (!pw_opt.is_empty()) {
+                    ctrl.builtins.obs.secrets.set(pc_builtin.OBS_SECRET_KEY_PASSWORD, pw_opt) catch {
+                        e => set_toast(mut s, "OBS password save: $e", true)
+                    }
+                }
+                let obs_settings = pc_builtin.obs_connection_config_to_settings(obs_cfg)
+                ctrl.apply_plugin_global_settings(pc_builtin.OBS_PLUGIN_UUID, obs_settings)
+                let _ = try { ctrl.save_config_fast()?; true } catch {
+                    pc_app.AppError { message } => {
+                        set_toast(mut s, "Save config: $message", true)
+                        false
+                    }
+                }
+                pc_builtin.obs_connect(mut ctrl.builtins.obs, obs_cfg, 1500) catch {
+                    pc_builtin.BuiltinError { message } => set_toast(mut s, "OBS connect failed: $message", true)
+                }
+                ctrl.obs_refresh_all_slot_visuals()
+                changed = true
+            }
+            .ObsDisconnect => {
+                pc_builtin.obs_disconnect(mut ctrl.builtins.obs)
+                ctrl.obs_refresh_all_slot_visuals()
+                changed = true
+            }
+            .WebDeckSaveApply => {
+                ctrl.refresh_webdeck_lan_addrs()
+                ctrl.webdeck.cfg.enabled = s.webdeck_enabled
+                ctrl.webdeck.cfg.bind_mode = if (s.webdeck_bind_idx == 1u64) { .Localhost } else { .Lan }
+                if (s.webdeck_bind_idx == 1u64 || s.webdeck_iface_idx == 0u64 || s.webdeck_iface_idx >= s.webdeck_ifaces.len()) {
+                    ctrl.webdeck.cfg.preferred_host = ""
+                } else {
+                    let chosen = s.webdeck_ifaces[s.webdeck_iface_idx]
+                    let parts = chosen.split(" (")
+                    let ip_part = if (!parts.is_empty()) { parts[0u64].trim() } else { chosen.trim() }
+                    ctrl.webdeck.cfg.preferred_host = ip_part
+                }
+                let parsed_port = std.num.parse_i64(s.webdeck_port.trim()) catch {
+                    std.Malformed { .. } => ctrl.webdeck.cfg.port
+                    std.Overflow { .. } => ctrl.webdeck.cfg.port
+                }
+                if (parsed_port > 0 && parsed_port <= 65535) {
+                    ctrl.webdeck.cfg.port = parsed_port
+                }
+                if (s.webdeck_enabled) {
+                    let _ = try {
+                        let _ = ctrl.webdeck_start(.None)?
+                        true
+                    } catch {
+                        pc_app.AppError { message } => {
+                            set_toast(mut s, message, true)
+                            false
+                        }
+                    }
+                } else {
+                    ctrl.webdeck_stop()
+                }
+                let _ = try {
+                    ctrl.save_webdeck_config()?
+                    true
+                } catch {
+                    pc_app.AppError { message } => {
+                        set_toast(mut s, "Save WebDeck: $message", true)
+                        false
+                    }
+                }
+                changed = true
+            }
+            .WebDeckNewPin => {
+                let now_ms = std.sys.Clock.now() / 1_000_000u64
+                let _pin_ok = try {
+                    let _ = ctrl.webdeck_open_pairing(now_ms, 0u64)?
+                    true
+                } catch {
+                    pc_app.AppError { message } => {
+                        set_toast(mut s, message, true)
+                        false
+                    }
+                }
+                changed = true
+            }
+            .WebDeckClosePairing => {
+                ctrl.webdeck_close_pairing()
+                changed = true
+            }
+            .WebDeckApprovePair { attempt_id } => {
+                let now_ms = std.sys.Clock.now() / 1_000_000u64
+                match ctrl.webdeck.resolve_pending_pair(attempt_id, true, now_ms, "") {
+                    .Ok(dev_id) => {
+                        if (!dev_id.is_empty()) {
+                            let _ = try {
+                                ctrl.save_webdeck_config()?
+                                true
+                            } catch {
+                                pc_app.AppError { message } => {
+                                    set_toast(mut s, "Save WebDeck: $message", true)
+                                    false
+                                }
+                            }
+                            set_toast(mut s, "Paired device approved", false)
+                        } else {
+                            set_toast(mut s, "Approved — waiting for device confirmation", false)
+                        }
+                    }
+                    .Err(msg) => {
+                        set_toast(mut s, "Pairing approve failed: $msg", true)
+                    }
+                }
+                changed = true
+            }
+            .WebDeckDenyPair { attempt_id } => {
+                let now_ms = std.sys.Clock.now() / 1_000_000u64
+                match ctrl.webdeck.resolve_pending_pair(attempt_id, false, now_ms, "") {
+                    .Ok(_) => set_toast(mut s, "Pairing request denied", false)
+                    .Err(msg) => set_toast(mut s, "Pairing deny failed: $msg", true)
+                }
+                changed = true
+            }
+            .WebDeckRevokeDevice { device_id } => {
+                let _ = ctrl.webdeck_revoke_device(device_id)
+                let _ = try {
+                    ctrl.save_webdeck_config()?
+                    true
+                } catch {
+                    pc_app.AppError { message } => {
+                        set_toast(mut s, "Save WebDeck: $message", true)
+                        false
+                    }
+                }
+                changed = true
+            }
+            .ReloadIconPacks => {
+                ctrl.reload_icon_packs() catch {
+                    pc_app.AppError { message } => set_toast(mut s, message, true)
+                }
+            }
+            .CopyText { text } => {
+                let _ = pc_platform.clipboard_set(text)
+            }
+            .ClearLogs => {
+                ctrl.log_clear()
+                changed = true
+            }
+            .SaveDesktopPrefs => {
+                ctrl.set_allow_actions_while_locked(s.allow_while_locked)
+                let prefs: Map<str, std.json.Value> = Map.new()
+                prefs.insert("keepInTrayOnClose", .Bool { value: s.keep_in_tray_on_close })
+                prefs.insert("startMinimizedToTray", .Bool { value: s.start_minimized_to_tray })
+                ctrl.apply_plugin_global_settings(DESKTOP_PREFS_PLUGIN_UUID, prefs)
+                pc_platform.set_keep_in_tray(s.keep_in_tray_on_close)
+                let _ = try { ctrl.save_config_fast()?; true } catch {
+                    pc_app.AppError { message } => {
+                        set_toast(mut s, "Save prefs: $message", true)
+                        false
+                    }
+                }
+            }
+            .SavePluginConfig { plugin_uuid } => {
+                let found_idx: Option<u64> = .None
+                for pi in 0..s.plugin_configs.len() {
+                    if (s.plugin_configs[pi].uuid == plugin_uuid) {
+                        found_idx = .Some(pi)
+                        break
+                    }
+                }
+                if (found_idx is .Some(pi)) {
+                    let pc = s.plugin_configs[pi].clone()
+                    let persisted: Map<str, std.json.Value> = Map.new()
+                    let live_map: Map<str, std.json.Value> = Map.new()
+                    for fi in 0..pc.fields.len() {
+                        let f = pc.fields[fi]
+                        if (f.field_type == .Info || f.field_type == .Button || f.field_type == .Link) {
+                            continue
+                        }
+                        if (f.field_type == .Password) {
+                            let sk = plugin_secret_key(plugin_uuid, f.key)
+                            if (f.clear_secret) {
+                                let _ = ctrl.secrets.delete(sk)
+                                s.plugin_configs[pi].fields[fi].has_saved_secret = false
+                                s.plugin_configs[pi].fields[fi].clear_secret = false
+                                s.plugin_configs[pi].fields[fi].value = ""
+                            } else if (!f.value.is_empty()) {
+                                ctrl.secrets.set(sk, f.value) catch {
+                                    e => set_toast(mut s, "Keyring save failed: $e", true)
+                                }
+                                live_map.insert(f.key.clone(), .Str { value: f.value.clone() })
+                                s.plugin_configs[pi].fields[fi].has_saved_secret = true
+                                s.plugin_configs[pi].fields[fi].value = ""
+                            } else if (f.has_saved_secret) {
+                                if (ctrl.secrets.get(sk) is .Ok(existing_val)) {
+                                    live_map.insert(f.key.clone(), .Str { value: existing_val })
+                                }
+                            }
+                        } else {
+                            let jv = display_str_to_json_val(f.field_type, f.value)
+                            persisted.insert(f.key.clone(), jv.clone())
+                            live_map.insert(f.key.clone(), jv)
+                        }
+                    }
+                    ctrl.apply_plugin_global_settings(plugin_uuid, persisted)
+                    if (ctrl.wasm.instances.contains(plugin_uuid)) {
+                        ctrl.wasm.set_global_settings(plugin_uuid, live_map)
+                        let eff_hosts = match ctrl.wasm.instances.get_view(plugin_uuid) {
+                            .Some(inst) => ctrl.wasm.effective_allowed_hosts(plugin_uuid, inst.allowed_hosts.view_of()),
+                            .None => [],
+                        }
+                        let _ = ctrl.wasm.on_global_settings_changed_with_http(plugin_uuid, live_map) { req =>
+                            pc_wasm.execute_live_http(eff_hosts.view_of(), req)
+                        }
+                        let _ = ctrl.wasm_drain_outputs()
+                    }
+                    s.plugin_configs[pi].dirty = false
+                    let _ = try { ctrl.save_config_fast()?; true } catch {
+                        pc_app.AppError { message } => {
+                            set_toast(mut s, "Save config: $message", true)
+                            false
+                        }
+                    }
+                    changed = true
+                }
+            }
+            .ResetPluginConfigDefaults { plugin_uuid } => {
+                for pi in 0..s.plugin_configs.len() {
+                    if (s.plugin_configs[pi].uuid == plugin_uuid) {
+                        for fi in 0..s.plugin_configs[pi].fields.len() {
+                            let ft = s.plugin_configs[pi].fields[fi].field_type
+                            if (ft == .Info || ft == .Button || ft == .Link) { continue }
+                            if (ft == .Password) {
+                                s.plugin_configs[pi].fields[fi].value = ""
+                                s.plugin_configs[pi].fields[fi].clear_secret = true
+                            } else {
+                                s.plugin_configs[pi].fields[fi].value = s.plugin_configs[pi].fields[fi].default_value.clone()
+                            }
+                        }
+                        s.plugin_configs[pi].dirty = true
+                        break
+                    }
+                }
+            }
+            .InvokePluginConfigButton { plugin_uuid, action_key } => {
+                let live_map: Map<str, std.json.Value> = Map.new()
+                for pi in 0..s.plugin_configs.len() {
+                    if (s.plugin_configs[pi].uuid == plugin_uuid) {
+                        for fi in 0..s.plugin_configs[pi].fields.len() {
+                            let f = s.plugin_configs[pi].fields[fi]
+                            if (f.field_type == .Info || f.field_type == .Button || f.field_type == .Link) { continue }
+                            if (f.field_type == .Password) {
+                                if (!f.value.is_empty()) {
+                                    live_map.insert(f.key.clone(), .Str { value: f.value.clone() })
+                                } else if (f.has_saved_secret) {
+                                    let sk = plugin_secret_key(plugin_uuid, f.key)
+                                    if (ctrl.secrets.get(sk) is .Ok(v)) {
+                                        live_map.insert(f.key.clone(), .Str { value: v })
+                                    }
+                                }
+                            } else {
+                                live_map.insert(f.key.clone(), display_str_to_json_val(f.field_type, f.value))
+                            }
+                        }
+                        break
+                    }
+                }
+                ctrl.wasm_config_action(plugin_uuid, action_key, live_map) catch {
+                    pc_app.AppError { message } => set_toast(mut s, "Action failed: $message", true)
+                }
+                if (ctrl.wasm.take_actions_changed()) {
+                    ctrl.sync_external_plugins()
+                    ctrl.wasm_notify_all_profile_slots()
+                }
+                changed = true
+            }
+            .OpenUrl { url } => {
+                let trimmed = url.trim()
+                if (trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
+                    pc_platform.open_url(trimmed) catch {
+                        pc_platform.DriverError { message } => set_toast(mut s, "Open URL failed: $message", true)
+                    }
+                }
+            }
+            _ => ()
+        }
+    }
+
+    if (changed) {
+        let now_ms = std.sys.Clock.now() / 1_000_000u64
+        sync_state_from_controller(mut s, ctrl, now_ms)
+        hydrate_plugin_config_secrets(mut s, mut ctrl)
+    }
+}

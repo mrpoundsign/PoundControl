@@ -1,0 +1,1162 @@
+namespace pc_app
+
+// Comprehensive isolated integration tests for pc-app.
+// Strictly uses MemoryStore / MemFs / Random.Fixed / memory secrets —
+// never touches real ~/.config, OS keyrings, audio hardware, or external networks.
+
+fn fixed_seed() -> [u8; 32] {
+    let s: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 {
+        s[i] = (i + 1u64).to_u8()
+    }
+    s
+}
+
+fn close_test_ctrl(move ctrl: AppController) needs {
+    pc_tls.TlsSys,
+    pc_platform.WebView2Sys,
+    pc_platform.HotkeySys,
+    pc_wasm.WasmSys,
+    std.sys.Net,
+} {
+    controller_close(move ctrl)
+}
+
+fn make_mem_ctrl() -> AppController fails { AppError } {
+    provide { std.sys.Random.Fixed } {
+        new_app_controller_memory(.None, "TestStudio", .Some(fixed_seed()))?
+    }
+}
+
+fn make_sd_bundle(uuid: str, action_uuid: str, hidden: bool) -> pc_sdplugin.LoadedBundle {
+    let desc = pc_plugin.ActionDescriptor {
+        uuid: action_uuid.clone(),
+        plugin_uuid: uuid.clone(),
+        name: "Test SD Action",
+        category: "Stream Deck Test",
+        tooltip: "Runs test action",
+        icon: "",
+        default_title: "",
+        default_color: "",
+        default_image: "data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='16' height='16'></svg>",
+        hide_title: false,
+        hidden,
+        controllers: [.Keypad],
+        settings_schema: [],
+        provider: .StreamDeck,
+    }
+    let sd_man = pc_sdplugin.SDManifest {
+        uuid: uuid.clone(),
+        name: "Test SD Plugin",
+        version: "1.2.3",
+        author: "Tester",
+        description: "Bundle for pc-app tests",
+        icon: "",
+        category: "Stream Deck Test",
+        category_icon: "",
+        code_path: "",
+        code_path_win: "",
+        code_path_mac: "",
+        code_path_linux: "",
+        property_inspector_path: "",
+        sdk_version: 2,
+        nodejs: .None,
+        os_list: [],
+        actions: [],
+    }
+    pc_sdplugin.LoadedBundle {
+        uuid: uuid.clone(),
+        dir: "/virtual/sd/test.sdPlugin",
+        code_path: "",
+        code_abs_path: "",
+        is_node: false,
+        min_node_major: 0,
+        manifest: sd_man,
+        actions: [desc],
+        action_pi: Map.new(),
+    }
+}
+
+fn test_json_obj(pairs: [(str, std.json.Value)]) -> Map<str, std.json.Value> {
+    let m: Map<str, std.json.Value> = Map.new()
+    for (k, v) in pairs {
+        m.insert(k.clone(), v.clone())
+    }
+    m
+}
+
+test "controller init registers 33 builtin actions and respects required core plugin" {
+    provide { pc_tls.TlsSys, pc_platform.WebView2Sys, pc_platform.HotkeySys, pc_wasm.WasmSys, std.sys.Host } {
+    let ctrl = make_mem_ctrl() catch {
+        AppError { message } => {
+            dbg(message)
+            assert false
+            return
+        }
+    }
+    let snap = ctrl.snapshot()
+    assert snap.plugin_count == 4u64
+    assert snap.action_count == 33u64
+    assert snap.catalog_action_count == 33u64
+    assert snap.profiles.len() == 1u64
+    assert snap.active_profile_name == "Default"
+    assert snap.grid.cols == 5 && snap.grid.rows == 3
+    assert snap.dials == 4
+
+    assert ctrl.plugin_status(pc_builtin.CORE_PLUGIN_UUID) == .Required
+    assert ctrl.is_plugin_enabled(pc_builtin.OBS_PLUGIN_UUID)
+
+    // Core is required and cannot be disabled.
+    let core_disable_err = false
+    ctrl.set_plugin_enabled(pc_builtin.CORE_PLUGIN_UUID, false) catch {
+        AppError { .. } => core_disable_err = true
+    }
+    assert core_disable_err
+    assert ctrl.is_plugin_enabled(pc_builtin.CORE_PLUGIN_UUID)
+
+    // OBS can be disabled and re-enabled cleanly.
+    ctrl.set_plugin_enabled(pc_builtin.OBS_PLUGIN_UUID, false) catch { _ => assert false }
+    assert !ctrl.is_plugin_enabled(pc_builtin.OBS_PLUGIN_UUID)
+    assert ctrl.deck.config.disabled_plugins.contains(pc_builtin.OBS_PLUGIN_UUID)
+    assert ctrl.snapshot().action_count == 21u64
+    ctrl.set_plugin_enabled(pc_builtin.OBS_PLUGIN_UUID, true) catch { _ => assert false }
+    assert ctrl.is_plugin_enabled(pc_builtin.OBS_PLUGIN_UUID)
+    assert ctrl.snapshot().action_count == 33u64
+
+    close_test_ctrl(move ctrl)
+    }
+}
+
+test "profile page folder navigation and undo redo" {
+    provide { pc_tls.TlsSys, pc_platform.WebView2Sys, pc_platform.HotkeySys, pc_wasm.WasmSys, std.sys.Host } {
+    let ctrl = make_mem_ctrl() catch {
+        AppError { message } => {
+            dbg(message)
+            assert false
+            return
+        }
+    }
+    provide { std.sys.Random.Fixed } {
+        let p2_id = ctrl.create_profile("Streaming", pc_deck.GridSize { cols: 4, rows: 3 }, 2) catch {
+            AppError { message } => {
+                dbg(message)
+                assert false
+                close_test_ctrl(move ctrl)
+                return
+            }
+        }
+        assert !p2_id.is_empty()
+        assert ctrl.can_undo()
+        ctrl.select_profile(p2_id) catch { _ => assert false }
+        assert ctrl.snapshot().active_profile_name == "Streaming"
+        assert ctrl.snapshot().grid.cols == 4
+
+        let _ = ctrl.add_page("Alerts")
+        assert ctrl.snapshot().page_count == 2u64
+        assert ctrl.next_page(true)
+        assert ctrl.snapshot().page_index == 1
+        assert ctrl.prev_page(true)
+        assert ctrl.snapshot().page_index == 0
+
+        let fid = ctrl.create_folder("Audio")
+        ctrl.open_folder(fid, "Audio") catch { _ => assert false }
+        assert ctrl.snapshot().in_folder
+        // Auto-back tile appears at (0,0) inside an empty folder.
+        let .Some(back) = ctrl.snapshot().slots.lookup("0,0") else {
+            assert false
+            close_test_ctrl(move ctrl)
+            return
+        }
+        assert back.auto_back
+
+        // Triggering auto-back closes the folder cleanly.
+        ctrl.trigger_slot_pure(pc_deck.Coordinates { row: 0, col: 0 }) catch { _ => assert false }
+        assert !ctrl.snapshot().in_folder
+
+        assert ctrl.undo()
+        assert ctrl.redo()
+    }
+    close_test_ctrl(move ctrl)
+    }
+}
+
+test "slot assignment counter multi-action sequencing and recursion guard" {
+    provide { pc_tls.TlsSys, pc_platform.WebView2Sys, pc_platform.HotkeySys, pc_wasm.WasmSys, std.sys.Host } {
+    let ctrl = make_mem_ctrl() catch {
+        AppError { message } => {
+            dbg(message)
+            assert false
+            return
+        }
+    }
+    provide { std.sys.Random.Fixed } {
+        let c0 = pc_deck.Coordinates { row: 0, col: 0 }
+        let slot_cnt = ctrl.assign_slot(c0, pc_builtin.ACTION_COUNTER, "Hits") catch {
+            AppError { .. } => pc_deck.new_slot("", "")
+        }
+        assert !slot_cnt.context.is_empty()
+
+        ctrl.trigger_slot_pure(c0) catch { _ => assert false }
+        ctrl.trigger_slot_pure(c0) catch { _ => assert false }
+        let .Some(rs) = ctrl.snapshot().slots.lookup("0,0") else {
+            assert false
+            close_test_ctrl(move ctrl)
+            return
+        }
+        assert rs.visual.subtitle == "2"
+
+        ctrl.release_slot_pure(c0) catch { _ => assert false }
+
+        // Multi-action running two counter steps + a delay step.
+        let c1 = pc_deck.Coordinates { row: 0, col: 1 }
+        let ma = ctrl.assign_slot(c1, pc_builtin.ACTION_MULTI_ACTION, "Combo") catch {
+            AppError { .. } => pc_deck.new_slot("", "")
+        }
+        let step1 = pc_builtin.MultiActionStep {
+            id: "s1",
+            action_uuid: pc_builtin.ACTION_COUNTER,
+            settings: test_json_obj([("step", pc_builtin.json_i64(5))]),
+            delay_ms: 0,
+            disabled: false,
+        }
+        let step2 = pc_builtin.MultiActionStep {
+            id: "s2",
+            action_uuid: pc_builtin.ACTION_DELAY,
+            settings: test_json_obj([("ms", pc_builtin.json_i64(10))]),
+            delay_ms: 15,
+            disabled: false,
+        }
+        let steps_list: Vec<pc_builtin.MultiActionStep> = [step1, step2]
+        let steps_json = std.json.encode(steps_list)
+        ma.settings.insert("steps", .Str { value: steps_json })
+        ctrl.update_slot(c1, ma) catch { _ => assert false }
+        ctrl.trigger_slot_pure(c1) catch { _ => assert false }
+
+        let .Some(rs_ma) = ctrl.snapshot().slots.lookup("0,1") else {
+            assert false
+            close_test_ctrl(move ctrl)
+            return
+        }
+        assert rs_ma.visual.flash == "ok"
+
+        // Self-referencing multi-action is blocked by recursion guard.
+        let c2 = pc_deck.Coordinates { row: 0, col: 2 }
+        let bad = ctrl.assign_slot(c2, pc_builtin.ACTION_MULTI_ACTION, "Loop") catch {
+            AppError { .. } => pc_deck.new_slot("", "")
+        }
+        let loop_step = pc_builtin.MultiActionStep {
+            id: "loop",
+            action_uuid: pc_builtin.ACTION_MULTI_ACTION,
+            settings: Map.new(),
+            delay_ms: 0,
+            disabled: false,
+        }
+        // Build nested loop self-payload using same steps JSON depth-checked in core.
+        let cur_vec: Vec<pc_builtin.MultiActionStep> = [loop_step]
+        let cur_json = std.json.encode(cur_vec)
+        for _ in 0..10 {
+            let st = pc_builtin.MultiActionStep {
+                id: "n",
+                action_uuid: pc_builtin.ACTION_MULTI_ACTION,
+                settings: test_json_obj([("steps", .Str { value: cur_json })]),
+                delay_ms: 0,
+                disabled: false,
+            }
+            let next_vec: Vec<pc_builtin.MultiActionStep> = [st]
+            cur_json = std.json.encode(next_vec)
+        }
+        bad.settings.insert("steps", .Str { value: cur_json })
+        ctrl.update_slot(c2, bad) catch { _ => assert false }
+        let loop_failed = false
+        ctrl.trigger_slot_pure(c2) catch {
+            AppError { .. } => loop_failed = true
+        }
+        assert loop_failed
+
+        // Soundboard volume dial rotation & push.
+        let _ = ctrl.assign_dial(0, pc_builtin.SOUNDBOARD_ACTION_VOLUME, "SB Vol") catch {
+            AppError { .. } => pc_deck.new_slot("", "")
+        }
+        ctrl.rotate_dial_pure(0, -4) catch { _ => assert false }
+        assert ctrl.builtins.soundboard.master_volume_pct < 100
+        ctrl.push_dial_pure(0) catch { _ => assert false }
+        assert ctrl.builtins.soundboard.muted
+    }
+    close_test_ctrl(move ctrl)
+    }
+}
+
+test "hidden action filtering live sync_external_plugins and full_bleed_art tile rendering" {
+    provide { pc_tls.TlsSys, pc_platform.WebView2Sys, pc_platform.HotkeySys, pc_wasm.WasmSys, std.sys.Host } {
+    let ctrl = make_mem_ctrl() catch {
+        AppError { message } => {
+            dbg(message)
+            assert false
+            return
+        }
+    }
+    let bundle_vis = make_sd_bundle("com.example.vis", "com.example.vis.btn", false)
+    let bundle_hid = make_sd_bundle("com.example.hid", "com.example.hid.secret", true)
+
+    ctrl.sdplugin_register_bundle(bundle_vis, "tok-vis", .Running)
+    ctrl.sdplugin_register_bundle(bundle_hid, "tok-hid", .Running)
+
+    // Both actions are registered for existing slots.
+    assert ctrl.snapshot().action_count == 35u64
+    // Hidden action is excluded from catalog palette and search.
+    assert ctrl.snapshot().catalog_action_count == 34u64
+    let hid_search = ctrl.search_catalog("com.example.hid.secret")
+    assert hid_search.is_empty()
+    let vis_search = ctrl.search_catalog("com.example.vis.btn")
+    assert vis_search.len() == 1u64
+
+    // Full-bleed .sdPlugin tile renders without rounded border/outer glow.
+    provide { std.sys.Random.Fixed } {
+        let c0 = pc_deck.Coordinates { row: 0, col: 0 }
+        let sl = ctrl.assign_slot(c0, "com.example.vis.btn", "") catch {
+            AppError { .. } => pc_deck.new_slot("", "")
+        }
+        sl.title = ""
+        ctrl.update_slot(c0, sl) catch { _ => assert false }
+        let spec = ctrl.render_slot_tile_spec(c0, 144u64)
+        assert spec.full_bleed_art
+        let svg = ctrl.render_slot_tile_svg(c0, 144u64)
+        assert svg.contains("<svg")
+        assert !svg.contains("stroke-width=")
+        let rgba = ctrl.render_slot_tile_rgba(c0, 32u64)
+        assert rgba.width == 32u64 && rgba.height == 32u64
+
+        // Standard tile includes rounded card border.
+        let c1 = pc_deck.Coordinates { row: 0, col: 1 }
+        let _ = ctrl.assign_slot(c1, pc_builtin.ACTION_COUNTER, "Count") catch {
+            AppError { .. } => pc_deck.new_slot("", "")
+        }
+        let std_svg = ctrl.render_slot_tile_svg(c1, 144u64)
+        assert std_svg.contains("stroke-width=")
+
+        // Visual patch forwarding via sdplugin inbound event.
+        let patch_json = "{\"event\":\"setTitle\",\"context\":\"${sl.context}\",\"payload\":{\"title\":\"LIVE\"}}"
+        let _ = ctrl.sdplugin_handle_inbound("peer-1", patch_json) catch {
+            AppError { message } => {
+                dbg(message)
+                assert false
+                let empty: Vec<pc_sdplugin.HostEventOut> = []
+                empty
+            }
+        }
+        let .Some(updated) = ctrl.snapshot().slots.lookup("0,0") else {
+            assert false
+            close_test_ctrl(move ctrl)
+            return
+        }
+        assert updated.visual.title == "LIVE"
+        assert !updated.visual.full_bleed_art
+    }
+
+    // Live tick_pure syncs WASM catalog refresh flag.
+    ctrl.wasm.actions_changed = true
+    assert ctrl.tick_pure()
+    assert !ctrl.wasm.actions_changed
+
+    close_test_ctrl(move ctrl)
+    }
+}
+
+test "webdeck snapshot pairing URL independent viewports and wear cubic dial" {
+    provide { pc_tls.TlsSys, pc_platform.WebView2Sys, pc_platform.HotkeySys, pc_wasm.WasmSys, std.sys.Host } {
+    let ctrl = make_mem_ctrl() catch {
+        AppError { message } => {
+            dbg(message)
+            assert false
+            return
+        }
+    }
+    provide { std.sys.Random.Fixed } {
+        let p2 = ctrl.create_profile("Mobile", pc_deck.GridSize { cols: 3, rows: 2 }, 1) catch {
+            AppError { message } => {
+                dbg(message)
+                assert false
+                close_test_ctrl(move ctrl)
+                return
+            }
+        }
+        ctrl.webdeck_set_preferred_host("192.168.1.50")
+        let win = ctrl.webdeck_open_pairing(1000u64, 60000u64) catch {
+            AppError { .. } => pc_webdeck.ActivePairingWindow { id: "", pin: "", expires_at_ms: 0u64 }
+        }
+        assert win.pin.len() == 6u64
+        let status = ctrl.webdeck_status(2000u64)
+        assert status.pairing_open
+        assert status.pair_url.contains("#pair=${win.pin}")
+
+        // Seed a paired device with an independent viewport pointed at Mobile profile.
+        let dev_pub: [u8; 32] = [7u8; 32]
+        ctrl.webdeck.cfg.devices.push(pc_webdeck.PairedDevice {
+            id: "dev-watch",
+            name: "Pixel Watch",
+            public_key: pc_webdeck.base64_std_encode(dev_pub),
+            fingerprint: "AA:BB",
+            paired_at: "2026-12-30T00:00:00Z",
+            last_seen: "",
+            profile_id: p2,
+            page_index: 0,
+            folder_stack: [],
+            follow_host: false,
+        })
+
+        // Studio stays on Default while watch renders Mobile.
+        assert ctrl.snapshot().active_profile_name == "Default"
+        let watch_snap = ctrl.build_webdeck_snapshot_for_device("dev-watch")
+        assert watch_snap.active_profile_name == "Mobile"
+        assert !watch_snap.follow_host
+        assert watch_snap.grid.cols == 3
+
+        // Verify Wear OS cubic dial helper monotonicity & endpoints.
+        assert wear_dial_pct_to_volume(0.0) == 0.0
+        assert wear_dial_pct_to_volume(100.0) == 1.0
+        assert wear_volume_to_dial_pct(0.125) == 50.0
+
+        // Slot label prefers feedback.label.
+        let c0 = pc_deck.Coordinates { row: 0, col: 0 }
+        let sl = ctrl.assign_slot(c0, pc_builtin.ACTION_COUNTER, "Fallback") catch {
+            AppError { .. } => pc_deck.new_slot("", "")
+        }
+        let patch = pc_plugin.empty_visual_patch()
+        patch.feedback.insert("label", .Str { value: "FB Label" })
+        patch.feedback.insert("sublabel", .Str { value: "FB Sub" })
+        ctrl.apply_visual_patch(sl.context, patch)
+        let host_snap = ctrl.build_webdeck_snapshot()
+        let .Some(wslot) = host_snap.slots.lookup("0,0") else {
+            assert false
+            close_test_ctrl(move ctrl)
+            return
+        }
+        assert wslot.label == "FB Label"
+        assert wslot.sublabel == "FB Sub"
+    }
+    close_test_ctrl(move ctrl)
+    }
+}
+
+test "log ring buffer wraps cleanly at 256 entries and filters by level and query" {
+    let r = new_log_ring(DEFAULT_LOG_RING_CAP)
+    assert DEFAULT_LOG_RING_CAP == 256u64
+    for i in 0..300u64 {
+        let lvl: LogLevel = if (i % 50u64 == 0u64) {
+            .Error
+        } else if (i % 10u64 == 0u64) {
+            .Warn
+        } else if (i % 2u64 == 0u64) {
+            .Info
+        } else {
+            .Debug
+        }
+        let src = if (i % 3u64 == 0u64) { "obs" } else { "core" }
+        let _ = log_ring_push(mut r, lvl, src, "msg #$i", i.to_i64())
+    }
+    assert log_ring_len(r) == 256u64
+    assert log_ring_total_pushed(r) == 300u64
+    let snap = log_ring_snapshot(r)
+    assert snap.len() == 256u64
+    // Oldest retained entry is seq 45 (index 44).
+    assert snap[0].seq == 45u64
+    assert snap[255].seq == 300u64
+
+    let errs = log_ring_filter(r, .Error, "")
+    assert errs.len() == 5u64
+    let obs_warns = log_ring_filter(r, .Warn, "obs")
+    for e in obs_warns {
+        assert e.source == "obs"
+        assert log_level_rank(e.level) >= log_level_rank(.Warn)
+    }
+
+    log_ring_clear(mut r)
+    assert log_ring_is_empty(r)
+    assert log_ring_snapshot(r).is_empty()
+}
+
+test "MemFs atomic save load POUNDCONTROL_CONFIG_DIR screen lock and memory secrets" {
+    provide { pc_tls.TlsSys, pc_platform.WebView2Sys, pc_platform.HotkeySys, pc_wasm.WasmSys, std.sys.Host } {
+    provide { std.sys.MemFs(), std.sys.Env.Test, std.sys.Random.Fixed } {
+        std.sys.Env.Test.set(pc_deck.CONFIG_DIR_ENV, "/memcfg")
+        let ctrl = new_app_controller_from_dir("", "MemStudio", "linux", true) catch {
+            AppError { message } => {
+                dbg("init from MemFs failed: $message")
+                assert false
+                return
+            }
+        }
+        assert ctrl.paths.config_path == "/memcfg/config.json"
+        let c0 = pc_deck.Coordinates { row: 0, col: 0 }
+        let _ = ctrl.assign_slot(c0, pc_builtin.ACTION_COUNTER, "Saved") catch {
+            AppError { .. } => pc_deck.new_slot("", "")
+        }
+        ctrl.save_config() catch { _ => assert false }
+        assert !ctrl.dirty
+        assert ctrl.config_revision == 1u64
+
+        // Screen lock gates actions and suspends hotkeys.
+        ctrl.set_screen_locked(true)
+        let blocked = false
+        ctrl.trigger_slot_pure(c0) catch {
+            AppError { .. } => blocked = true
+        }
+        assert blocked
+        ctrl.set_allow_actions_while_locked(true)
+        ctrl.trigger_slot_pure(c0) catch { _ => assert false }
+
+        // Memory secrets wrapper CRUD.
+        provide { pc_secrets.SecretsSys } {
+            ctrl.set_secret("obs_password", "hunter2") catch { _ => assert false }
+            let pw = ctrl.get_secret("obs_password") catch {
+                AppError { message } => {
+                    dbg(message)
+                    assert false
+                    ""
+                }
+            }
+            assert pw == "hunter2"
+            ctrl.delete_secret("obs_password") catch { _ => assert false }
+        }
+
+        // Offline curated catalog & app updater integration.
+        let cat_json = "{\"version\":1,\"plugins\":[{\"id\":\"com.example.pomo\",\"name\":\"Pomodoro\",\"kind\":\"wasm\",\"featured\":true}]}"
+        let count = ctrl.load_curated_catalog_json(std.bytes.of_str(cat_json).view_of()) catch {
+            AppError { message } => {
+                dbg(message)
+                assert false
+                0u64
+            }
+        }
+        assert count == 1u64
+        let rec = ctrl.reconcile_curated_catalog(Map.new())
+        assert rec.len() == 1u64
+        assert rec[0].status == .NotInstalled
+
+        let rel_json = "{\"tag_name\":\"v0.4.0\",\"name\":\"v0.4.0\",\"body\":\"Release notes\",\"assets\":[]}"
+        let upd = ctrl.check_app_update_offline(rel_json, "", "windows", "amd64")
+        assert upd is .UpdateAvailable { .. }
+
+        close_test_ctrl(move ctrl)
+
+        // Reload persisted config from MemFs and verify slot survived round-trip.
+        let ctrl2 = new_app_controller_from_dir("", "MemStudio", "linux", true) catch {
+            AppError { message } => {
+                dbg("reload from MemFs failed: $message")
+                assert false
+                return
+            }
+        }
+        let .Some(rs2) = ctrl2.snapshot().slots.lookup("0,0") else {
+            assert false
+            close_test_ctrl(move ctrl2)
+            return
+        }
+        assert rs2.visual.title == "Saved"
+        close_test_ctrl(move ctrl2)
+    }
+    }
+}
+
+test "build_app_paths matches Go layout and loads sdplugin host config and obs address" {
+    let p = build_app_paths("/cfg", "/cache")
+    assert p.wasm_dir == "/cfg/wasm"
+    assert p.sdplugins_dir == "/cfg/plugins"
+    assert p.managed_node_dir == "/cfg/runtimes/node"
+    assert p.icon_packs_dir == "/cfg/iconpacks"
+
+    provide { pc_tls.TlsSys, pc_platform.WebView2Sys, pc_platform.HotkeySys, pc_wasm.WasmSys, std.sys.Host } {
+    provide { std.sys.MemFs(), std.sys.Env.Test, std.sys.Random.Fixed } {
+        let cfg = pc_deck.default_config()
+        let sd_settings: Map<str, std.json.Value> = std.json.decode<Map<str, std.json.Value>>("{\"scanElgato\":true,\"scanOpenDeck\":true,\"customNodePath\":\"/opt/node/bin/node\"}") ?? Map.new()
+        cfg.plugin_settings.insert(pc_sdplugin.HOST_PLUGIN_UUID.clone(), move sd_settings)
+        let obs_settings: Map<str, std.json.Value> = std.json.decode<Map<str, std.json.Value>>("{\"host\":\"192.168.1.50\",\"port\":4466}") ?? Map.new()
+        cfg.plugin_settings.insert(pc_builtin.OBS_PLUGIN_UUID.clone(), move obs_settings)
+
+        let store = pc_deck.new_file_store("/cfg/config.json")
+        pc_deck.file_save(store, cfg) catch { _ => assert false }
+
+        let ctrl = new_app_controller_from_dir("/cfg", "TestHost", "linux", true) catch {
+            AppError { message } => {
+                dbg(message)
+                assert false
+                return
+            }
+        }
+        assert ctrl.paths.wasm_dir == "/cfg/wasm"
+        assert ctrl.paths.sdplugins_dir == "/cfg/plugins"
+        assert ctrl.paths.managed_node_dir == "/cfg/runtimes/node"
+        assert ctrl.paths.icon_packs_dir == "/cfg/iconpacks"
+        assert ctrl.sdplugin_config.scan_elgato
+        assert ctrl.sdplugin_config.scan_opendeck
+        assert ctrl.sdplugin_config.custom_node_path == "/opt/node/bin/node"
+        assert ctrl.builtins.obs.status.address == "192.168.1.50:4466"
+
+        // Confirm sdplugin_reload reads from /cfg/plugins cleanly without crashing.
+        std.sys.Fs.make_dir_all("/cfg/plugins/demo.sdPlugin/bin") ?? ()
+        let manifest_json = "{\"UUID\":\"com.example.demo\",\"Name\":\"Demo SD\",\"Version\":\"1.0.0\",\"SDKVersion\":2,\"CodePath\":\"bin/plugin\",\"Actions\":[{\"UUID\":\"com.example.demo.ping\",\"Name\":\"Ping\",\"Controllers\":[\"Keypad\"]}]}"
+        std.sys.Fs.write("/cfg/plugins/demo.sdPlugin/manifest.json", std.bytes.of_str(manifest_json)) ?? ()
+        std.sys.Fs.write("/cfg/plugins/demo.sdPlugin/bin/plugin", std.bytes.of_str("#!/bin/sh\n")) ?? ()
+        let sd_count = ctrl.sdplugin_reload()
+        assert sd_count == 1u64
+        assert ctrl.sdplugin.plugins.contains("com.example.demo")
+        assert pc_plugin.manifest(ctrl.registry, "com.example.demo").is_some()
+
+        close_test_ctrl(move ctrl)
+    }
+    }
+}
+
+test "live loopback WebDeck serves full /app.js and completes WS mutual-auth + ping/pong" {
+    provide {
+        pc_tls.TlsSys,
+        pc_audio.AudioCodecSys,
+        pc_platform.PlatformDriverSys,
+        pc_platform.WebView2Sys,
+        pc_platform.HotkeySys,
+        pc_wasm.WasmSys,
+        std.sys.Host,
+    } {
+        let ctrl = make_mem_ctrl() catch {
+            AppError { message } => {
+                dbg(message)
+                assert false
+                return
+            }
+        }
+        defer close_test_ctrl(move ctrl)
+        // Seed a paired client device and verify builtin:// + local file snapshot asset URLs.
+        let dev_seed: [u8; 32] = [42u8; 32]
+        let dev_pub = pc_webdeck.ed25519_public(dev_seed)
+        ctrl.webdeck.cfg.devices.push(pc_webdeck.PairedDevice {
+            id: "dev-android-test",
+            name: "Android Test",
+            public_key: pc_webdeck.base64_std_encode(dev_pub),
+            fingerprint: pc_webdeck.public_key_fingerprint(dev_pub),
+            paired_at: "2026-12-30T00:00:00Z",
+            last_seen: "",
+            profile_id: ctrl.deck.viewport.profile_id.clone(),
+            page_index: 0,
+            folder_stack: [],
+            follow_host: false,
+        })
+
+        // Verify builtin:// icon resolves to base64 SVG data URI and local path registers /api/asset/...
+        let c0 = pc_deck.Coordinates { row: 0, col: 0 }
+        let sl = ctrl.assign_slot(c0, pc_builtin.ACTION_COUNTER, "Counter") catch {
+            AppError { .. } => pc_deck.new_slot("", "")
+        }
+        let vp_bi = pc_plugin.empty_visual_patch()
+        vp_bi.image_uri = .Some("builtin://mic")
+        ctrl.apply_visual_patch(sl.context, vp_bi)
+        let snap_check = ctrl.build_webdeck_snapshot()
+        let .Some(sc_slot) = snap_check.slots.lookup("0,0") else {
+            assert false
+            return
+        }
+        assert sc_slot.image_url.starts_with("data:image/svg+xml;base64,")
+
+        // Local file path icon registers under /api/asset/...
+        let vp_file = pc_plugin.empty_visual_patch()
+        vp_file.image_uri = .Some("/tmp/fake-icon.png")
+        ctrl.apply_visual_patch(sl.context, vp_file)
+        let snap_check2 = ctrl.build_webdeck_snapshot()
+        let .Some(sc_slot2) = snap_check2.slots.lookup("0,0") else {
+            assert false
+            return
+        }
+        assert sc_slot2.image_url.starts_with("/api/asset/")
+
+        // Start live non-blocking listener on loopback ephemeral port.
+        let _addr = ctrl.webdeck_start(.Some(0u16)) catch {
+            AppError { message } => {
+                dbg(message)
+                assert false
+                return
+            }
+        }
+        let port = ctrl.webdeck.bound_port.to_u16()
+        assert port > 0u16
+        let loopback = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }, port }
+
+        // 1) Fetch GET / and verify 200 OK HTML from embedded assets.
+        let http_fd1 = std.sys.Net.connect(loopback, .None)?
+        defer std.sys.Net.close_quiet(move http_fd1)
+        std.sys.Net.set_nonblocking(http_fd1, true)?
+        std.sys.Net.send(http_fd1, std.bytes.of_str("GET / HTTP/1.1\r\nHost: 127.0.0.1:$port\r\n\r\n").view_of())?
+        let html_buf = std.bytes.Bytes.with_capacity(16384u64)
+        for _i in 0..40 {
+            let _ = ctrl.poll_webdeck_live(1000u64)
+            let chunk = std.bytes.Bytes.with_capacity(8192u64)
+            let r: Result<u64, std.sys.IoError> = try { .Ok(std.sys.Net.recv_upto(http_fd1, mut chunk, 8192u64)?) } catch { e => .Err(e) }
+            match r {
+                .Ok(0u64) => break,
+                .Ok(_) => html_buf.push_bytes(chunk.view_of()),
+                .Err(std.sys.IoError { kind, .. }) => { if (kind != .WouldBlock) { break } },
+            }
+        }
+        let html_txt = html_buf.to_str()?
+        assert html_txt.starts_with("HTTP/1.1 200 OK")
+        assert html_txt.contains("PoundControl Touch Deck")
+
+        // 2) Fetch full GET /app.js (> 41 KB) over non-blocking send_from.
+        let http_fd2 = std.sys.Net.connect(loopback, .None)?
+        defer std.sys.Net.close_quiet(move http_fd2)
+        std.sys.Net.set_nonblocking(http_fd2, true)?
+        std.sys.Net.send(http_fd2, std.bytes.of_str("GET /app.js HTTP/1.1\r\nHost: 127.0.0.1:$port\r\n\r\n").view_of())?
+        let js_buf = std.bytes.Bytes.with_capacity(49152u64)
+        for _i in 0..64 {
+            let _ = ctrl.poll_webdeck_live(1000u64)
+            let chunk = std.bytes.Bytes.with_capacity(8192u64)
+            let r: Result<u64, std.sys.IoError> = try { .Ok(std.sys.Net.recv_upto(http_fd2, mut chunk, 8192u64)?) } catch { e => .Err(e) }
+            match r {
+                .Ok(0u64) => break,
+                .Ok(_) => js_buf.push_bytes(chunk.view_of()),
+                .Err(std.sys.IoError { kind, .. }) => { if (kind != .WouldBlock) { break } },
+            }
+        }
+        let js_txt = js_buf.to_str()?
+        assert js_txt.starts_with("HTTP/1.1 200 OK")
+        assert js_txt.len() > 41_450u64
+        assert js_txt.contains("connectWS")
+
+        // 3) Full WebSocket RFC 6455 handshake + mutual auth + initial snapshot + signed ping/pong.
+        let ws_fd = std.sys.Net.connect(loopback, .None)?
+        defer std.sys.Net.close_quiet(move ws_fd)
+        std.sys.Net.set_nonblocking(ws_fd, true)?
+        let upg = "GET /ws HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nOrigin: http://127.0.0.1:$port\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+        std.sys.Net.send(ws_fd, std.bytes.of_str(upg).view_of())?
+        let wrx = std.bytes.Bytes.with_capacity(16384u64)
+
+        let got_101 = false
+        let hello_json = ""
+        for _i in 0..40 {
+            let _ = ctrl.poll_webdeck_live(1000u64)
+            let chunk = std.bytes.Bytes.with_capacity(8192u64)
+            let r: Result<u64, std.sys.IoError> = try { .Ok(std.sys.Net.recv_upto(ws_fd, mut chunk, 8192u64)?) } catch { e => .Err(e) }
+            if (r is .Ok(n) && n > 0u64) { wrx.push_bytes(chunk.view_of()) }
+            if (!got_101 && wrx.len() >= 4u64) {
+                let rv0 = wrx.view_of()
+                let hdr_end: Option<u64> = .None
+                for bi in 0u64..(rv0.len() - 3u64) {
+                    if (rv0[bi] == 13u8 && rv0[bi + 1u64] == 10u8 && rv0[bi + 2u64] == 13u8 && rv0[bi + 3u64] == 10u8) {
+                        hdr_end = .Some(bi)
+                        break
+                    }
+                }
+                if (hdr_end is .Some(end_idx)) {
+                    let hdr = std.text.from_utf8_slice(rv0[0u64..end_idx])?
+                    assert hdr.starts_with("HTTP/1.1 101 Switching Protocols")
+                    assert hdr.contains("s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")
+                    let cut_len = end_idx + 4u64
+                    let tail = std.bytes.Bytes.with_capacity(rv0.len() - cut_len)
+                    for bi in cut_len..rv0.len() { tail.push_byte(rv0[bi]) }
+                    wrx = tail
+                    got_101 = true
+                }
+            }
+            if (got_101) {
+                if (pc_webdeck.try_pop_ws_frame(mut wrx) is .Some(.Ok(fr))) {
+                    hello_json = std.text.from_utf8(fr.payload)?
+                    break
+                }
+            }
+        }
+        assert got_101
+        let hello = std.json.decode<pc_webdeck.WSAuthHello>(hello_json)?
+        assert hello.r#type == "auth_hello"
+        assert hello.host_public_key == ctrl.webdeck.cfg.host_public_key
+
+        let server_nonce = pc_webdeck.base64_std_decode(hello.server_nonce)?
+        let client_nonce = pc_webdeck.generate_random_bytes(32u64)?
+        let c_eph = pc_webdeck.generate_x25519_keypair()?
+        let t1 = pc_webdeck.build_ws_transcript1(
+            ctrl.webdeck.cfg.host_id,
+            "dev-android-test",
+            ctrl.webdeck.host_pub,
+            dev_pub,
+            server_nonce.view_of(),
+            client_nonce.view_of(),
+            c_eph.pub_key,
+        )
+        let c_sig = pc_webdeck.ed25519_sign(dev_seed, t1.view_of())
+        let auth_resp = std.json.encode(pc_webdeck.WSAuthResponse {
+            r#type: "auth_response",
+            device_id: "dev-android-test",
+            client_nonce: pc_webdeck.base64_std_encode(client_nonce.view_of()),
+            client_eph_pub: pc_webdeck.base64_std_encode(c_eph.pub_key),
+            client_sig: pc_webdeck.base64_std_encode(c_sig),
+        })
+        let auth_frame = pc_webdeck.ws_encode_server_text_frame(auth_resp)
+        std.sys.Net.send(ws_fd, auth_frame.view_of())?
+
+        let ok_json = ""
+        let snap_frame_json = ""
+        for _i in 0..40 {
+            let _ = ctrl.poll_webdeck_live(1000u64)
+            let chunk = std.bytes.Bytes.with_capacity(8192u64)
+            let r: Result<u64, std.sys.IoError> = try { .Ok(std.sys.Net.recv_upto(ws_fd, mut chunk, 8192u64)?) } catch { e => .Err(e) }
+            if (r is .Ok(n) && n > 0u64) { wrx.push_bytes(chunk.view_of()) }
+            while (true) {
+                match pc_webdeck.try_pop_ws_frame(mut wrx) {
+                    .Some(.Ok(fr)) => {
+                        let txt = std.text.from_utf8(fr.payload)?
+                        if (ok_json.is_empty()) {
+                            ok_json = txt
+                        } else if (snap_frame_json.is_empty()) {
+                            snap_frame_json = txt
+                        }
+                    },
+                    _ => break,
+                }
+            }
+            if (!ok_json.is_empty() && !snap_frame_json.is_empty()) { break }
+        }
+        let ok_msg = std.json.decode<pc_webdeck.WSAuthOK>(ok_json)?
+        assert ok_msg.r#type == "auth_ok"
+        let server_eph = pc_webdeck.base64_std_decode(ok_msg.server_eph_pub)?
+        let host_sig = pc_webdeck.base64_std_decode(ok_msg.host_sig)?
+        let t2 = pc_webdeck.build_ws_transcript2(t1.view_of(), server_eph.view_of())
+        assert pc_webdeck.ed25519_verify(ctrl.webdeck.host_pub, t2.view_of(), host_sig.view_of())
+        let shared = pc_webdeck.compute_x25519_shared(c_eph.priv_key, server_eph.view_of())?
+        let keys = pc_webdeck.derive_ws_session_keys(shared, t2.view_of())?
+        let snap_frame = std.json.decode<pc_webdeck.WSSignedFrame>(snap_frame_json)?
+        assert snap_frame.seq == 1u64
+        let exp_snap_mac = pc_webdeck.compute_frame_mac(keys.server_mac_key, "s2c", 1u64, snap_frame.payload)
+        let got_snap_mac = pc_webdeck.base64_std_decode(snap_frame.mac)?
+        assert pc_webdeck.constant_time_equal_bytes(got_snap_mac.view_of(), exp_snap_mac)
+        assert snap_frame.payload.contains("\"type\":\"snapshot\"")
+
+        // Send signed ping -> expect signed pong with seq == 2.
+        let ping_payload = "{\"type\":\"ping\"}"
+        let ping_mac = pc_webdeck.compute_frame_mac(keys.client_mac_key, "c2s", 1u64, ping_payload)
+        let ping_frame_json = std.json.encode(pc_webdeck.WSSignedFrame {
+            seq: 1u64,
+            payload: ping_payload,
+            mac: pc_webdeck.base64_std_encode(ping_mac),
+        })
+        let ping_wire = pc_webdeck.ws_encode_server_text_frame(ping_frame_json)
+        std.sys.Net.send(ws_fd, ping_wire.view_of())?
+
+        let pong_frame_json = ""
+        for _i in 0..40 {
+            let _ = ctrl.poll_webdeck_live(1000u64)
+            let chunk = std.bytes.Bytes.with_capacity(8192u64)
+            let r: Result<u64, std.sys.IoError> = try { .Ok(std.sys.Net.recv_upto(ws_fd, mut chunk, 8192u64)?) } catch { e => .Err(e) }
+            if (r is .Ok(n) && n > 0u64) { wrx.push_bytes(chunk.view_of()) }
+            if (pc_webdeck.try_pop_ws_frame(mut wrx) is .Some(.Ok(fr))) {
+                pong_frame_json = std.text.from_utf8(fr.payload)?
+                break
+            }
+        }
+        let pong_frame = std.json.decode<pc_webdeck.WSSignedFrame>(pong_frame_json)?
+        assert pong_frame.seq == 2u64
+        let exp_pong_mac = pc_webdeck.compute_frame_mac(keys.server_mac_key, "s2c", 2u64, pong_frame.payload)
+        let got_pong_mac = pc_webdeck.base64_std_decode(pong_frame.mac)?
+        assert pc_webdeck.constant_time_equal_bytes(got_pong_mac.view_of(), exp_pong_mac)
+        assert pong_frame.payload.contains("\"type\":\"pong\"")
+    }
+}
+
+test "webdeck snapshot falls back to action icon data URI when default_image is empty" {
+    provide { pc_tls.TlsSys, pc_platform.WebView2Sys, pc_platform.HotkeySys, pc_wasm.WasmSys, std.sys.Host } {
+        let ctrl = make_mem_ctrl() catch {
+            AppError { message } => {
+                dbg(message)
+                assert false
+                return
+            }
+        }
+        let raw_svg = "data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'><circle cx='12' cy='12' r='8' fill='#38BDF8'/></svg>"
+        let act = pc_plugin.ActionDescriptor {
+            uuid: "com.github.mrpoundsign.towncrier.panic",
+            plugin_uuid: "com.github.mrpoundsign.towncrier",
+            name: "Emergency Panic Mute",
+            category: "TownCrier",
+            tooltip: "Mute all speech",
+            icon: raw_svg.clone(),
+            default_title: "Panic",
+            default_color: "#38BDF8",
+            default_image: "",
+            hide_title: false,
+            hidden: false,
+            controllers: [.Keypad],
+            settings_schema: [],
+            provider: .Wasm,
+        }
+        let man = pc_plugin.Manifest {
+            uuid: "com.github.mrpoundsign.towncrier",
+            name: "TownCrier",
+            version: "1.0.0",
+            author: "mrpoundsign",
+            description: "TTS controls",
+            icon: raw_svg.clone(),
+            category_icon: raw_svg,
+            provider: .Wasm,
+            required: false,
+            global_settings_schema: [],
+            actions: [act.clone()],
+        }
+        pc_plugin.replace_provider(
+            mut ctrl.registry,
+            WASM_PROVIDER_ID,
+            "WebAssembly Plugins",
+            .Wasm,
+            [man],
+            [act],
+        ) catch { _ => assert false }
+
+        let tab_id = ctrl.create_profile("Tablet", pc_deck.GridSize { cols: 4, rows: 3 }, 0) catch { _ => { assert false; return } }
+        ctrl.select_profile(tab_id) catch { _ => assert false }
+        let _ = ctrl.assign_slot(pc_deck.Coordinates { row: 0, col: 0 }, "com.github.mrpoundsign.towncrier.panic", "") catch { _ => { assert false; return } }
+        ctrl.select_profile("Default") catch { _ => assert false }
+
+        ctrl.webdeck.cfg.devices.push(pc_webdeck.PairedDevice {
+            id: "dev-tablet-icon-test",
+            name: "Test Tablet",
+            public_key: "",
+            fingerprint: "",
+            paired_at: "2026-12-30T00:00:00Z",
+            last_seen: "",
+            profile_id: "",
+            page_index: 0,
+            folder_stack: [],
+            follow_host: true,
+        })
+        let vp = pc_webdeck.DeviceViewport {
+            profile_id: tab_id,
+            page_index: 0,
+            folder_stack: [],
+            follow_host: false,
+        }
+        assert ctrl.webdeck.save_device_viewport("dev-tablet-icon-test", vp)
+        let snap = ctrl.build_webdeck_snapshot_for_device("dev-tablet-icon-test")
+        let key = pc_deck.slot_key(pc_deck.Coordinates { row: 0, col: 0 })
+        let .Some(sl) = snap.slots.lookup(key) else {
+            assert false
+            return
+        }
+        assert sl.image_url.starts_with("data:image/svg+xml;base64,")
+        close_test_ctrl(move ctrl)
+    }
+}
+
+test "live visual color overrides slot color and hide_title clears title" {
+    provide { pc_tls.TlsSys, pc_platform.WebView2Sys, pc_platform.HotkeySys, pc_wasm.WasmSys, std.sys.Host } {
+        let ctrl = make_mem_ctrl() catch {
+            AppError { message } => {
+                dbg(message)
+                assert false
+                return
+            }
+        }
+        let svg_icon = "data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'><circle cx='12' cy='12' r='8'/></svg>"
+        let act = pc_plugin.ActionDescriptor {
+            uuid: "com.test.hidetitle",
+            plugin_uuid: "com.test.plugin",
+            name: "Hide Title Action",
+            category: "Test",
+            tooltip: "",
+            icon: svg_icon.clone(),
+            default_title: "Default",
+            default_color: "#38BDF8",
+            default_image: svg_icon.clone(),
+            hide_title: true,
+            hidden: false,
+            controllers: [.Keypad],
+            settings_schema: [],
+            provider: .Wasm,
+        }
+        let man = pc_plugin.Manifest {
+            uuid: "com.test.plugin",
+            name: "Test Plugin",
+            version: "1.0.0",
+            author: "Tester",
+            description: "",
+            icon: svg_icon,
+            category_icon: "",
+            provider: .Wasm,
+            required: false,
+            global_settings_schema: [],
+            actions: [act.clone()],
+        }
+        pc_plugin.replace_provider(
+            mut ctrl.registry,
+            WASM_PROVIDER_ID,
+            "WebAssembly Plugins",
+            .Wasm,
+            [man],
+            [act],
+        ) catch { _ => assert false }
+
+        let coords = pc_deck.Coordinates { row: 0, col: 0 }
+        let slot = ctrl.assign_slot(coords, "com.test.hidetitle", "Default") catch { _ => { assert false; return } }
+        slot.color = "#38BDF8"
+        ctrl.update_slot(coords, slot) catch { _ => assert false }
+
+        let patch = pc_plugin.empty_visual_patch()
+        patch.color = .Some("#22C55E")
+        ctrl.apply_visual_patch(slot.context, patch)
+
+        let snap = ctrl.snapshot()
+        let .Some(rs) = snap.slots.lookup(pc_deck.slot_key(coords)) else {
+            assert false
+            return
+        }
+        assert rs.visual.color == "#22C55E"
+        assert rs.visual.title == ""
+        close_test_ctrl(move ctrl)
+    }
+}
+
+test "webdeck pins empty or stale profile_id and captures host viewport on setFollowHost(false)" {
+    provide { pc_tls.TlsSys, pc_platform.WebView2Sys, pc_platform.HotkeySys, pc_wasm.WasmSys, std.sys.Host } {
+        let ctrl = make_mem_ctrl() catch {
+            AppError { message } => {
+                dbg(message)
+                assert false
+                return
+            }
+        }
+        let default_id = ctrl.deck.viewport.profile_id.clone()
+        let tablet_id = ctrl.create_profile("Tablet", pc_deck.GridSize { cols: 4, rows: 3 }, 0) catch { _ => { assert false; return } }
+        ctrl.select_profile(tablet_id) catch { _ => assert false }
+        let _ = ctrl.add_page("Page 2")
+        ctrl.select_profile(default_id) catch { _ => assert false }
+
+        // 1. Freshly paired device (empty profile_id, follow_host=false) pins on first snapshot.
+        ctrl.webdeck.cfg.devices.push(pc_webdeck.PairedDevice {
+            id: "dev-fresh",
+            name: "Fresh Android",
+            public_key: "",
+            fingerprint: "",
+            paired_at: "2026-12-30T00:00:00Z",
+            last_seen: "",
+            profile_id: "",
+            page_index: 0,
+            folder_stack: [],
+            follow_host: false,
+        })
+        let s1 = ctrl.build_webdeck_snapshot_for_device("dev-fresh")
+        assert s1.active_profile_id == default_id
+        assert !s1.follow_host
+        let .Some(fresh_dev) = ctrl.webdeck.lookup_device("dev-fresh") else { assert false; return }
+        assert fresh_dev.profile_id == default_id
+
+        // Studio switches to Tablet -> Fresh Android must stay pinned to Default.
+        ctrl.select_profile(tablet_id) catch { _ => assert false }
+        let s2 = ctrl.build_webdeck_snapshot_for_device("dev-fresh")
+        assert s2.active_profile_id == default_id
+        assert !s2.follow_host
+
+        // 2. Toggle Follow Studio ON -> follows Tablet page 1 -> toggle OFF -> stays on Tablet page 1.
+        ctrl.webdeck_dispatch_client_command_pure("dev-fresh", pc_webdeck.ClientCommand {
+            r#type: "setFollowHost",
+            row: 0, col: 0, dial: 0, ticks: 0,
+            profile_id: "",
+            follow_host: true, ephemeral: false,
+        }) catch { _ => assert false }
+        let _ = ctrl.next_page(true)
+        assert ctrl.deck.viewport.page_index == 1
+        let s_follow = ctrl.build_webdeck_snapshot_for_device("dev-fresh")
+        assert s_follow.active_profile_id == tablet_id
+        assert s_follow.page_index == 1
+        assert s_follow.follow_host
+
+        ctrl.webdeck_dispatch_client_command_pure("dev-fresh", pc_webdeck.ClientCommand {
+            r#type: "setFollowHost",
+            row: 0, col: 0, dial: 0, ticks: 0,
+            profile_id: "",
+            follow_host: false, ephemeral: false,
+        }) catch { _ => assert false }
+        ctrl.select_profile(default_id) catch { _ => assert false }
+        let s_unfollow = ctrl.build_webdeck_snapshot_for_device("dev-fresh")
+        assert s_unfollow.active_profile_id == tablet_id
+        assert s_unfollow.page_index == 1
+        assert !s_unfollow.follow_host
+
+        // 3. Stale/deleted profile_id with follow_host=false pins once to Studio's active profile.
+        ctrl.webdeck.cfg.devices.push(pc_webdeck.PairedDevice {
+            id: "dev-stale",
+            name: "Stale Phone",
+            public_key: "",
+            fingerprint: "",
+            paired_at: "2026-12-30T00:00:00Z",
+            last_seen: "",
+            profile_id: "deleted-profile-uuid",
+            page_index: 2,
+            folder_stack: ["old-folder"],
+            follow_host: false,
+        })
+        let s_stale1 = ctrl.build_webdeck_snapshot_for_device("dev-stale")
+        assert s_stale1.active_profile_id == default_id
+        assert !s_stale1.follow_host
+        ctrl.select_profile(tablet_id) catch { _ => assert false }
+        let s_stale2 = ctrl.build_webdeck_snapshot_for_device("dev-stale")
+        assert s_stale2.active_profile_id == default_id
+        assert !s_stale2.follow_host
+
+        close_test_ctrl(move ctrl)
+    }
+}
+
+test "closeFolder via handle_signed_client_frame and dispatch pops only one level" {
+    provide { pc_tls.TlsSys, pc_platform.WebView2Sys, pc_platform.HotkeySys, pc_wasm.WasmSys, std.sys.Host } {
+        let ctrl = make_mem_ctrl() catch {
+            AppError { message } => {
+                dbg(message)
+                assert false
+                return
+            }
+        }
+        let default_id = ctrl.deck.viewport.profile_id.clone()
+        let dev_seed = pc_webdeck.generate_ed25519_seed() catch { _ => { assert false; return } }
+        let dev_pub = pc_webdeck.ed25519_public(dev_seed)
+        ctrl.webdeck.cfg.devices.push(pc_webdeck.PairedDevice {
+            id: "dev-folder",
+            name: "Folder Phone",
+            public_key: pc_webdeck.base64_std_encode(dev_pub),
+            fingerprint: pc_webdeck.public_key_fingerprint(dev_pub),
+            paired_at: "2026-12-30T00:00:00Z",
+            last_seen: "",
+            profile_id: default_id.clone(),
+            page_index: 0,
+            folder_stack: ["f1", "f2"],
+            follow_host: false,
+        })
+        let (_, nonce) = ctrl.webdeck.create_ws_auth_hello() catch { _ => { assert false; return } }
+        let c_nonce = pc_webdeck.generate_random_bytes(32u64) catch { _ => { assert false; return } }
+        let c_eph = pc_webdeck.generate_x25519_keypair() catch { _ => { assert false; return } }
+        let t1 = pc_webdeck.build_ws_transcript1(ctrl.webdeck.cfg.host_id, "dev-folder", ctrl.webdeck.host_pub, dev_pub, nonce, c_nonce.view_of(), c_eph.pub_key)
+        let sig = pc_webdeck.ed25519_sign(dev_seed, t1.view_of())
+        let auth_resp = std.json.encode(pc_webdeck.WSAuthResponse {
+            r#type: "auth_response",
+            device_id: "dev-folder",
+            client_nonce: pc_webdeck.base64_std_encode(c_nonce.view_of()),
+            client_eph_pub: pc_webdeck.base64_std_encode(c_eph.pub_key),
+            client_sig: pc_webdeck.base64_std_encode(sig),
+        })
+        let (_, sid) = match ctrl.webdeck.complete_ws_auth(nonce, auth_resp, default_id, "2026-12-30T01:00:00Z") {
+            .Ok(p) => p,
+            .Err(_) => { assert false; return },
+        }
+        let .Some(sess) = ctrl.webdeck.sessions.get_view(sid) else { assert false; return }
+        let ckey = sess.client_mac_key
+        let close_cmd = std.json.encode(pc_webdeck.ClientCommand {
+            r#type: "closeFolder",
+            row: 0, col: 0, dial: 0, ticks: 0,
+            profile_id: "",
+            follow_host: false, ephemeral: false,
+        })
+        let mac = pc_webdeck.compute_frame_mac(ckey, "c2s", 1u64, close_cmd)
+        let frame = std.json.encode(pc_webdeck.WSSignedFrame { seq: 1u64, payload: close_cmd, mac: pc_webdeck.base64_std_encode(mac) })
+        let outcome = ctrl.webdeck.handle_signed_client_frame(sid, frame)
+        let .DispatchAction(cmd) = outcome else { assert false; return }
+        ctrl.webdeck_dispatch_client_command_pure("dev-folder", cmd) catch { _ => assert false }
+
+        let .Some(after) = ctrl.webdeck.lookup_device("dev-folder") else { assert false; return }
+        assert after.folder_stack.len() == 1u64
+        assert after.folder_stack[0] == "f1"
+        close_test_ctrl(move ctrl)
+    }
+}

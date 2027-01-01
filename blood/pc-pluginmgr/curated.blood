@@ -1,0 +1,717 @@
+namespace pc_pluginmgr
+
+// Signed Curated Plugin Catalog parser, Ed25519 + SHA-256 verification,
+// URL safety checks, installed-status reconciliation, and install/uninstall routing.
+// Ported from pkg/pluginmgr/curated.go and catalog coordination in pkg/pluginmgr/updater.go.
+//
+// NOTE on crypto.ed25519: Blood's locked `crypto` package provides `crypto.ed25519.PublicKey.verify`
+// under the `crypto.Crypto` service (implemented by `crypto.Unaudited` in pre-alpha Blood v0.0.26),
+// matching `pc_tile/catalog.blood`. Not audited for production.
+
+pub const DEFAULT_CURATED_CATALOG_URL: str = "https://github.com/mrpoundsign/PoundControl-Plugins/releases/latest/download/catalog.json"
+pub const DEFAULT_CATALOG_PUBLIC_KEY: str = "UVmkZ7BWpHzUwW0ZRYHDoRN8CRG7Vawu9EdCkDRSxnc"
+
+pub const MAX_CURATED_CATALOG_BYTES: u64 = 4 * 1024 * 1024
+pub const MAX_ICON_BYTES: u64 = 2 * 1024 * 1024
+
+/// Signed catalog envelope matching Go's `{"payload":"<b64>","signature":"<b64>"}`.
+@derive(std.Json)
+struct SignedCatalogEnvelope {
+    pub payload: str = "",
+    pub signature: str = "",
+}
+
+/// Curated plugin catalog entry (exact JSON wire names matching `PoundControl-Plugins/catalog.json`).
+@derive(std.Eq, std.Show, std.Json)
+pub struct CuratedEntry {
+    pub id: str = "",
+    pub name: str = "",
+    pub kind: pc_plugin.ProviderKind = .Wasm,
+    @std.Json(omit_empty)
+    pub author: str = "",
+    @std.Json(omit_empty)
+    pub category: str = "",
+    @std.Json(omit_empty)
+    pub description: str = "",
+    @std.Json(omit_empty)
+    pub repository: str = "",
+    @std.Json(rename: "assetName", omit_empty)
+    pub asset_name: str = "",
+    @std.Json(rename: "download_url", omit_empty)
+    pub download_url: str = "",
+    @std.Json(omit_empty)
+    pub sha256: str = "",
+    @std.Json(rename: "icon", omit_empty)
+    pub icon_url: str = "",
+    @std.Json(rename: "allowedHosts", omit_empty)
+    pub allowed_hosts: Vec<str> = [],
+    pub featured: bool = false,
+    @std.Json(rename: "minAppVersion", omit_empty)
+    pub min_app_version: str = "",
+}
+
+/// Deep-clone a `CuratedEntry`.
+pub fn clone_curated_entry(e: CuratedEntry) -> CuratedEntry {
+    let hosts: Vec<str> = Vec.with_capacity<str>(e.allowed_hosts.len())
+    for i in 0..e.allowed_hosts.len() {
+        hosts.push(e.allowed_hosts[i].clone())
+    }
+    CuratedEntry {
+        id: e.id.clone(),
+        name: e.name.clone(),
+        kind: e.kind,
+        author: e.author.clone(),
+        category: e.category.clone(),
+        description: e.description.clone(),
+        repository: e.repository.clone(),
+        asset_name: e.asset_name.clone(),
+        download_url: e.download_url.clone(),
+        sha256: e.sha256.clone(),
+        icon_url: e.icon_url.clone(),
+        allowed_hosts: hosts,
+        featured: e.featured,
+        min_app_version: e.min_app_version.clone(),
+    }
+}
+
+/// Convert a `CuratedEntry` into an OpenAction-compatible `pc_sdplugin.CatalogueEntry`.
+pub fn CuratedEntry.to_sd_catalogue_entry(e: CuratedEntry) -> pc_sdplugin.CatalogueEntry {
+    pc_sdplugin.CatalogueEntry {
+        id: e.id.clone(),
+        name: e.name.clone(),
+        author: e.author.clone(),
+        description: e.description.clone(),
+        version: "",
+        category: e.category.clone(),
+        repository: e.repository.clone(),
+        download_url: e.download_url.clone(),
+        sha256: e.sha256.clone(),
+        icon_url: e.icon_url.clone(),
+        os: [],
+        flags: Map.new(),
+    }
+}
+
+/// Compute lowercase 64-char SHA-256 hex digest using `std.crypto.sha256`.
+pub fn sha256_hex(data: [u8]) -> str {
+    std.enc.hex_32(std.crypto.sha256(data))
+}
+
+/// Constant-length check verifying `data` matches `expected_hex` (case-insensitive SHA-256).
+pub fn verify_sha256_hex(data: [u8], expected_hex: str) -> bool {
+    let want = ascii_lower(expected_hex.trim())
+    if (want.len() != 64 || !is_lower_hex(want)) {
+        return false
+    }
+    let got = sha256_hex(data)
+    let diff: u8 = 0
+    for i in 0..64 {
+        diff = diff | (got.byte(i) ^ want.byte(i))
+    }
+    diff == 0
+}
+
+priv fn is_lower_hex(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let ok = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')
+        if (!ok) {
+            return false
+        }
+    }
+    true
+}
+
+/// Verify a raw 64-byte Ed25519 signature using a 32-byte public key via `crypto.ed25519`.
+pub fn verify_ed25519_raw(
+    pub_key: [u8],
+    message: [u8],
+    signature: [u8],
+) -> bool needs { crypto.Crypto } {
+    if (pub_key.len() != 32 || signature.len() != 64) {
+        return false
+    }
+    let pk = crypto.ed25519.PublicKey.from_bytes(pub_key) catch {
+        crypto.Error.AuthFailed => return false,
+        crypto.Error.InputTooLong => return false,
+        crypto.Error.InvalidKeyLength => return false,
+        crypto.Error.InvalidNonceLength => return false,
+        crypto.Error.InvalidSignatureLength => return false,
+        crypto.Error.InvalidOutputLength => return false,
+        crypto.Error.InvalidParams => return false,
+        crypto.Error.Unsupported => return false,
+        crypto.Error.Backend => return false,
+    }
+    let sig = crypto.ed25519.Signature.from_bytes(signature) catch {
+        crypto.Error.AuthFailed => return false,
+        crypto.Error.InputTooLong => return false,
+        crypto.Error.InvalidKeyLength => return false,
+        crypto.Error.InvalidNonceLength => return false,
+        crypto.Error.InvalidSignatureLength => return false,
+        crypto.Error.InvalidOutputLength => return false,
+        crypto.Error.InvalidParams => return false,
+        crypto.Error.Unsupported => return false,
+        crypto.Error.Backend => return false,
+    }
+    crypto.ed25519.PublicKey.verify(pk, message, sig)
+}
+
+priv fn decode_b64_std(raw: str) -> Vec<u8> fails { PluginMgrError } {
+    let data = std.bytes.of_str(raw.trim())
+    std.enc.base64_decode_vec_with(data.view_of(), .Standard, .Lenient) catch {
+        _ => fail .InvalidSignature { reason: "invalid standard base64" }
+    }
+}
+
+priv fn decode_b64_raw_url(raw: str) -> Vec<u8> fails { PluginMgrError } {
+    let data = std.bytes.of_str(raw.trim())
+    std.enc.base64_decode_vec_with(data.view_of(), .UrlNoPad, .Lenient) catch {
+        _ => fail .InvalidSignature { reason: "invalid base64url public key" }
+    }
+}
+
+/// Verify a signed curated `catalog.json` envelope (`{"payload":"<b64>","signature":"<b64>"}`)
+/// against a raw-URL-base64-encoded 32-byte Ed25519 public key.
+/// Returns the verified payload bytes.
+pub fn verify_signed_catalog(
+    raw_json: [u8],
+    pub_key_b64url: str,
+) -> Vec<u8> needs { crypto.Crypto } fails { PluginMgrError } {
+    if (raw_json.len() == 0) {
+        fail .InvalidSignature { reason: "empty catalog envelope" }
+    }
+    if (raw_json.len() > MAX_CURATED_CATALOG_BYTES) {
+        fail .PayloadTooLarge { size: raw_json.len(), limit: MAX_CURATED_CATALOG_BYTES }
+    }
+    let env: SignedCatalogEnvelope = std.json.decode_bytes(raw_json) catch {
+        _ => fail .InvalidSignature { reason: "invalid curated catalog signature envelope" }
+    }
+    let key_bytes = decode_b64_raw_url(pub_key_b64url)?
+    if (key_bytes.len() != 32) {
+        fail .InvalidSignature { reason: "invalid Ed25519 public key length" }
+    }
+    let payload_bytes = decode_b64_std(env.payload)?
+    let sig_bytes = decode_b64_std(env.signature)?
+    if (payload_bytes.is_empty() || sig_bytes.len() != 64) {
+        fail .InvalidSignature { reason: "empty payload or invalid signature length" }
+    }
+    if (!verify_ed25519_raw(key_bytes.view_of(), payload_bytes.view_of(), sig_bytes.view_of())) {
+        fail .InvalidSignature { reason: "Ed25519 signature verification failed" }
+    }
+    payload_bytes
+}
+
+/// Validate a catalog/download URL: requires `https://` unless `allow_insecure_localhost`
+/// is true and the host is `127.0.0.1`, `localhost`, or `[::1]`.
+pub fn validate_download_url(raw: str, allow_insecure_localhost: bool) -> () fails { PluginMgrError } {
+    let trimmed = raw.trim()
+    if (trimmed.is_empty()) {
+        fail .InsecureUrl { url: raw.clone() }
+    }
+    let sep = trimmed.find("://") catch {
+        NotFound => fail .InsecureUrl { url: raw.clone() }
+    }
+    let scheme = ascii_lower(trimmed[0..sep].clone())
+    let rest = trimmed[(sep + 3)..trimmed.len()].clone()
+    if (scheme == "https") {
+        if (rest.is_empty()) {
+            fail .InsecureUrl { url: raw.clone() }
+        }
+        return ()
+    }
+    if (scheme == "http" && allow_insecure_localhost) {
+        let host = extract_url_host(rest)
+        if (host == "127.0.0.1" || host == "localhost" || host == "::1") {
+            return ()
+        }
+    }
+    fail .InsecureUrl { url: raw.clone() }
+}
+
+priv fn extract_url_host(after_scheme: str) -> str {
+    let end = after_scheme.len()
+    for i in 0..after_scheme.len() {
+        let b = after_scheme.byte(i)
+        if (b == '/' || b == '?' || b == '#') {
+            end = i
+            break
+        }
+    }
+    let authority = after_scheme[0..end].clone()
+    if (authority.starts_with("[")) {
+        let close = authority.find("]") catch { NotFound => return "" }
+        return ascii_lower(authority[1..close].clone())
+    }
+    let colon = authority.find(":") catch { NotFound => return ascii_lower(authority) }
+    ascii_lower(authority[0..colon].clone())
+}
+
+priv fn obj_lookup(keys: [str], values: [std.json.Value], target: str) -> Option<std.json.Value> {
+    let count = if (keys.len() < values.len()) { keys.len() } else { values.len() }
+    for i in 0..count {
+        if (keys[i] == target) {
+            return .Some(values[i].clone())
+        }
+    }
+    .None
+}
+
+/// Parse a curated `catalog.json` payload (supports both `{"version":1,"plugins":[...]}`
+/// and bare `[...]` array). Filters to `wasm`/`sdplugin` kinds, deduplicates IDs,
+/// and sorts featured first then case-insensitive name then ID.
+pub fn parse_curated_catalog_json(payload: [u8]) -> Vec<CuratedEntry> fails { PluginMgrError } {
+    if (payload.len() == 0) {
+        fail .InvalidJson { detail: "empty curated catalog JSON" }
+    }
+    if (payload.len() > MAX_CURATED_CATALOG_BYTES) {
+        fail .PayloadTooLarge { size: payload.len(), limit: MAX_CURATED_CATALOG_BYTES }
+    }
+    let text = std.text.from_utf8_slice(payload) catch {
+        _ => fail .InvalidJson { detail: "catalog JSON is not valid UTF-8" }
+    }
+    let trimmed = text.trim()
+    if (trimmed.is_empty()) {
+        fail .InvalidJson { detail: "empty curated catalog JSON" }
+    }
+
+    let raw_entries: Vec<CuratedEntry> = []
+    if (trimmed.starts_with("[")) {
+        raw_entries = decode_curated_array(trimmed)?
+    } else if (trimmed.starts_with("{")) {
+        let val: std.json.Value = std.json.decode(trimmed) catch {
+            e => fail .InvalidJson { detail: "parse curated catalog document: ${e.format()}" }
+        }
+        let .Object { keys, values } = val else {
+            fail .InvalidJson { detail: "unexpected curated catalog JSON format" }
+        }
+        if (obj_lookup(keys.view_of(), values.view_of(), "plugins") is .Some(.List { items })) {
+            raw_entries = decode_curated_items(items.view_of())?
+        }
+    } else {
+        fail .InvalidJson { detail: "unexpected curated catalog JSON format" }
+    }
+
+    let seen: Set<str> = Set.new()
+    let cleaned: Vec<CuratedEntry> = []
+    for i in 0..raw_entries.len() {
+        let e = raw_entries[i]
+        let id = e.id.trim()
+        if (id.is_empty()) {
+            continue
+        }
+        let lower_id = ascii_lower(id)
+        if (seen.contains(lower_id)) {
+            continue
+        }
+        if (e.kind != .Wasm && e.kind != .StreamDeck) {
+            continue
+        }
+        let _ = seen.insert(lower_id)
+        let name = e.name.trim()
+        let hosts: Vec<str> = []
+        for hi in 0..e.allowed_hosts.len() {
+            let h = e.allowed_hosts[hi].trim()
+            if (!h.is_empty()) {
+                hosts.push(h)
+            }
+        }
+        cleaned.push(CuratedEntry {
+            id: id.clone(),
+            name: if (name.is_empty()) { id } else { name },
+            kind: e.kind,
+            author: e.author.trim(),
+            category: e.category.trim(),
+            description: e.description.trim(),
+            repository: e.repository.trim(),
+            asset_name: e.asset_name.trim(),
+            download_url: e.download_url.trim(),
+            sha256: ascii_lower(e.sha256.trim()),
+            icon_url: e.icon_url.trim(),
+            allowed_hosts: hosts,
+            featured: e.featured,
+            min_app_version: e.min_app_version.trim(),
+        })
+    }
+
+    cleaned.sort_by { a, b =>
+        if (a.featured != b.featured) {
+            if (a.featured) { .Less } else { .Greater }
+        } else {
+            let an = ascii_lower(a.name)
+            let bn = ascii_lower(b.name)
+            if (an < bn) {
+                .Less
+            } else if (an > bn) {
+                .Greater
+            } else if (a.id < b.id) {
+                .Less
+            } else if (a.id > b.id) {
+                .Greater
+            } else {
+                .Equal
+            }
+        }
+    }
+    cleaned
+}
+
+priv fn decode_curated_array(trimmed: str) -> Vec<CuratedEntry> fails { PluginMgrError } {
+    let val: std.json.Value = std.json.decode(trimmed) catch {
+        e => fail .InvalidJson { detail: "parse curated catalog array: ${e.format()}" }
+    }
+    let .List { items } = val else {
+        fail .InvalidJson { detail: "expected JSON array" }
+    }
+    decode_curated_items(items.view_of())?
+}
+
+priv fn decode_curated_items(items: [std.json.Value]) -> Vec<CuratedEntry> fails { PluginMgrError } {
+    let out: Vec<CuratedEntry> = []
+    for i in 0..items.len() {
+        let .Object { keys, values } = items[i] else {
+            continue
+        }
+        let kind_str = match obj_lookup(keys.view_of(), values.view_of(), "kind") {
+            .Some(.Str { value }) => ascii_lower(value.trim()),
+            _ => continue,
+        }
+        let kind: pc_plugin.ProviderKind = if (kind_str == "wasm") {
+            .Wasm
+        } else if (kind_str == "sdplugin") {
+            .StreamDeck
+        } else {
+            continue
+        }
+        let enc = std.json.encode(items[i])
+        let entry: CuratedEntry = std.json.decode(enc) catch {
+            e => fail .InvalidJson { detail: "parse curated entry[$i]: ${e.format()}" }
+        }
+        entry.kind = kind
+        out.push(entry)
+    }
+    out
+}
+
+/// Filter curated entries case-insensitively across Name, ID, Author, Category, Description, and Kind.
+pub fn filter_curated(entries: [CuratedEntry], query: str) -> Vec<CuratedEntry> {
+    let q = ascii_lower(query.trim())
+    let out: Vec<CuratedEntry> = []
+    if (q.is_empty()) {
+        for i in 0..entries.len() {
+            out.push(clone_curated_entry(entries[i]))
+        }
+        return out
+    }
+    for i in 0..entries.len() {
+        let e = entries[i]
+        let kind_s = pc_plugin.provider_kind_str(e.kind)
+        if (ascii_lower(e.name).contains(q)
+            || ascii_lower(e.id).contains(q)
+            || ascii_lower(e.author).contains(q)
+            || ascii_lower(e.category).contains(q)
+            || ascii_lower(e.description).contains(q)
+            || kind_s.contains(q)) {
+            out.push(clone_curated_entry(e))
+        }
+    }
+    out
+}
+
+/// Abstract installed plugin summary passed from `pc-wasm` and `pc-sdplugin` hosts.
+@derive(std.Eq, std.Show)
+pub struct InstalledPluginInfo {
+    pub uuid: str,
+    pub name: str,
+    pub version: str,
+    pub kind: pc_plugin.ProviderKind,
+    pub path_or_dir: str,
+    pub user_managed: bool,
+    pub repository: str,
+    pub asset_name: str,
+}
+
+/// Reconciled catalog installation state.
+@derive(std.Eq, std.Show)
+pub enum InstallStatus {
+    NotInstalled
+    InstalledUpToDate
+    UpdateAvailable { latest: str }
+    IncompatibleAppVersion { min_version: str }
+}
+
+/// Curated catalog entry paired with current local install status.
+@derive(std.Eq, std.Show)
+pub struct ReconciledEntry {
+    pub entry: CuratedEntry,
+    pub status: InstallStatus,
+    pub installed_version: str,
+}
+
+/// Reconcile curated catalog entries against installed plugins, `app_version`,
+/// and an optional map of `lowercase(pluginID) -> latestVersion`.
+pub fn reconcile_catalog(
+    entries: [CuratedEntry],
+    installed: [InstalledPluginInfo],
+    latest_versions: Map<str, str>,
+    app_version: str,
+) -> Vec<ReconciledEntry> {
+    let inst_map: Map<str, InstalledPluginInfo> = Map.new()
+    for i in 0..installed.len() {
+        let key = ascii_lower(installed[i].uuid.trim())
+        if (!key.is_empty()) {
+            inst_map.insert(key, InstalledPluginInfo {
+                uuid: installed[i].uuid.clone(),
+                name: installed[i].name.clone(),
+                version: installed[i].version.clone(),
+                kind: installed[i].kind,
+                path_or_dir: installed[i].path_or_dir.clone(),
+                user_managed: installed[i].user_managed,
+                repository: installed[i].repository.clone(),
+                asset_name: installed[i].asset_name.clone(),
+            })
+        }
+    }
+
+    let out: Vec<ReconciledEntry> = []
+    for i in 0..entries.len() {
+        let e = entries[i]
+        let lower_id = ascii_lower(e.id.trim())
+        if (!e.min_app_version.is_empty() && !app_version.trim().is_empty()
+            && compare_versions(app_version, e.min_app_version) < 0) {
+            out.push(ReconciledEntry {
+                entry: clone_curated_entry(e),
+                status: .IncompatibleAppVersion { min_version: e.min_app_version.clone() },
+                installed_version: "",
+            })
+            continue
+        }
+        match inst_map.lookup(lower_id) {
+            .None => {
+                out.push(ReconciledEntry {
+                    entry: clone_curated_entry(e),
+                    status: .NotInstalled,
+                    installed_version: "",
+                })
+            },
+            .Some(info) => {
+                let st: InstallStatus = match latest_versions.lookup(lower_id) {
+                    .Some(latest) if is_newer_version(latest, info.version) => {
+                        .UpdateAvailable { latest: normalize_version(latest) }
+                    },
+                    _ => .InstalledUpToDate,
+                }
+                out.push(ReconciledEntry {
+                    entry: clone_curated_entry(e),
+                    status: st,
+                    installed_version: normalize_version(info.version),
+                })
+            },
+        }
+    }
+    out
+}
+
+/// Concrete install/uninstall operation routed for `.wasm` or `.streamDeckPlugin` hosts.
+@derive(std.Eq, std.Show)
+pub enum InstallRoute {
+    InstallWasm {
+        id: str,
+        owner: str,
+        repo: str,
+        asset_name: str,
+        download_url: str,
+        sha256: str,
+        allowed_hosts: Vec<str>,
+    }
+    InstallStreamDeck {
+        entry: pc_sdplugin.CatalogueEntry,
+    }
+    UninstallWasm { uuid: str, path: str }
+    UninstallStreamDeck { uuid: str, dir: str }
+}
+
+/// Route a curated catalog entry into a concrete `.wasm` or `.streamDeckPlugin` install plan.
+pub fn plan_curated_install(
+    entry: CuratedEntry,
+    app_version: str,
+    allow_insecure_localhost: bool,
+) -> InstallRoute fails { PluginMgrError } {
+    if (!entry.min_app_version.is_empty() && !app_version.trim().is_empty()
+        && compare_versions(app_version, entry.min_app_version) < 0) {
+        fail .AppTooOld {
+            id: entry.id.clone(),
+            min_version: entry.min_app_version.clone(),
+            app_version: app_version.clone(),
+        }
+    }
+    if (!entry.download_url.trim().is_empty()) {
+        validate_download_url(entry.download_url, allow_insecure_localhost)?
+    }
+    match entry.kind {
+        .Wasm => {
+            let owner = ""
+            let repo = ""
+            if (parse_github_repo(entry.repository) is .Some((o, r))) {
+                owner = o
+                repo = r
+            } else if (entry.download_url.trim().is_empty()) {
+                fail .InvalidRepository { url: entry.repository.clone() }
+            }
+            let hosts: Vec<str> = []
+            for i in 0..entry.allowed_hosts.len() {
+                hosts.push(entry.allowed_hosts[i].clone())
+            }
+            .InstallWasm {
+                id: entry.id.clone(),
+                owner,
+                repo,
+                asset_name: entry.asset_name.clone(),
+                download_url: entry.download_url.clone(),
+                sha256: entry.sha256.clone(),
+                allowed_hosts: hosts,
+            }
+        },
+        .StreamDeck => {
+            .InstallStreamDeck { entry: entry.to_sd_catalogue_entry() }
+        },
+        .Builtin => {
+            fail .UnsupportedKind { kind: "builtin" }
+        },
+    }
+}
+
+/// Route an uninstall request strictly for user-managed plugins.
+pub fn plan_uninstall(info: InstalledPluginInfo) -> InstallRoute fails { PluginMgrError } {
+    if (!info.user_managed) {
+        fail .NotManaged { uuid: info.uuid.clone() }
+    }
+    match info.kind {
+        .Wasm => .UninstallWasm { uuid: info.uuid.clone(), path: info.path_or_dir.clone() },
+        .StreamDeck => .UninstallStreamDeck { uuid: info.uuid.clone(), dir: info.path_or_dir.clone() },
+        .Builtin => fail .UnsupportedKind { kind: "builtin" },
+    }
+}
+
+/// Describes an available upgrade for a user-managed installed plugin.
+@derive(std.Eq, std.Show)
+pub struct PluginUpdate {
+    pub uuid: str,
+    pub name: str,
+    pub kind: pc_plugin.ProviderKind,
+    pub source: str,
+    pub current_version: str,
+    pub latest_version: str,
+    pub repository: str,
+    pub asset_name: str,
+}
+
+/// Summary produced by checking installed user-managed plugins for updates.
+@derive(std.Eq, std.Show)
+pub struct UpdateSummary {
+    pub updates: Vec<PluginUpdate>,
+    pub checked_count: u64,
+}
+
+/// Compute available updates offline by matching user-managed installed plugins against
+/// curated entries, OpenAction entries, and a map of `lowercase(owner/repo) -> latestVersion`.
+pub fn check_plugin_updates(
+    installed: [InstalledPluginInfo],
+    curated: [CuratedEntry],
+    oa_entries: [pc_sdplugin.CatalogueEntry],
+    repo_latest_versions: Map<str, str>,
+) -> UpdateSummary {
+    let curated_by_id: Map<str, CuratedEntry> = Map.new()
+    for i in 0..curated.len() {
+        curated_by_id.insert(ascii_lower(curated[i].id), clone_curated_entry(curated[i]))
+    }
+    let oa_by_id: Map<str, pc_sdplugin.CatalogueEntry> = Map.new()
+    for i in 0..oa_entries.len() {
+        oa_by_id.insert(ascii_lower(oa_entries[i].id), pc_sdplugin.clone_catalogue_entry(oa_entries[i]))
+    }
+
+    let updates: Vec<PluginUpdate> = []
+    let checked: u64 = 0
+
+    for i in 0..installed.len() {
+        let st = installed[i]
+        if (st.uuid.trim().is_empty() || !st.user_managed) {
+            continue
+        }
+        let key = ascii_lower(st.uuid.trim())
+        let repo_url = st.repository.clone()
+        let asset_name = st.asset_name.clone()
+        let source = "github"
+        let oa_version = ""
+
+        if (curated_by_id.lookup(key) is .Some(ce) && ce.kind == st.kind) {
+            source = "curated"
+            if (!ce.repository.is_empty()) {
+                repo_url = ce.repository
+            }
+            if (!ce.asset_name.is_empty()) {
+                asset_name = ce.asset_name
+            }
+        }
+        if (st.kind == .StreamDeck && oa_by_id.lookup(key) is .Some(oe)) {
+            if (source == "github") {
+                source = "openaction"
+            }
+            if (repo_url.is_empty()) {
+                repo_url = oe.repository
+            }
+            oa_version = oe.version
+        }
+
+        if (!oa_version.is_empty()) {
+            checked += 1
+            if (is_newer_version(oa_version, st.version)) {
+                updates.push(PluginUpdate {
+                    uuid: st.uuid.clone(),
+                    name: st.name.clone(),
+                    kind: st.kind,
+                    source,
+                    current_version: normalize_version(st.version),
+                    latest_version: normalize_version(oa_version),
+                    repository: repo_url,
+                    asset_name,
+                })
+            }
+            continue
+        }
+
+        let .Some((owner, repo)) = parse_github_repo(repo_url) else {
+            continue
+        }
+        checked += 1
+        let repo_key = ascii_lower("$owner/$repo")
+        if (repo_latest_versions.lookup(repo_key) is .Some(latest) && is_newer_version(latest, st.version)) {
+            updates.push(PluginUpdate {
+                uuid: st.uuid.clone(),
+                name: st.name.clone(),
+                kind: st.kind,
+                source,
+                current_version: normalize_version(st.version),
+                latest_version: normalize_version(latest),
+                repository: repo_url,
+                asset_name,
+            })
+        }
+    }
+
+    updates.sort_by { a, b =>
+        let an = ascii_lower(a.name)
+        let bn = ascii_lower(b.name)
+        if (an < bn) {
+            .Less
+        } else if (an > bn) {
+            .Greater
+        } else if (ascii_lower(a.uuid) < ascii_lower(b.uuid)) {
+            .Less
+        } else if (ascii_lower(a.uuid) > ascii_lower(b.uuid)) {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+    UpdateSummary { updates, checked_count: checked }
+}

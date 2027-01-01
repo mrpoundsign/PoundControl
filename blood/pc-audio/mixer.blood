@@ -1,0 +1,366 @@
+namespace pc_audio
+
+// Polyphonic 48 kHz stereo float32 soundboard mixer and null test backend.
+// Mirrors pkg/builtin/soundboard/mixer.go with overlap, restart, toggle, and
+// hold trigger modes, linear fade-outs, per-pad and master gain, mute,
+// oldest-voice eviction, stop-by-id / stop-slot / stop-others / stop-all,
+// and soft-limit clipping protection.
+
+pub struct ActiveVoice {
+    pub id: u64
+    pub slot_ctx: str
+    pub samples: Vec<f32>
+    pub cursor: u64
+    pub gain: f32
+    pub stopping: bool
+    pub fade_remaining: u64
+    pub fade_total: u64
+}
+
+pub struct TriggerResult {
+    pub voice_id: u64
+    pub stopped: bool
+}
+
+pub struct Mixer {
+    pub voices: Vec<ActiveVoice>
+    pub next_id: u64
+    pub master_vol: f32
+    pub muted: bool
+    pub max_voices: u64
+    pub target_device: str
+}
+
+pub fn Mixer.new() -> Mixer {
+    Mixer {
+        voices: []
+        next_id: 0
+        master_vol: 1.0f32
+        muted: false
+        max_voices: DEFAULT_MAX_VOICES
+        target_device: ""
+    }
+}
+
+pub fn Mixer.output_device(m: Mixer) -> str {
+    if (m.target_device.is_empty()) {
+        SYSTEM_DEFAULT_DEVICE.clone()
+    } else {
+        m.target_device.clone()
+    }
+}
+
+pub fn Mixer.set_output_device(mut m: Mixer, name: str) {
+    m.target_device = normalize_device_name(name)
+}
+
+pub fn Mixer.set_master_volume(mut m: Mixer, vol: f32) {
+    m.master_vol = clamp_f32(vol, 0.0f32, 1.0f32)
+}
+
+pub fn Mixer.set_muted(mut m: Mixer, muted: bool) {
+    m.muted = muted
+}
+
+pub fn Mixer.set_max_voices(mut m: Mixer, n: u64) {
+    let clamped = if (n < 1) {
+        1u64
+    } else if (n > MAX_ALLOWED_VOICES) {
+        MAX_ALLOWED_VOICES
+    } else {
+        n
+    }
+    m.max_voices = clamped
+    if (m.voices.len() > clamped) {
+        let drop_count = m.voices.len() - clamped
+        let kept: Vec<ActiveVoice> = Vec.with_capacity(clamped)
+        let i: u64 = 0
+        for v in move std.mem.take(mut m.voices) {
+            if (i >= drop_count) {
+                kept.push(move v)
+            }
+            i += 1
+        }
+        m.voices = kept
+    }
+}
+
+pub fn Mixer.add_voice(mut m: Mixer, slot_ctx: str, clip: Clip, gain: f32) -> u64 {
+    if (clip.samples.len() < 2) {
+        return 0
+    }
+    let clamped_gain = clamp_f32(gain, 0.0f32, 1.5f32)
+    m.next_id += 1
+    let id = m.next_id
+    if (m.voices.len() >= m.max_voices) {
+        let drop_count = m.voices.len() - m.max_voices + 1
+        let kept: Vec<ActiveVoice> = Vec.with_capacity(m.max_voices)
+        let i: u64 = 0
+        for v in move std.mem.take(mut m.voices) {
+            if (i >= drop_count) {
+                kept.push(move v)
+            }
+            i += 1
+        }
+        m.voices = kept
+    }
+    m.voices.push(ActiveVoice {
+        id: id
+        slot_ctx: slot_ctx.clone()
+        samples: clip.clone_clip().samples
+        cursor: 0
+        gain: clamped_gain
+        stopping: false
+        fade_remaining: 0
+        fade_total: 0
+    })
+    id
+}
+
+// Triggers a soundboard pad using the requested playback mode.
+pub fn Mixer.trigger(mut m: Mixer, slot_ctx: str, clip: Clip, gain: f32, mode: PlayMode, fade_out_ms: u64) -> TriggerResult {
+    let (active_cnt, _rem) = m.active_for_slot(slot_ctx)
+    match (mode) {
+        .Overlap => {
+            let vid = m.add_voice(slot_ctx, clip, gain)
+            TriggerResult { voice_id: vid, stopped: false }
+        }
+        .Restart => {
+            if (active_cnt > 0) {
+                m.stop_slot(slot_ctx, fade_out_ms)
+            }
+            let vid = m.add_voice(slot_ctx, clip, gain)
+            TriggerResult { voice_id: vid, stopped: false }
+        }
+        .Toggle => {
+            if (active_cnt > 0) {
+                m.stop_slot(slot_ctx, fade_out_ms)
+                TriggerResult { voice_id: 0, stopped: true }
+            } else {
+                let vid = m.add_voice(slot_ctx, clip, gain)
+                TriggerResult { voice_id: vid, stopped: false }
+            }
+        }
+        .Hold => {
+            let vid = m.add_voice(slot_ctx, clip, gain)
+            TriggerResult { voice_id: vid, stopped: false }
+        }
+    }
+}
+
+fn fade_ms_to_samples(fade_out_ms: u64) -> u64 {
+    if (fade_out_ms == 0) {
+        return 0
+    }
+    let frames = (fade_out_ms * SAMPLE_RATE.to_u64()) / 1000
+    let clamped_frames = if (frames == 0) { 1u64 } else { frames }
+    clamped_frames * 2
+}
+
+pub fn Mixer.stop_by_id(mut m: Mixer, voice_id: u64, fade_out_ms: u64) {
+    let fade_samples = fade_ms_to_samples(fade_out_ms)
+    if (fade_samples == 0) {
+        let kept: Vec<ActiveVoice> = []
+        for v in move std.mem.take(mut m.voices) {
+            if (v.id != voice_id) {
+                kept.push(move v)
+            }
+        }
+        m.voices = kept
+        return
+    }
+    for v in mut m.voices {
+        if (v.id == voice_id && (!v.stopping || v.fade_remaining > fade_samples)) {
+            v.stopping = true
+            v.fade_remaining = fade_samples
+            v.fade_total = fade_samples
+        }
+    }
+}
+
+pub fn Mixer.stop_slot(mut m: Mixer, slot_ctx: str, fade_out_ms: u64) {
+    let fade_samples = fade_ms_to_samples(fade_out_ms)
+    if (fade_samples == 0) {
+        let kept: Vec<ActiveVoice> = []
+        for v in move std.mem.take(mut m.voices) {
+            if (v.slot_ctx != slot_ctx) {
+                kept.push(move v)
+            }
+        }
+        m.voices = kept
+        return
+    }
+    for v in mut m.voices {
+        if (v.slot_ctx == slot_ctx && (!v.stopping || v.fade_remaining > fade_samples)) {
+            v.stopping = true
+            v.fade_remaining = fade_samples
+            v.fade_total = fade_samples
+        }
+    }
+}
+
+pub fn Mixer.stop_others(mut m: Mixer, except_slot_ctx: str, fade_out_ms: u64) {
+    let fade_samples = fade_ms_to_samples(fade_out_ms)
+    if (fade_samples == 0) {
+        let kept: Vec<ActiveVoice> = []
+        for v in move std.mem.take(mut m.voices) {
+            if (v.slot_ctx == except_slot_ctx) {
+                kept.push(move v)
+            }
+        }
+        m.voices = kept
+        return
+    }
+    for v in mut m.voices {
+        if (v.slot_ctx != except_slot_ctx && (!v.stopping || v.fade_remaining > fade_samples)) {
+            v.stopping = true
+            v.fade_remaining = fade_samples
+            v.fade_total = fade_samples
+        }
+    }
+}
+
+pub fn Mixer.stop_all(mut m: Mixer, fade_out_ms: u64) {
+    let fade_samples = fade_ms_to_samples(fade_out_ms)
+    if (fade_samples == 0) {
+        m.voices.clear()
+        return
+    }
+    for v in mut m.voices {
+        if (!v.stopping || v.fade_remaining > fade_samples) {
+            v.stopping = true
+            v.fade_remaining = fade_samples
+            v.fade_total = fade_samples
+        }
+    }
+}
+
+pub fn Mixer.has_voice(m: Mixer, voice_id: u64) -> bool {
+    for v in m.voices.view_of() {
+        if (v.id == voice_id) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn Mixer.total_active(m: Mixer) -> u64 {
+    m.voices.len()
+}
+
+// Returns (active_count, longest_remaining_ms) for the given slot context.
+pub fn Mixer.active_for_slot(m: Mixer, slot_ctx: str) -> (u64, u64) {
+    let count: u64 = 0
+    let max_rem: u64 = 0
+    for v in m.voices.view_of() {
+        if (v.slot_ctx != slot_ctx) {
+            continue
+        }
+        count += 1
+        let rem = if (v.samples.len() > v.cursor) { v.samples.len() - v.cursor } else { 0 }
+        let eff = if (v.stopping && v.fade_remaining < rem) { v.fade_remaining } else { rem }
+        if (eff > max_rem) {
+            max_rem = eff
+        }
+    }
+    if (count == 0) {
+        return (0, 0)
+    }
+    let frames = max_rem / 2
+    let dur_ms = (frames * 1000) / SAMPLE_RATE.to_u64()
+    (count, dur_ms)
+}
+
+// Renders the next interleaved stereo float32 buffer into out.
+// Returns the number of voices that finished during this block.
+pub fn Mixer.mix_into(mut m: Mixer, mut out: [f32]) -> u64 {
+    for i in 0..out.len() {
+        out[i] = 0.0f32
+    }
+    let aligned = out.len() - (out.len() % 2)
+    if (aligned == 0) {
+        return 0
+    }
+    let master = if (m.muted) { 0.0f32 } else { m.master_vol }
+    let finished: u64 = 0
+    let kept: Vec<ActiveVoice> = []
+
+    for v in move std.mem.take(mut m.voices) {
+        let cur = v.cursor
+        let fade_rem = v.fade_remaining
+        let fade_tot = v.fade_total
+        let stopping = v.stopping
+        let slen = v.samples.len()
+
+        let frame_idx: u64 = 0
+        while (frame_idx < aligned) {
+            if (cur + 1 >= slen || (stopping && fade_rem == 0)) {
+                break
+            }
+            let fade_mult = if (stopping && fade_tot > 0) {
+                let fm = fade_rem.to_f32() / fade_tot.to_f32()
+                if (fade_rem >= 2) { fade_rem -= 2 } else { fade_rem = 0 }
+                fm
+            } else {
+                1.0f32
+            }
+            let scale = v.gain * fade_mult * master
+            if (scale != 0.0f32) {
+                out[frame_idx] += v.samples[cur] * scale
+                out[frame_idx + 1] += v.samples[cur + 1] * scale
+            }
+            cur += 2
+            frame_idx += 2
+        }
+
+        if (cur + 1 < slen && (!stopping || fade_rem > 0)) {
+            kept.push(ActiveVoice {
+                id: v.id
+                slot_ctx: move v.slot_ctx
+                samples: move v.samples
+                cursor: cur
+                gain: v.gain
+                stopping: stopping
+                fade_remaining: fade_rem
+                fade_total: fade_tot
+            })
+        } else {
+            finished += 1
+        }
+    }
+    m.voices = kept
+
+    for i in 0..aligned {
+        out[i] = soft_limit_sample(out[i])
+    }
+    finished
+}
+
+// Silent/in-memory backend for deterministic unit testing (never touches audio hardware).
+pub struct NullBackend {
+    pub mixer: Mixer
+    pub rendered: Vec<f32>
+    pub blocks_written: u64
+}
+
+pub fn NullBackend.new() -> NullBackend {
+    NullBackend {
+        mixer: Mixer.new()
+        rendered: []
+        blocks_written: 0
+    }
+}
+
+pub fn NullBackend.pump_frames(mut nb: NullBackend, frames: u64) -> u64 {
+    if (frames == 0) {
+        return 0
+    }
+    let buf: Vec<f32> = Vec.filled(frames * 2, 0.0f32)
+    let slice = buf.items.slice_mut(0, frames * 2)
+    let finished = nb.mixer.mix_into(mut slice)
+    for s in buf.view_of() {
+        nb.rendered.push(s)
+    }
+    nb.blocks_written += 1
+    finished
+}

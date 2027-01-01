@@ -1,0 +1,538 @@
+namespace pc_tile
+
+// Asset helpers: format detection, path sanitization, base64/data-URI encoding & decoding,
+// SHA-256 content-hashed asset import, square center-crop, resize, and PNG encoding.
+
+pub const MAX_IMPORTED_IMAGE_BYTES: u64 = 10 * 1024 * 1024
+
+/// Recognized tile image formats.
+@derive(Copy, Eq, Show)
+pub enum ImageKind {
+    Svg
+    Png
+    Jpeg
+    Gif
+    Unknown
+}
+
+fn str_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        out.push_byte(if b >= 65 && b <= 90 { b + 32 } else { b })
+    }
+    out.to_str() catch { std.Malformed { .. } => s.clone() }
+}
+
+/// Detects SVG, PNG, JPEG, or GIF image format from raw bytes.
+pub fn detect_image_kind(data: [u8]) -> ImageKind {
+    if data.len() >= 8 &&
+        data[0] == 137 && data[1] == 80 && data[2] == 78 && data[3] == 71 &&
+        data[4] == 13 && data[5] == 10 && data[6] == 26 && data[7] == 10 {
+        return .Png
+    }
+    if data.len() >= 3 && data[0] == 255 && data[1] == 216 && data[2] == 255 {
+        return .Jpeg
+    }
+    if data.len() >= 6 && data[0] == 71 && data[1] == 73 && data[2] == 70 &&
+        data[3] == 56 && (data[4] == 55 || data[4] == 57) && data[5] == 97 {
+        return .Gif
+    }
+    if looks_like_svg(data) {
+        return .Svg
+    }
+    .Unknown
+}
+
+/// Reports whether a URI string uses the `data:` scheme (case-insensitive).
+pub fn is_data_uri(uri: str) -> bool {
+    let t = uri.trim()
+    if t.len() < 5 {
+        return false
+    }
+    let prefix = str_lower(t[0..5].clone())
+    prefix == "data:"
+}
+
+/// Extracts the lowercase file extension (including leading `.`) from a path or filename.
+pub fn path_ext(p: str) -> str {
+    let n = p.len()
+    let i = n
+    while i > 0 {
+        i -= 1
+        let b = p.byte(i)
+        if b == 47 || b == 92 {
+            return ""
+        }
+        if b == 46 {
+            if i == 0 || i + 1 == n {
+                return ""
+            }
+            return str_lower(p[i..n].clone())
+        }
+    }
+    ""
+}
+
+/// Returns the MIME content type for an image file extension.
+pub fn content_type_for_ext(ext: str) -> str {
+    match str_lower(ext.trim()) {
+        ".svg" => "image/svg+xml",
+        ".png" => "image/png",
+        ".jpg" => "image/jpeg",
+        ".jpeg" => "image/jpeg",
+        ".gif" => "image/gif",
+        _ => "application/octet-stream",
+    }
+}
+
+/// Normalizes and validates an image extension (`.png`, `.jpg`, `.jpeg`, `.svg`, `.gif`).
+pub fn normalize_image_ext(raw: str) -> str fails { TileError } {
+    let ext = str_lower(raw.trim())
+    if !ext.is_empty() && ext.byte(0) != 46 {
+        let dotted = ".$ext"
+        ext = dotted
+    }
+    match ext {
+        ".png" => ".png",
+        ".jpg" => ".jpg",
+        ".jpeg" => ".jpeg",
+        ".svg" => ".svg",
+        ".gif" => ".gif",
+        _ => fail .UnsupportedFormat { ext },
+    }
+}
+
+/// Encodes raw bytes as a standard base64 string.
+pub fn base64_encode(data: [u8]) -> str {
+    std.enc.base64_str(data, .Standard)
+}
+
+/// Decodes a standard base64 string, stripping ASCII whitespace and falling back to unpadded mode.
+pub fn base64_decode(raw: str) -> Vec<u8> fails { TileError } {
+    let cleaned = std.bytes.Bytes.with_capacity(raw.len())
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b != 32 && b != 10 && b != 13 && b != 9 {
+            cleaned.push_byte(b)
+        }
+    }
+    let slice = cleaned.view_of()
+    let decoded = std.enc.base64_decode_vec_with(slice, .Standard, .Strict) catch {
+        std.Malformed => {
+            std.enc.base64_decode_vec_with(slice, .StandardNoPad, .Lenient) catch {
+                std.Malformed => fail .DecodeFailed { detail: "invalid base64 payload" }
+            }
+        }
+    }
+    decoded
+}
+
+/// Encodes raw bytes into a `data:<mime>;base64,...` URI.
+pub fn encode_data_uri(mime: str, data: [u8]) -> str {
+    let b64 = base64_encode(data)
+    "data:$mime;base64,$b64"
+}
+
+/// Encodes an SVG document string into a `data:image/svg+xml;base64,...` URI.
+pub fn encode_svg_data_uri(svg_text: str) -> str {
+    let data = std.bytes.of_str(svg_text)
+    encode_data_uri("image/svg+xml", data.view_of())
+}
+
+/// Encodes PNG bytes into a `data:image/png;base64,...` URI.
+pub fn encode_png_data_uri(png_bytes: [u8]) -> str {
+    encode_data_uri("image/png", png_bytes)
+}
+
+fn percent_decode(s: str) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 37 && i + 2 < s.len() {
+            let .Some(hi) = std.enc.hex_nibble(s.byte(i + 1)) else {
+                out.push(b)
+                i += 1
+                continue
+            }
+            let .Some(lo) = std.enc.hex_nibble(s.byte(i + 2)) else {
+                out.push(b)
+                i += 1
+                continue
+            }
+            out.push(hi * 16 + lo)
+            i += 3
+        } else {
+            out.push(b)
+            i += 1
+        }
+    }
+    out
+}
+
+/// Parses a `data:` URI into `(lowercase_meta, decoded_bytes)`.
+pub fn decode_data_uri(uri: str) -> (str, Vec<u8>) fails { TileError } {
+    let trimmed = uri.trim()
+    if !is_data_uri(trimmed) {
+        fail .InvalidUri { reason: "missing data: prefix" }
+    }
+    let comma = trimmed.find(",") catch {
+        NotFound => fail .InvalidUri { reason: "missing comma separator" }
+    }
+    let meta = str_lower(trimmed[5..comma].clone())
+    let payload = trimmed[(comma + 1)..trimmed.len()].clone()
+    let data = if meta.contains(";base64") {
+        base64_decode(payload)?
+    } else {
+        percent_decode(payload)
+    }
+    (meta, data)
+}
+
+/// Sanitizes a relative asset/archive path: converts `\` to `/`, strips leading `./`,
+/// collapses redundant slashes, and rejects empty paths, NUL bytes, absolute paths,
+/// Windows drive prefixes, and `..` traversal segments.
+pub fn sanitize_relative_path(raw: str) -> str fails { TileError } {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        fail .InvalidPath { path: raw.clone(), reason: "empty path" }
+    }
+    for i in 0..trimmed.len() {
+        if trimmed.byte(i) == 0 {
+            fail .InvalidPath { path: raw.clone(), reason: "contains NUL byte" }
+        }
+    }
+    let slashed = trimmed.replace("\\", "/")
+    if slashed.starts_with("/") {
+        fail .InvalidPath { path: raw.clone(), reason: "absolute path not allowed" }
+    }
+    // Reject Windows drive-letter prefix like "C:/..." or "C:..."
+    if slashed.len() >= 2 && slashed.byte(1) == 58 {
+        let c = slashed.byte(0)
+        if (c >= 65 && c <= 90) || (c >= 97 && c <= 122) {
+            fail .InvalidPath { path: raw.clone(), reason: "drive letter not allowed" }
+        }
+    }
+    let parts = slashed.split("/")
+    let clean: Vec<str> = []
+    for i in 0..parts.len() {
+        let seg = parts[i]
+        if seg.is_empty() || seg == "." {
+            continue
+        }
+        if seg == ".." {
+            fail .InvalidPath { path: raw.clone(), reason: "parent traversal '..' not allowed" }
+        }
+        clean.push(seg.clone())
+    }
+    if clean.is_empty() {
+        fail .InvalidPath { path: raw.clone(), reason: "path resolves to empty" }
+    }
+    std.text.join(clean, "/")
+}
+
+fn strip_file_uri_prefix(uri: str) -> str {
+    let trimmed = uri.trim()
+    if trimmed.len() >= 7 && str_lower(trimmed[0..7].clone()) == "file://" {
+        let rest = trimmed[7..trimmed.len()].clone()
+        // Handle file:///C:/... Windows style
+        if rest.len() >= 3 && rest.byte(0) == 47 && rest.byte(2) == 58 {
+            return rest[1..rest.len()].clone()
+        }
+        return rest
+    }
+    trimmed
+}
+
+fn is_existing_regular_file(p: str) -> bool needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat(p) catch { std.sys.IoError { .. } => return false }
+    st.kind != .Dir
+}
+
+/// Resolves a local path, `file://` URI, or Stream Deck asset stem into `(resolved_path, content_type)`.
+pub fn resolve_image_file(uri: str) -> Option<(str, str)> needs { std.sys.Fs } {
+    let trimmed = uri.trim()
+    if trimmed.is_empty() || is_data_uri(trimmed) {
+        return .None
+    }
+    let raw_path = strip_file_uri_prefix(trimmed)
+    let clean = std.path.normalize_in(std.path.host_flavor(), raw_path)
+    if is_existing_regular_file(clean) {
+        return .Some((clean, content_type_for_ext(path_ext(clean))))
+    }
+    let ext = path_ext(clean)
+    let stem = if ext.is_empty() {
+        clean
+    } else {
+        clean[0..(clean.len() - ext.len())].clone()
+    }
+    let candidates: Vec<str> = [
+        "$stem.svg",
+        "$stem@2x.png",
+        "$stem.png",
+        "$stem@2x.jpg",
+        "$stem.jpg",
+        "$stem.jpeg",
+    ]
+    for i in 0..candidates.len() {
+        if is_existing_regular_file(candidates[i]) {
+            return .Some((candidates[i].clone(), content_type_for_ext(path_ext(candidates[i]))))
+        }
+    }
+    .None
+}
+
+/// Decodes raw SVG, PNG, JPEG, or GIF bytes into an RGBA8 buffer of side length `size` (for SVG).
+pub fn decode_image_bytes(raw: [u8], size: u64) -> RgbaBuffer fails { TileError } {
+    if raw.len() == 0 {
+        fail .EmptyInput
+    }
+    let target = if size == 0 { DEFAULT_TILE_SIZE } else { size }
+    let kind = detect_image_kind(raw)
+    if kind is .Svg {
+        let svg_text = std.text.from_utf8(bytes_to_owned_vec(raw)) catch {
+            std.Malformed => fail .DecodeFailed { detail: "SVG payload is not valid UTF-8" }
+        }
+        let prepped = prepare_svg_for_raster(svg_text)
+        let prepped_bytes = std.bytes.of_str(prepped)
+        let surface = svg.render(prepped_bytes.view_of(), target, target) catch {
+            e => fail .DecodeFailed { detail: svg.error_message(e) }
+        }
+        return RgbaBuffer {
+            width: surface.width,
+            height: surface.height,
+            pixels: surface.pixels,
+        }
+    }
+    let caps = image.Caps.default()
+    let img = image.decode(raw, caps) catch {
+        e => fail .DecodeFailed { detail: std.text.show(e) }
+    }
+    RgbaBuffer {
+        width: img.w.to_u64(),
+        height: img.h.to_u64(),
+        pixels: img.pixels,
+    }
+}
+
+fn bytes_to_owned_vec(bs: [u8]) -> Vec<u8> {
+    let v: Vec<u8> = Vec.with_capacity<u8>(bs.len())
+    for i in 0..bs.len() {
+        v.push(bs[i])
+    }
+    v
+}
+
+priv fn decode_data_uri_opt(uri: str) -> Option<(str, Vec<u8>)> {
+    let res = try {
+        .Some(decode_data_uri(uri)?)
+    } catch {
+        TileError.InvalidUri { .. } => .None,
+        TileError.EmptyInput => .None,
+        TileError.DecodeFailed { .. } => .None,
+        TileError.InvalidPath { .. } => .None,
+        TileError.UnsupportedFormat { .. } => .None,
+        TileError.PayloadTooLarge { .. } => .None,
+        TileError.EncodeFailed { .. } => .None,
+        TileError.IoFailed { .. } => .None,
+        TileError.NotFound { .. } => .None,
+        TileError.InvalidJson { .. } => .None,
+        TileError.InvalidSignature { .. } => .None,
+        TileError.Sha256Mismatch { .. } => .None,
+        TileError.InsecureUrl { .. } => .None,
+        TileError.InvalidArchive { .. } => .None,
+        TileError.InvalidManifest { .. } => .None,
+    }
+    res
+}
+
+/// Return the raw UTF-8 SVG document text if `uri` resolves to an SVG (`builtin://`, `data:image/svg+xml`, or local `.svg`).
+pub fn read_raw_svg_text(uri: str) -> Option<str> needs { std.sys.Fs } {
+    let trimmed = uri.trim()
+    if (trimmed.is_empty()) {
+        return .None
+    }
+    if (trimmed.starts_with("builtin://")) {
+        let icon_id = trimmed[10..trimmed.len()].trim()
+        let .Some(meta) = find_builtin_icon(icon_id) else {
+            return .None
+        }
+        let .Some((_, payload)) = decode_data_uri_opt(meta.data_uri) else {
+            return .None
+        }
+        if (!looks_like_svg(payload.view_of())) { return .None }
+        let s = std.text.from_utf8(payload) catch { std.Malformed => return .None }
+        return .Some(s)
+    }
+    if (is_data_uri(trimmed)) {
+        let .Some((mime, payload)) = decode_data_uri_opt(trimmed) else {
+            return .None
+        }
+        if (!str_lower(mime).contains("image/svg+xml") && !looks_like_svg(payload.view_of())) {
+            return .None
+        }
+        let s = std.text.from_utf8(payload) catch { std.Malformed => return .None }
+        return .Some(s)
+    }
+    let .Some((resolved, mime)) = resolve_image_file(trimmed) else {
+        return .None
+    }
+    let raw = std.sys.Fs.read(resolved) catch {
+        std.sys.IoError { .. } => return .None
+    }
+    if (mime != "image/svg+xml" && !looks_like_svg(raw.view_of())) {
+        return .None
+    }
+    let s = std.text.from_utf8(raw) catch { std.Malformed => return .None }
+    .Some(s)
+}
+
+/// Decodes a `builtin://<id>` URI, `data:` URI, or local filesystem image path into an `RgbaBuffer`.
+pub fn decode_image(uri: str, size: u64) -> RgbaBuffer needs { std.sys.Fs } fails { TileError } {
+    let trimmed = uri.trim()
+    if trimmed.is_empty() {
+        fail .EmptyInput
+    }
+    let target = if size == 0 { DEFAULT_TILE_SIZE } else { size }
+    if trimmed.starts_with("builtin://") {
+        let icon_id = trimmed[10..trimmed.len()].trim()
+        let .Some(meta) = find_builtin_icon(icon_id) else {
+            fail .NotFound { what: "builtin icon '$icon_id'" }
+        }
+        let (_, payload) = decode_data_uri(meta.data_uri)?
+        return decode_image_bytes(payload.view_of(), target)?
+    }
+    if is_data_uri(trimmed) {
+        let (_, payload) = decode_data_uri(trimmed)?
+        return decode_image_bytes(payload.view_of(), target)?
+    }
+    let .Some((resolved, _)) = resolve_image_file(trimmed) else {
+        fail .NotFound { what: "image file '$trimmed'" }
+    }
+    let raw = std.sys.Fs.read(resolved) catch {
+        e => fail .IoFailed { detail: std.text.show(e) }
+    }
+    decode_image_bytes(raw.view_of(), target)?
+}
+
+/// Validates in-memory image bytes and writes them atomically by SHA-256 content hash
+/// into `assets_dir`. When `assets_dir` is empty, returns a base64 `data:` URI.
+pub fn import_image_bytes(assets_dir: str, ext: str, raw: [u8]) -> str needs { std.sys.Fs } fails { TileError } {
+    let norm_ext = normalize_image_ext(ext)?
+    if raw.len() == 0 {
+        fail .EmptyInput
+    }
+    if raw.len() > MAX_IMPORTED_IMAGE_BYTES {
+        fail .PayloadTooLarge { size: raw.len(), limit: MAX_IMPORTED_IMAGE_BYTES }
+    }
+    let _ = decode_image_bytes(raw, DEFAULT_TILE_SIZE)?
+    let target_dir = assets_dir.trim()
+    if target_dir.is_empty() {
+        return encode_data_uri(content_type_for_ext(norm_ext), raw)
+    }
+    write_hashed_asset(target_dir, norm_ext, raw)?
+}
+
+/// Validates a local image file and copies it atomically by SHA-256 content hash into `assets_dir`.
+/// When `assets_dir` is empty, validates and returns the cleaned source path.
+pub fn import_image_file(assets_dir: str, src_path: str) -> str needs { std.sys.Fs } fails { TileError } {
+    let raw_path = src_path.trim()
+    if raw_path.is_empty() {
+        fail .EmptyInput
+    }
+    let cleaned = std.path.normalize(strip_file_uri_prefix(raw_path))
+    let ext = normalize_image_ext(path_ext(cleaned))?
+    let st = std.sys.Fs.stat(cleaned) catch {
+        e => fail .IoFailed { detail: std.text.show(e) }
+    }
+    if st.kind == .Dir {
+        fail .InvalidPath { path: cleaned, reason: "path is a directory" }
+    }
+    if st.len > MAX_IMPORTED_IMAGE_BYTES {
+        fail .PayloadTooLarge { size: st.len, limit: MAX_IMPORTED_IMAGE_BYTES }
+    }
+    let raw = std.sys.Fs.read(cleaned) catch {
+        e => fail .IoFailed { detail: std.text.show(e) }
+    }
+    let _ = decode_image_bytes(raw.view_of(), DEFAULT_TILE_SIZE)?
+    let target_dir = assets_dir.trim()
+    if target_dir.is_empty() {
+        return cleaned
+    }
+    write_hashed_asset(target_dir, ext, raw.view_of())?
+}
+
+fn write_hashed_asset(target_dir: str, ext: str, raw: [u8]) -> str needs { std.sys.Fs } fails { TileError } {
+    std.sys.Fs.make_dir_all(target_dir) catch {
+        e => fail .IoFailed { detail: std.text.show(e) }
+    }
+    let digest = std.crypto.sha256(raw)
+    let hex = std.enc.hex_32(digest)
+    let short_hex = hex[0..32].clone()
+    let dst_path = std.path.join(target_dir, "$short_hex$ext")
+    let already = std.sys.Fs.exists(dst_path) catch { std.sys.IoError { .. } => false }
+    if already {
+        return dst_path
+    }
+    std.sys.Fs.write_atomic(dst_path, raw) catch {
+        e => fail .IoFailed { detail: std.text.show(e) }
+    }
+    dst_path
+}
+
+/// Center-crops an RGBA buffer into a 1:1 square (CSS `object-fit: cover`).
+pub fn crop_square(src: RgbaBuffer) -> RgbaBuffer {
+    if src.width == 0 || src.height == 0 || src.width == src.height {
+        return src.clone()
+    }
+    let side = std.num.min(src.width, src.height)
+    let x0 = (src.width - side) / 2
+    let y0 = (src.height - side) / 2
+    let dst_pixels: Vec<u8> = Vec.with_capacity<u8>(side * side * 4)
+    for y in 0..side {
+        for x in 0..side {
+            let si = ((y0 + y) * src.width + (x0 + x)) * 4
+            dst_pixels.push(src.pixels[si])
+            dst_pixels.push(src.pixels[si + 1])
+            dst_pixels.push(src.pixels[si + 2])
+            dst_pixels.push(src.pixels[si + 3])
+        }
+    }
+    RgbaBuffer { width: side, height: side, pixels: dst_pixels }
+}
+
+/// Resizes an RGBA buffer to `(out_w, out_h)` using `pkg/image`.
+pub fn resize_rgba(src: RgbaBuffer, out_w: u32, out_h: u32) -> RgbaBuffer fails { TileError } {
+    if out_w == 0 || out_h == 0 {
+        fail .EncodeFailed { detail: "target dimensions must be positive" }
+    }
+    let img = image.Image {
+        w: src.width.to_u32(),
+        h: src.height.to_u32(),
+        pixels: src.pixels.clone(),
+    }
+    let resized = image.resize(img, out_w, out_h) catch {
+        e => fail .EncodeFailed { detail: std.text.show(e) }
+    }
+    RgbaBuffer {
+        width: resized.w.to_u64(),
+        height: resized.h.to_u64(),
+        pixels: resized.pixels,
+    }
+}
+
+/// Encodes an RGBA8 buffer to PNG bytes using `pkg/image`.
+pub fn encode_png(src: RgbaBuffer) -> Vec<u8> fails { TileError } {
+    if src.width == 0 || src.height == 0 {
+        fail .EncodeFailed { detail: "cannot encode empty image" }
+    }
+    let img = image.Image {
+        w: src.width.to_u32(),
+        h: src.height.to_u32(),
+        pixels: src.pixels.clone(),
+    }
+    image.png_encode(img) catch {
+        e => fail .EncodeFailed { detail: std.text.show(e) }
+    }
+}

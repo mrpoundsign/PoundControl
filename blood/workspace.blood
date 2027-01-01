@@ -1,0 +1,25 @@
+Workspace {
+    members: [
+        "pc-deck"
+        "pc-plugin"
+        "pc-secrets"
+        "pc-tls"
+        "pc-tile"
+        "pc-audio"
+        "pc-platform"
+        "pc-builtin"
+        "pc-wasm"
+        "pc-sdplugin"
+        "pc-pluginmgr"
+        "pc-webdeck"
+        "pc-app"
+        "pc-kit"
+        "pc-desktop"
+    ]
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+        Grant { via: ["http", "tls"], caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+    ]
+    toolchain: "0.0.26"
+}

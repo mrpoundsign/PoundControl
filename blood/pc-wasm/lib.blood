@@ -1,0 +1,12 @@
+namespace pc_wasm
+
+// Sandboxed WebAssembly (.wasm) plugin host for PoundControl.
+// Built on a portable zero-dependency C99 Wasm 1.0 + Sign-Ext + NonTrapping-FPToInt
+// + Bulk-Memory + Table-Ops + WASI Preview 1 reactor VM (wasm_vm.c) with cooperative
+// host-call stepping for all 13 `poundcontrol.*` imports, strict host allowlist
+// enforcement, bounded timers/WebSockets/dynamic options/logs, restart backoff,
+// hot-reload discovery, and `pc-tls` network transport.
+
+pub fn version() -> str {
+    "0.3.0"
+}

@@ -1,0 +1,295 @@
+namespace pc_platform
+
+// Keyboard chord and media command mapping normalized for Windows, Linux (X11), and macOS.
+// Direct port of pkg/builtin/apps/keys.go.
+
+@derive(Copy, Eq, Show)
+pub enum MediaCommand {
+    PlayPause,
+    Next,
+    Prev,
+    Stop,
+    VolumeUp,
+    VolumeDown,
+    VolumeMute,
+}
+
+pub fn MediaCommand.to_id(cmd: MediaCommand) -> i32 {
+    match (cmd) {
+        .PlayPause => 1
+        .Next => 2
+        .Prev => 3
+        .Stop => 4
+        .VolumeUp => 5
+        .VolumeDown => 6
+        .VolumeMute => 7
+    }
+}
+
+pub fn MediaCommand.to_wire(cmd: MediaCommand) -> str {
+    match (cmd) {
+        .PlayPause => "play_pause"
+        .Next => "next"
+        .Prev => "previous"
+        .Stop => "stop"
+        .VolumeUp => "volume_up"
+        .VolumeDown => "volume_down"
+        .VolumeMute => "volume_mute"
+    }
+}
+
+pub fn parse_media_command(raw: str) -> Option<MediaCommand> {
+    let k = ascii_lower_str(raw.trim())
+    if (k == "play_pause" || k == "playpause" || k == "toggle") { return .Some(.PlayPause) }
+    if (k == "next") { return .Some(.Next) }
+    if (k == "previous" || k == "prev") { return .Some(.Prev) }
+    if (k == "stop") { return .Some(.Stop) }
+    if (k == "volume_up" || k == "vol_up") { return .Some(.VolumeUp) }
+    if (k == "volume_down" || k == "vol_down") { return .Some(.VolumeDown) }
+    if (k == "volume_mute" || k == "mute") { return .Some(.VolumeMute) }
+    .None
+}
+
+@derive(Eq, Show)
+pub struct Chord {
+    pub ctrl: bool
+    pub shift: bool
+    pub alt: bool
+    pub win: bool
+    pub key: str
+    pub win_vk: u32
+    pub win_ext: bool
+    pub x11_key: str
+    pub mac_keycode: i32
+    pub mac_text: str
+}
+
+pub fn Chord.format(c: Chord) -> str {
+    let parts: Vec<str> = []
+    if (c.ctrl) { parts.push("Ctrl") }
+    if (c.shift) { parts.push("Shift") }
+    if (c.alt) { parts.push("Alt") }
+    if (c.win) { parts.push("Win") }
+    if (!c.key.is_empty()) { parts.push(c.key.clone()) }
+    std.text.join(parts, "+")
+}
+
+pub fn Chord.to_xdotool(c: Chord) -> str {
+    let parts: Vec<str> = []
+    if (c.ctrl) { parts.push("ctrl") }
+    if (c.shift) { parts.push("shift") }
+    if (c.alt) { parts.push("alt") }
+    if (c.win) { parts.push("super") }
+    if (!c.x11_key.is_empty()) { parts.push(c.x11_key.clone()) }
+    std.text.join(parts, "+")
+}
+
+struct KeyEntry {
+    name: str
+    vk: u32
+    ext: bool
+    x11: str
+    mac_code: i32
+    mac_text: str
+}
+
+fn mac_alpha_code(ch: u8) -> i32 {
+    if (ch == 'A') { return 0 }
+    if (ch == 'B') { return 11 }
+    if (ch == 'C') { return 8 }
+    if (ch == 'D') { return 2 }
+    if (ch == 'E') { return 14 }
+    if (ch == 'F') { return 3 }
+    if (ch == 'G') { return 5 }
+    if (ch == 'H') { return 4 }
+    if (ch == 'I') { return 34 }
+    if (ch == 'J') { return 38 }
+    if (ch == 'K') { return 40 }
+    if (ch == 'L') { return 37 }
+    if (ch == 'M') { return 46 }
+    if (ch == 'N') { return 45 }
+    if (ch == 'O') { return 31 }
+    if (ch == 'P') { return 35 }
+    if (ch == 'Q') { return 12 }
+    if (ch == 'R') { return 15 }
+    if (ch == 'S') { return 1 }
+    if (ch == 'T') { return 17 }
+    if (ch == 'U') { return 32 }
+    if (ch == 'V') { return 9 }
+    if (ch == 'W') { return 13 }
+    if (ch == 'X') { return 7 }
+    if (ch == 'Y') { return 16 }
+    if (ch == 'Z') { return 6 }
+    0
+}
+
+fn mac_digit_code(ch: u8) -> i32 {
+    if (ch == '0') { return 29 }
+    if (ch == '1') { return 18 }
+    if (ch == '2') { return 19 }
+    if (ch == '3') { return 20 }
+    if (ch == '4') { return 21 }
+    if (ch == '5') { return 23 }
+    if (ch == '6') { return 22 }
+    if (ch == '7') { return 26 }
+    if (ch == '8') { return 28 }
+    if (ch == '9') { return 25 }
+    0
+}
+
+fn mac_func_code(n: u32) -> i32 {
+    let codes: [i32; 24] = [
+        122, 120, 99, 118, 96, 97, 98, 100, 101, 109, 103, 111,
+        105, 107, 113, 106, 64, 79, 80, 90, 0, 0, 0, 0,
+    ]
+    if (n >= 1u32 && n <= 24u32) {
+        codes[(n - 1u32).to_u64()]
+    } else {
+        0
+    }
+}
+
+fn lookup_key_entry(token: str) -> Option<KeyEntry> {
+    let upper = ascii_upper_str(token.trim())
+    if (upper.len() == 1) {
+        let ch = upper.byte(0)
+        if (ch >= 'A' && ch <= 'Z') {
+            let lower = ascii_lower_str(upper)
+            return .Some(KeyEntry {
+                name: upper
+                vk: ch.to_u32()
+                ext: false
+                x11: lower.clone()
+                mac_code: mac_alpha_code(ch)
+                mac_text: lower
+            })
+        }
+        if (ch >= '0' && ch <= '9') {
+            return .Some(KeyEntry {
+                name: upper.clone()
+                vk: ch.to_u32()
+                ext: false
+                x11: upper.clone()
+                mac_code: mac_digit_code(ch)
+                mac_text: upper
+            })
+        }
+    }
+    if (upper.len() >= 2 && upper.len() <= 3 && upper.byte(0) == 'F') {
+        let idx = std.num.parse_u64(upper[1..upper.len()]) catch {
+            std.Malformed { .. } => 0
+            std.Overflow { .. } => 0
+        }
+        if (idx >= 1 && idx <= 24) {
+            let fname = "F${idx}"
+            return .Some(KeyEntry {
+                name: fname.clone()
+                vk: 0x70u32 + (idx - 1).to_u32()
+                ext: false
+                x11: fname
+                mac_code: mac_func_code(idx.to_u32())
+                mac_text: ""
+            })
+        }
+    }
+    if (upper == "ENTER" || upper == "RETURN") {
+        return .Some(KeyEntry { name: "Enter", vk: 0x0Du32, ext: false, x11: "Return", mac_code: 36, mac_text: "" })
+    }
+    if (upper == "ESCAPE" || upper == "ESC") {
+        return .Some(KeyEntry { name: "Escape", vk: 0x1Bu32, ext: false, x11: "Escape", mac_code: 53, mac_text: "" })
+    }
+    if (upper == "TAB") {
+        return .Some(KeyEntry { name: "Tab", vk: 0x09u32, ext: false, x11: "Tab", mac_code: 48, mac_text: "" })
+    }
+    if (upper == "SPACE") {
+        return .Some(KeyEntry { name: "Space", vk: 0x20u32, ext: false, x11: "space", mac_code: 49, mac_text: " " })
+    }
+    if (upper == "BACKSPACE" || upper == "BACK") {
+        return .Some(KeyEntry { name: "Backspace", vk: 0x08u32, ext: false, x11: "BackSpace", mac_code: 51, mac_text: "" })
+    }
+    if (upper == "DELETE" || upper == "DEL") {
+        return .Some(KeyEntry { name: "Delete", vk: 0x2Eu32, ext: true, x11: "Delete", mac_code: 117, mac_text: "" })
+    }
+    if (upper == "INSERT" || upper == "INS") {
+        return .Some(KeyEntry { name: "Insert", vk: 0x2Du32, ext: true, x11: "Insert", mac_code: 114, mac_text: "" })
+    }
+    if (upper == "HOME") {
+        return .Some(KeyEntry { name: "Home", vk: 0x24u32, ext: true, x11: "Home", mac_code: 115, mac_text: "" })
+    }
+    if (upper == "END") {
+        return .Some(KeyEntry { name: "End", vk: 0x23u32, ext: true, x11: "End", mac_code: 119, mac_text: "" })
+    }
+    if (upper == "PAGEUP" || upper == "PGUP" || upper == "PRIOR") {
+        return .Some(KeyEntry { name: "PageUp", vk: 0x21u32, ext: true, x11: "Page_Up", mac_code: 116, mac_text: "" })
+    }
+    if (upper == "PAGEDOWN" || upper == "PGDN" || upper == "NEXT") {
+        return .Some(KeyEntry { name: "PageDown", vk: 0x22u32, ext: true, x11: "Page_Down", mac_code: 121, mac_text: "" })
+    }
+    if (upper == "UP") {
+        return .Some(KeyEntry { name: "Up", vk: 0x26u32, ext: true, x11: "Up", mac_code: 126, mac_text: "" })
+    }
+    if (upper == "DOWN") {
+        return .Some(KeyEntry { name: "Down", vk: 0x28u32, ext: true, x11: "Down", mac_code: 125, mac_text: "" })
+    }
+    if (upper == "LEFT") {
+        return .Some(KeyEntry { name: "Left", vk: 0x25u32, ext: true, x11: "Left", mac_code: 123, mac_text: "" })
+    }
+    if (upper == "RIGHT") {
+        return .Some(KeyEntry { name: "Right", vk: 0x27u32, ext: true, x11: "Right", mac_code: 124, mac_text: "" })
+    }
+    if (upper == "PAUSE") {
+        return .Some(KeyEntry { name: "Pause", vk: 0x13u32, ext: false, x11: "Pause", mac_code: 113, mac_text: "" })
+    }
+    .None
+}
+
+pub fn parse_chord(raw: str) -> Chord fails { HotkeyError } {
+    let trimmed = raw.trim()
+    if (trimmed.is_empty()) {
+        fail HotkeyError { message: "hotkey chord cannot be empty" }
+    }
+    let ctrl = false
+    let shift = false
+    let alt = false
+    let win = false
+    let found: Option<KeyEntry> = .None
+
+    for part in trimmed.split("+") {
+        let token = part.trim()
+        if (token.is_empty()) { continue }
+        let lower = ascii_lower_str(token)
+        if (lower == "ctrl" || lower == "control") {
+            ctrl = true
+        } else if (lower == "shift") {
+            shift = true
+        } else if (lower == "alt" || lower == "option") {
+            alt = true
+        } else if (lower == "win" || lower == "super" || lower == "meta" || lower == "cmd" || lower == "command") {
+            win = true
+        } else {
+            if (found.is_some()) {
+                fail HotkeyError { message: "multiple non-modifier keys in '${raw}'" }
+            }
+            let .Some(entry) = lookup_key_entry(token) else {
+                fail HotkeyError { message: "unsupported key '${token}'" }
+            }
+            found = .Some(entry)
+        }
+    }
+
+    let .Some(entry) = found else {
+        fail HotkeyError { message: "chord '${raw}' must include a key" }
+    }
+    Chord {
+        ctrl: ctrl
+        shift: shift
+        alt: alt
+        win: win
+        key: entry.name
+        win_vk: entry.vk
+        win_ext: entry.ext
+        x11_key: entry.x11
+        mac_keycode: entry.mac_code
+        mac_text: entry.mac_text
+    }
+}

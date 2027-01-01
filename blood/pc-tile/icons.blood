@@ -1,0 +1,320 @@
+namespace pc_tile
+
+// Built-in 24x24 SVG vector icon library ported from pkg/tile/icons.go.
+
+const ICON_INK_LIGHT: str = "#FFFFFF"
+const ICON_INK_SKY: str = "#7DD3FC"
+const ICON_INK_GREEN: str = "#4ADE80"
+const ICON_INK_RED: str = "#FB7185"
+const ICON_INK_RED_FILL: str = "#EF4444"
+const ICON_INK_AMBER: str = "#FCD34D"
+const ICON_INK_PURP: str = "#D8B4FE"
+const ICON_INK_TEAL: str = "#5EEAD4"
+
+fn wrap_svg_icon(body: str) -> str {
+    let b = body.trim()
+    "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"64\" height=\"64\" viewBox=\"0 0 24 24\">$b</svg>"
+}
+
+fn svg_icon_data_uri(body: str) -> str {
+    encode_svg_data_uri(wrap_svg_icon(body))
+}
+
+fn stroke_path(d: str, col: str) -> str {
+    "<path d=\"$d\" fill=\"none\" stroke=\"$col\" stroke-width=\"2.35\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/>"
+}
+
+fn fill_path(d: str, col: str) -> str {
+    "<path d=\"$d\" fill=\"$col\"/>"
+}
+
+fn stroke_rect(x: str, y: str, w: str, h: str, r: str, col: str) -> str {
+    "<rect x=\"$x\" y=\"$y\" width=\"$w\" height=\"$h\" rx=\"$r\" ry=\"$r\" fill=\"none\" stroke=\"$col\" stroke-width=\"2.35\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/>"
+}
+
+fn stroke_circle(cx: str, cy: str, r: str, col: str) -> str {
+    "<circle cx=\"$cx\" cy=\"$cy\" r=\"$r\" fill=\"none\" stroke=\"$col\" stroke-width=\"2.35\"/>"
+}
+
+fn fill_circle(cx: str, cy: str, r: str, col: str) -> str {
+    "<circle cx=\"$cx\" cy=\"$cy\" r=\"$r\" fill=\"$col\"/>"
+}
+
+/// Metadata and SVG payload for a built-in action icon.
+@derive(Eq)
+pub struct IconMeta {
+    pub id: str,
+    pub name: str,
+    pub category: str,
+    pub svg: str,
+    pub data_uri: str,
+}
+
+fn make_meta(id: str, name: str, category: str, body: str) -> IconMeta {
+    let svg_text = wrap_svg_icon(body)
+    let data_uri = encode_svg_data_uri(svg_text)
+    IconMeta { id: id.clone(), name: name.clone(), category: category.clone(), svg: svg_text, data_uri }
+}
+
+// OBS Studio icon SVG bodies
+fn body_scene() -> str {
+    let out = stroke_rect("2", "4", "20", "13", "2.5", ICON_INK_SKY)
+    out.push(stroke_path("M8 21h8M12 17v4", ICON_INK_LIGHT))
+    out
+}
+
+fn body_webcam() -> str {
+    let out = stroke_rect("2", "6", "14", "12", "2.5", ICON_INK_SKY)
+    out.push(stroke_path("M22 8l-6 4 6 4V8z", ICON_INK_LIGHT))
+    out
+}
+
+fn body_mic() -> str {
+    let out = stroke_rect("9", "2", "6", "11", "3", ICON_INK_LIGHT)
+    out.push(stroke_path("M5 10a7 7 0 0 0 14 0M12 17v5M8 22h8", ICON_INK_GREEN))
+    out
+}
+
+fn body_mic_off() -> str {
+    let out = stroke_rect("9", "2", "6", "11", "3", ICON_INK_LIGHT)
+    out.push(stroke_path("M5 10a7 7 0 0 0 10.7 5.9M12 17v5M8 22h8M3 3l18 18", ICON_INK_RED))
+    out
+}
+
+fn body_volume() -> str {
+    let out = stroke_path("M11 5L6 9H2v6h4l5 4V5z", ICON_INK_LIGHT)
+    out.push(stroke_path("M15.5 8.5a5 5 0 0 1 0 7M18.5 6a8.5 8.5 0 0 1 0 12", ICON_INK_SKY))
+    out
+}
+
+fn body_broadcast() -> str {
+    let out = fill_circle("12", "12", "2.5", ICON_INK_RED_FILL)
+    out.push(stroke_path("M7.8 16.2a6 6 0 0 1 0-8.4M16.2 7.8a6 6 0 0 1 0 8.4", ICON_INK_RED))
+    out.push(stroke_path("M4.9 19.1a10 10 0 0 1 0-14.2M19.1 4.9a10 10 0 0 1 0 14.2", ICON_INK_LIGHT))
+    out
+}
+
+fn body_record() -> str {
+    let out = stroke_circle("12", "12", "9", ICON_INK_LIGHT)
+    out.push(fill_circle("12", "12", "4.5", ICON_INK_RED_FILL))
+    out
+}
+
+fn body_replay() -> str {
+    let out = stroke_path("M3 12a9 9 0 1 0 3-6.7L3 8", ICON_INK_AMBER)
+    out.push(stroke_path("M3 3v5h5", ICON_INK_AMBER))
+    out.push(stroke_path("M12 7v5l3.5 2", ICON_INK_LIGHT))
+    out
+}
+
+fn body_studio_mode() -> str {
+    let out = stroke_rect("2", "4", "9", "16", "2", ICON_INK_LIGHT)
+    out.push(stroke_rect("13", "4", "9", "16", "2", ICON_INK_SKY))
+    out
+}
+
+fn body_custom_obs() -> str {
+    stroke_path("M12 2l2.5 5 5.5.8-4 3.9.9 5.5-4.9-2.6-4.9 2.6.9-5.5-4-3.9 5.5-.8L12 2z", ICON_INK_PURP)
+}
+
+// App & System Control icon SVG bodies
+fn body_play_app() -> str {
+    let out = stroke_rect("3", "4", "18", "16", "2.5", ICON_INK_LIGHT)
+    out.push(stroke_path("M3 9h18M10 13l4 2.5-4 2.5v-5z", ICON_INK_SKY))
+    out
+}
+
+fn body_external_link() -> str {
+    let out = stroke_path("M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6", ICON_INK_LIGHT)
+    out.push(stroke_path("M15 3h6v6M10 14L21 3", ICON_INK_SKY))
+    out
+}
+
+fn body_webhook() -> str {
+    let out = stroke_circle("12", "12", "9", ICON_INK_GREEN)
+    out.push(stroke_path("M3.5 9h17M3.5 15h17M12 3a13 13 0 0 1 0 18M12 3a13 13 0 0 0 0 18", ICON_INK_LIGHT))
+    out
+}
+
+fn body_websocket() -> str {
+    stroke_path("M13 2L4 14h7l-1 8 10-12h-7l0-8z", ICON_INK_PURP)
+}
+
+fn body_keyboard() -> str {
+    let out = stroke_rect("2", "6", "20", "12", "2.5", ICON_INK_AMBER)
+    out.push(stroke_path("M6 10h2M10 10h2M14 10h2M18 10h0M7 14h10", ICON_INK_LIGHT))
+    out
+}
+
+fn body_type_text() -> str {
+    stroke_path("M4 7V4h16v3M12 4v16M9 20h6", ICON_INK_AMBER)
+}
+
+fn body_media_play() -> str {
+    let out = fill_path("M6 5l9 7-9 7V5z", ICON_INK_TEAL)
+    out.push(stroke_path("M17 6v12M20 6v12", ICON_INK_LIGHT))
+    out
+}
+
+// Core Navigation & Macro icon SVG bodies
+fn body_page_next() -> str {
+    let out = stroke_rect("3", "4", "18", "16", "2.5", ICON_INK_LIGHT)
+    out.push(stroke_path("M10 8l4 4-4 4", ICON_INK_SKY))
+    out
+}
+
+fn body_page_prev() -> str {
+    let out = stroke_rect("3", "4", "18", "16", "2.5", ICON_INK_LIGHT)
+    out.push(stroke_path("M14 8l-4 4 4 4", ICON_INK_SKY))
+    out
+}
+
+fn body_page_grid() -> str {
+    let out = stroke_rect("3", "3", "7.5", "7.5", "1.5", ICON_INK_SKY)
+    out.push(stroke_rect("13.5", "3", "7.5", "7.5", "1.5", ICON_INK_LIGHT))
+    out.push(stroke_rect("3", "13.5", "7.5", "7.5", "1.5", ICON_INK_LIGHT))
+    out.push(stroke_rect("13.5", "13.5", "7.5", "7.5", "1.5", ICON_INK_SKY))
+    out
+}
+
+fn body_profile() -> str {
+    let out = stroke_circle("12", "8", "4", ICON_INK_PURP)
+    out.push(stroke_path("M4 20a8 8 0 0 1 16 0", ICON_INK_LIGHT))
+    out
+}
+
+fn body_folder() -> str {
+    stroke_path("M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7z", ICON_INK_PURP)
+}
+
+fn body_folder_back() -> str {
+    let out = stroke_path("M9 14l-4-4 4-4", ICON_INK_SKY)
+    out.push(stroke_path("M5 10h9a5 5 0 0 1 0 10h-2", ICON_INK_LIGHT))
+    out
+}
+
+fn body_multi_action() -> str {
+    let out = stroke_path("M4 6h16M4 12h12M4 18h8", ICON_INK_LIGHT)
+    out.push(stroke_path("M17 13l4 3-4 3v-6z", ICON_INK_GREEN))
+    out
+}
+
+fn body_clock() -> str {
+    let out = stroke_circle("12", "12", "9", ICON_INK_AMBER)
+    out.push(stroke_path("M12 7v5l3 2", ICON_INK_LIGHT))
+    out
+}
+
+fn body_counter() -> str {
+    let out = stroke_rect("3", "4", "18", "16", "3", ICON_INK_LIGHT)
+    out.push(stroke_path("M12 8v8M8 12h8", ICON_INK_SKY))
+    out
+}
+
+// Soundboard & Creator icon SVG bodies
+fn body_soundwave() -> str {
+    stroke_path("M4 10v4M8 7v10M12 4v16M16 7v10M20 10v4", ICON_INK_AMBER)
+}
+
+fn body_stop_circle() -> str {
+    let out = stroke_circle("12", "12", "9", ICON_INK_LIGHT)
+    out.push("<rect x=\"8.5\" y=\"8.5\" width=\"7\" height=\"7\" rx=\"1.2\" ry=\"1.2\" fill=\"$ICON_INK_RED\"/>")
+    out
+}
+
+fn body_clip() -> str {
+    let out = stroke_circle("6", "6", "3", ICON_INK_PURP)
+    out.push(stroke_circle("6", "18", "3", ICON_INK_PURP))
+    out.push(stroke_path("M8.6 8.6L19 19M8.6 15.4L19 5", ICON_INK_LIGHT))
+    out
+}
+
+// Named built-in icon data-URI accessors (matching pkg/tile/icons.go exports).
+pub fn icon_scene() -> str { svg_icon_data_uri(body_scene()) }
+pub fn icon_webcam() -> str { svg_icon_data_uri(body_webcam()) }
+pub fn icon_mic() -> str { svg_icon_data_uri(body_mic()) }
+pub fn icon_mic_off() -> str { svg_icon_data_uri(body_mic_off()) }
+pub fn icon_volume() -> str { svg_icon_data_uri(body_volume()) }
+pub fn icon_broadcast() -> str { svg_icon_data_uri(body_broadcast()) }
+pub fn icon_record() -> str { svg_icon_data_uri(body_record()) }
+pub fn icon_replay() -> str { svg_icon_data_uri(body_replay()) }
+pub fn icon_studio_mode() -> str { svg_icon_data_uri(body_studio_mode()) }
+pub fn icon_custom_obs() -> str { svg_icon_data_uri(body_custom_obs()) }
+
+pub fn icon_play_app() -> str { svg_icon_data_uri(body_play_app()) }
+pub fn icon_external_link() -> str { svg_icon_data_uri(body_external_link()) }
+pub fn icon_webhook() -> str { svg_icon_data_uri(body_webhook()) }
+pub fn icon_websocket() -> str { svg_icon_data_uri(body_websocket()) }
+pub fn icon_keyboard() -> str { svg_icon_data_uri(body_keyboard()) }
+pub fn icon_type_text() -> str { svg_icon_data_uri(body_type_text()) }
+pub fn icon_media_play() -> str { svg_icon_data_uri(body_media_play()) }
+
+pub fn icon_page_next() -> str { svg_icon_data_uri(body_page_next()) }
+pub fn icon_page_prev() -> str { svg_icon_data_uri(body_page_prev()) }
+pub fn icon_page_grid() -> str { svg_icon_data_uri(body_page_grid()) }
+pub fn icon_profile() -> str { svg_icon_data_uri(body_profile()) }
+pub fn icon_folder() -> str { svg_icon_data_uri(body_folder()) }
+pub fn icon_folder_back() -> str { svg_icon_data_uri(body_folder_back()) }
+pub fn icon_multi_action() -> str { svg_icon_data_uri(body_multi_action()) }
+pub fn icon_clock() -> str { svg_icon_data_uri(body_clock()) }
+pub fn icon_counter() -> str { svg_icon_data_uri(body_counter()) }
+
+pub fn icon_soundwave() -> str { svg_icon_data_uri(body_soundwave()) }
+pub fn icon_stop_circle() -> str { svg_icon_data_uri(body_stop_circle()) }
+pub fn icon_clip() -> str { svg_icon_data_uri(body_clip()) }
+
+/// Returns metadata and data URIs for all 29 built-in action icons.
+pub fn list_builtin_icons() -> Vec<IconMeta> {
+    [
+        make_meta("scene", "Scene", "OBS Studio", body_scene()),
+        make_meta("webcam", "Webcam", "OBS Studio", body_webcam()),
+        make_meta("mic", "Microphone", "OBS Studio", body_mic()),
+        make_meta("mic-off", "Microphone Off", "OBS Studio", body_mic_off()),
+        make_meta("volume", "Volume", "OBS Studio", body_volume()),
+        make_meta("broadcast", "Broadcast", "OBS Studio", body_broadcast()),
+        make_meta("record", "Record", "OBS Studio", body_record()),
+        make_meta("replay", "Replay", "OBS Studio", body_replay()),
+        make_meta("studio-mode", "Studio Mode", "OBS Studio", body_studio_mode()),
+        make_meta("custom-obs", "Custom OBS", "OBS Studio", body_custom_obs()),
+        make_meta("play-app", "Play App", "Apps & System", body_play_app()),
+        make_meta("external-link", "External Link", "Apps & System", body_external_link()),
+        make_meta("webhook", "Webhook", "Apps & System", body_webhook()),
+        make_meta("websocket", "WebSocket", "Apps & System", body_websocket()),
+        make_meta("keyboard", "Keyboard", "Apps & System", body_keyboard()),
+        make_meta("type-text", "Type Text", "Apps & System", body_type_text()),
+        make_meta("media-play", "Media Play", "Apps & System", body_media_play()),
+        make_meta("page-next", "Next Page", "Navigation", body_page_next()),
+        make_meta("page-prev", "Previous Page", "Navigation", body_page_prev()),
+        make_meta("page-grid", "Page Grid", "Navigation", body_page_grid()),
+        make_meta("profile", "Profile", "Navigation", body_profile()),
+        make_meta("folder", "Folder", "Navigation", body_folder()),
+        make_meta("folder-back", "Folder Back", "Navigation", body_folder_back()),
+        make_meta("multi-action", "Multi Action", "Macros", body_multi_action()),
+        make_meta("clock", "Timer / Clock", "Macros", body_clock()),
+        make_meta("counter", "Counter", "Macros", body_counter()),
+        make_meta("soundwave", "Soundwave", "Soundboard", body_soundwave()),
+        make_meta("stop-circle", "Stop", "Soundboard", body_stop_circle()),
+        make_meta("clip", "Clip", "Soundboard", body_clip()),
+    ]
+}
+
+/// Looks up a built-in icon by its kebab-case ID (case-insensitive).
+pub fn find_builtin_icon(id: str) -> Option<IconMeta> {
+    let target = id.trim()
+    if target.is_empty() {
+        return .None
+    }
+    let lowered = std.bytes.Bytes.with_capacity(target.len())
+    for i in 0..target.len() {
+        let b = target.byte(i)
+        lowered.push_byte(if b >= 65 && b <= 90 { b + 32 } else { b })
+    }
+    let key = lowered.to_str() catch { std.Malformed { .. } => return .None }
+    let all = list_builtin_icons()
+    for i in 0..all.len() {
+        if all[i].id == key {
+            return .Some(all[i].clone())
+        }
+    }
+    .None
+}

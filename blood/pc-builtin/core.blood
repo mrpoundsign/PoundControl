@@ -1,0 +1,855 @@
+namespace pc_builtin
+
+// Built-in Core Navigation & Actions provider.
+// Ported from pkg/builtin/core/provider.go.
+
+pub const CORE_PLUGIN_UUID: str = "com.github.mrpoundsign.poundcontrol.core"
+
+pub const ACTION_PAGE_NEXT: str = "com.github.mrpoundsign.poundcontrol.core.page.next"
+pub const ACTION_PAGE_PREV: str = "com.github.mrpoundsign.poundcontrol.core.page.prev"
+pub const ACTION_PAGE_GOTO: str = "com.github.mrpoundsign.poundcontrol.core.page.goto"
+pub const ACTION_PROFILE_SWITCH: str = "com.github.mrpoundsign.poundcontrol.core.profile.switch"
+pub const ACTION_FOLDER_OPEN: str = "com.github.mrpoundsign.poundcontrol.core.folder.open"
+pub const ACTION_FOLDER_BACK: str = "com.github.mrpoundsign.poundcontrol.core.folder.back"
+pub const ACTION_MULTI_ACTION: str = "com.github.mrpoundsign.poundcontrol.core.multiaction"
+pub const ACTION_DELAY: str = "com.github.mrpoundsign.poundcontrol.core.delay"
+pub const ACTION_COUNTER: str = "com.github.mrpoundsign.poundcontrol.core.counter"
+
+pub const MAX_MULTI_ACTION_DEPTH: i64 = 8
+
+/// One ordered step inside a Multi-Action sequence.
+@derive(std.Eq, std.Show, std.Json)
+pub struct MultiActionStep {
+    @std.Json(omit_empty)
+    pub id: str = ""
+    @std.Json(rename: "actionUuid")
+    pub action_uuid: str = ""
+    @std.Json(omit_empty)
+    pub settings: Map<str, std.json.Value> = Map.new()
+    @std.Json(rename: "delayMs")
+    pub delay_ms: i64 = 0
+    pub disabled: bool = false
+}
+
+@derive(std.Eq, Copy, std.Show)
+pub struct CounterState {
+    pub value: i64,
+    pub initial: i64,
+}
+
+/// Runtime state for the built-in Core provider.
+pub struct CoreProvider {
+    pub counters: Map<str, CounterState>,
+}
+
+pub fn new_core_provider() -> CoreProvider {
+    CoreProvider { counters: Map.new() }
+}
+
+pub fn core_manifest() -> pc_plugin.Manifest {
+    pc_plugin.Manifest {
+        uuid: CORE_PLUGIN_UUID,
+        name: "Core Navigation & Actions",
+        version: "0.3.0",
+        author: "PoundControl",
+        description: "Built-in page, profile, folder, multi-action, delay, and counter actions.",
+        icon: "",
+        category_icon: "",
+        provider: .Builtin,
+        required: true,
+        global_settings_schema: [],
+        actions: core_actions(),
+    }
+}
+
+pub fn core_actions() -> Vec<pc_plugin.ActionDescriptor> {
+    let wrap_field = pc_plugin.SettingField {
+        key: "wrap",
+        label: "Wrap Around",
+        field_type: .Bool,
+        section: "",
+        default_value: .Some(json_bool(true)),
+        placeholder: "",
+        help: "Loop back to the opposite end past the first or last page.",
+        options: [],
+        options_key: "",
+        file_extensions: [],
+        required: false,
+        visible_when: .None,
+    }
+    [
+        pc_plugin.ActionDescriptor {
+            uuid: ACTION_PAGE_NEXT,
+            plugin_uuid: CORE_PLUGIN_UUID,
+            name: "Next Page",
+            category: "Core Navigation",
+            tooltip: "Advance to the next page in the active profile",
+            icon: "",
+            default_title: "Next Page",
+            default_color: "#38BDF8",
+            default_image: pc_tile.icon_page_next(),
+            hide_title: false,
+            hidden: false,
+            controllers: [.Keypad],
+            settings_schema: [pc_plugin.clone_setting_field(wrap_field)],
+            provider: .Builtin,
+        },
+        pc_plugin.ActionDescriptor {
+            uuid: ACTION_PAGE_PREV,
+            plugin_uuid: CORE_PLUGIN_UUID,
+            name: "Previous Page",
+            category: "Core Navigation",
+            tooltip: "Return to the previous page in the active profile",
+            icon: "",
+            default_title: "Prev Page",
+            default_color: "#38BDF8",
+            default_image: pc_tile.icon_page_prev(),
+            hide_title: false,
+            hidden: false,
+            controllers: [.Keypad],
+            settings_schema: [wrap_field],
+            provider: .Builtin,
+        },
+        pc_plugin.ActionDescriptor {
+            uuid: ACTION_PAGE_GOTO,
+            plugin_uuid: CORE_PLUGIN_UUID,
+            name: "Go To Page",
+            category: "Core Navigation",
+            tooltip: "Jump directly to a 1-based page number",
+            icon: "",
+            default_title: "Page 1",
+            default_color: "#38BDF8",
+            default_image: pc_tile.icon_page_grid(),
+            hide_title: false,
+            hidden: false,
+            controllers: [.Keypad],
+            settings_schema: [
+                pc_plugin.SettingField {
+                    key: "page",
+                    label: "Page Number",
+                    field_type: .Number,
+                    section: "",
+                    default_value: .Some(json_i64(1)),
+                    placeholder: "1",
+                    help: "",
+                    options: [],
+                    options_key: "",
+                    file_extensions: [],
+                    required: true,
+                    visible_when: .None,
+                },
+            ],
+            provider: .Builtin,
+        },
+        pc_plugin.ActionDescriptor {
+            uuid: ACTION_PROFILE_SWITCH,
+            plugin_uuid: CORE_PLUGIN_UUID,
+            name: "Switch Profile",
+            category: "Core Navigation",
+            tooltip: "Switch the active deck profile by name or ID",
+            icon: "",
+            default_title: "Profile",
+            default_color: "#A855F7",
+            default_image: pc_tile.icon_profile(),
+            hide_title: false,
+            hidden: false,
+            controllers: [.Keypad],
+            settings_schema: [
+                pc_plugin.SettingField {
+                    key: "profile",
+                    label: "Profile Name or ID",
+                    field_type: .Text,
+                    section: "",
+                    default_value: .None,
+                    placeholder: "Default",
+                    help: "",
+                    options: [],
+                    options_key: "",
+                    file_extensions: [],
+                    required: true,
+                    visible_when: .None,
+                },
+            ],
+            provider: .Builtin,
+        },
+        pc_plugin.ActionDescriptor {
+            uuid: ACTION_FOLDER_OPEN,
+            plugin_uuid: CORE_PLUGIN_UUID,
+            name: "Open Folder",
+            category: "Core Navigation",
+            tooltip: "Open a nested sub-deck folder",
+            icon: "",
+            default_title: "Folder",
+            default_color: "#FBBF24",
+            default_image: pc_tile.icon_folder(),
+            hide_title: false,
+            hidden: false,
+            controllers: [.Keypad],
+            settings_schema: [
+                pc_plugin.SettingField {
+                    key: "folderName",
+                    label: "Folder Name",
+                    field_type: .Text,
+                    section: "",
+                    default_value: .Some(json_str("Folder")),
+                    placeholder: "Sub-Deck",
+                    help: "",
+                    options: [],
+                    options_key: "",
+                    file_extensions: [],
+                    required: false,
+                    visible_when: .None,
+                },
+                pc_plugin.SettingField {
+                    key: "folderId",
+                    label: "Folder ID (optional)",
+                    field_type: .Text,
+                    section: pc_plugin.SECTION_ADVANCED,
+                    default_value: .None,
+                    placeholder: "Leave empty to auto-link by slot",
+                    help: "",
+                    options: [],
+                    options_key: "",
+                    file_extensions: [],
+                    required: false,
+                    visible_when: .None,
+                },
+            ],
+            provider: .Builtin,
+        },
+        pc_plugin.ActionDescriptor {
+            uuid: ACTION_FOLDER_BACK,
+            plugin_uuid: CORE_PLUGIN_UUID,
+            name: "Folder Back",
+            category: "Core Navigation",
+            tooltip: "Exit the current folder back to its parent page or folder",
+            icon: "",
+            default_title: "Back",
+            default_color: "#94A3B8",
+            default_image: pc_tile.icon_folder_back(),
+            hide_title: false,
+            hidden: false,
+            controllers: [.Keypad],
+            settings_schema: [],
+            provider: .Builtin,
+        },
+        pc_plugin.ActionDescriptor {
+            uuid: ACTION_MULTI_ACTION,
+            plugin_uuid: CORE_PLUGIN_UUID,
+            name: "Multi-Action",
+            category: "Core Actions",
+            tooltip: "Run a sequential list of actions and delays",
+            icon: "",
+            default_title: "Multi",
+            default_color: "#22C55E",
+            default_image: pc_tile.icon_multi_action(),
+            hide_title: false,
+            hidden: false,
+            controllers: [.Keypad],
+            settings_schema: [
+                pc_plugin.SettingField {
+                    key: "continueOnError",
+                    label: "Continue on Error",
+                    field_type: .Bool,
+                    section: pc_plugin.SECTION_ADVANCED,
+                    default_value: .Some(json_bool(false)),
+                    placeholder: "",
+                    help: "Keep running remaining steps if one step fails.",
+                    options: [],
+                    options_key: "",
+                    file_extensions: [],
+                    required: false,
+                    visible_when: .None,
+                },
+                pc_plugin.SettingField {
+                    key: "steps",
+                    label: "Steps JSON",
+                    field_type: .Multiline,
+                    section: pc_plugin.SECTION_ADVANCED,
+                    default_value: .Some(json_str("[]")),
+                    placeholder: "[{\"actionUuid\":\"com.github.mrpoundsign.poundcontrol.core.delay\",\"settings\":{\"ms\":150}}]",
+                    help: "JSON array of {\"actionUuid\", \"settings\", \"delayMs\", \"disabled\"} objects executed in order.",
+                    options: [],
+                    options_key: "",
+                    file_extensions: [],
+                    required: false,
+                    visible_when: .None,
+                },
+            ],
+            provider: .Builtin,
+        },
+        pc_plugin.ActionDescriptor {
+            uuid: ACTION_DELAY,
+            plugin_uuid: CORE_PLUGIN_UUID,
+            name: "Delay",
+            category: "Core Actions",
+            tooltip: "Pause execution for a configurable duration in milliseconds",
+            icon: "",
+            default_title: "Delay",
+            default_color: "#64748B",
+            default_image: pc_tile.icon_clock(),
+            hide_title: false,
+            hidden: false,
+            controllers: [.Keypad],
+            settings_schema: [
+                pc_plugin.SettingField {
+                    key: "ms",
+                    label: "Duration (ms)",
+                    field_type: .Number,
+                    section: "",
+                    default_value: .Some(json_i64(250)),
+                    placeholder: "250",
+                    help: "",
+                    options: [],
+                    options_key: "",
+                    file_extensions: [],
+                    required: false,
+                    visible_when: .None,
+                },
+            ],
+            provider: .Builtin,
+        },
+        pc_plugin.ActionDescriptor {
+            uuid: ACTION_COUNTER,
+            plugin_uuid: CORE_PLUGIN_UUID,
+            name: "Counter",
+            category: "Core Actions",
+            tooltip: "Increment or dial-adjust an on-tile counter",
+            icon: "",
+            default_title: "Count",
+            default_color: "#38BDF8",
+            default_image: pc_tile.icon_counter(),
+            hide_title: false,
+            hidden: false,
+            controllers: [.Keypad, .Encoder],
+            settings_schema: [
+                pc_plugin.SettingField {
+                    key: "initial",
+                    label: "Initial Value",
+                    field_type: .Number,
+                    section: "",
+                    default_value: .Some(json_i64(0)),
+                    placeholder: "0",
+                    help: "",
+                    options: [],
+                    options_key: "",
+                    file_extensions: [],
+                    required: false,
+                    visible_when: .None,
+                },
+                pc_plugin.SettingField {
+                    key: "step",
+                    label: "Step Delta",
+                    field_type: .Number,
+                    section: "",
+                    default_value: .Some(json_i64(1)),
+                    placeholder: "1",
+                    help: "",
+                    options: [],
+                    options_key: "",
+                    file_extensions: [],
+                    required: false,
+                    visible_when: .None,
+                },
+            ],
+            provider: .Builtin,
+        },
+    ]
+}
+
+// --- Multi-Action Step Parsing, Encoding, Normalization & Duration Estimation ---
+
+/// Decode the `"steps"` entry from Multi-Action slot settings.
+pub fn parse_multi_action_steps(settings: Map<str, std.json.Value>) -> Vec<MultiActionStep> fails { BuiltinError } {
+    let .Some(raw) = settings.lookup("steps") else {
+        return []
+    }
+    let json_text = match raw {
+        .Null => return [],
+        .Str { value } => {
+            let trimmed = value.trim()
+            if (trimmed.is_empty()) {
+                return []
+            }
+            trimmed
+        },
+        other => std.json.encode(other),
+    }
+    let steps: Vec<MultiActionStep> = std.json.decode(json_text) catch {
+        e => fail builtin_err("invalid multi-action steps JSON: ${e}")
+    }
+    steps
+}
+
+/// Serialize steps to JSON for storing under `settings["steps"]`.
+pub fn encode_multi_action_steps(steps: [MultiActionStep]) -> str {
+    if (steps.len() == 0) {
+        return "[]"
+    }
+    let owned: Vec<MultiActionStep> = []
+    for s in steps {
+        owned.push(clone_multi_action_step(s))
+    }
+    std.json.encode(owned)
+}
+
+pub fn clone_multi_action_step(s: MultiActionStep) -> MultiActionStep {
+    MultiActionStep {
+        id: s.id.clone(),
+        action_uuid: s.action_uuid.clone(),
+        settings: pc_deck.clone_json_map(s.settings),
+        delay_ms: s.delay_ms,
+        disabled: s.disabled,
+    }
+}
+
+pub fn multi_action_continue_on_error(settings: Map<str, std.json.Value>) -> bool {
+    setting_bool(settings, "continueOnError", false)
+}
+
+pub fn step_delay_ms(step: MultiActionStep) -> i64 {
+    if (step.action_uuid.trim() == ACTION_DELAY) {
+        let ms = setting_i64(step.settings, "ms", 250)
+        return if (ms < 0) { 0 } else { ms }
+    }
+    if (step.delay_ms < 0) { 0 } else { step.delay_ms }
+}
+
+pub fn multi_action_estimated_duration_ms(steps: [MultiActionStep]) -> i64 {
+    let total: i64 = 0
+    for step in steps {
+        if (step.disabled) {
+            continue
+        }
+        if (step.action_uuid.trim() == ACTION_DELAY) {
+            let ms = setting_i64(step.settings, "ms", 250)
+            if (ms > 0) { total += ms }
+        }
+        if (step.delay_ms > 0) {
+            total += step.delay_ms
+        }
+    }
+    total
+}
+
+/// Convert legacy inline `delayMs` fields into explicit Delay steps and assign unique IDs.
+pub fn normalize_multi_action_steps(steps: [MultiActionStep]) -> Vec<MultiActionStep> needs { std.sys.Random } {
+    let out: Vec<MultiActionStep> = []
+    let seen_ids: Set<str> = Set.new()
+    for step in steps {
+        let uuid = step.action_uuid.trim()
+        let cloned = pc_deck.clone_json_map(step.settings)
+        if (uuid.is_empty()) {
+            if (step.delay_ms > 0) {
+                let dsettings: Map<str, std.json.Value> = Map.new()
+                dsettings.insert("ms", json_i64(step.delay_ms))
+                let id = ensure_unique_step_id(step.id, mut seen_ids)
+                out.push(MultiActionStep {
+                    id,
+                    action_uuid: ACTION_DELAY,
+                    settings: dsettings,
+                    delay_ms: 0,
+                    disabled: step.disabled,
+                })
+            }
+            continue
+        }
+        if (uuid == ACTION_DELAY) {
+            let has_ms = cloned.contains("ms")
+            let ms = setting_i64(cloned, "ms", 250)
+            if (step.delay_ms > 0) {
+                if (has_ms) { ms += step.delay_ms } else { ms = step.delay_ms }
+            }
+            if (ms < 0) { ms = 0 }
+            cloned.insert("ms", json_i64(ms))
+            let id = ensure_unique_step_id(step.id, mut seen_ids)
+            out.push(MultiActionStep {
+                id,
+                action_uuid: ACTION_DELAY,
+                settings: cloned,
+                delay_ms: 0,
+                disabled: step.disabled,
+            })
+            continue
+        }
+        if (step.delay_ms > 0) {
+            let dsettings: Map<str, std.json.Value> = Map.new()
+            dsettings.insert("ms", json_i64(step.delay_ms))
+            let did = ensure_unique_step_id("", mut seen_ids)
+            out.push(MultiActionStep {
+                id: did,
+                action_uuid: ACTION_DELAY,
+                settings: dsettings,
+                delay_ms: 0,
+                disabled: step.disabled,
+            })
+        }
+        let id = ensure_unique_step_id(step.id, mut seen_ids)
+        out.push(MultiActionStep {
+            id,
+            action_uuid: uuid,
+            settings: cloned,
+            delay_ms: 0,
+            disabled: step.disabled,
+        })
+    }
+    out
+}
+
+priv fn ensure_unique_step_id(raw: str, mut seen: Set<str>) -> str needs { std.sys.Random } {
+    let trimmed = raw.trim()
+    if (!trimmed.is_empty() && !seen.contains(trimmed)) {
+        let _ = seen.insert(trimmed.clone())
+        return trimmed
+    }
+    for _ in 0..64 {
+        let id = pc_deck.new_uuid()
+        if (!seen.contains(id)) {
+            let _ = seen.insert(id.clone())
+            return id
+        }
+    }
+    let idx: u64 = seen.len()
+    loop {
+        let fallback = "step-${idx}"
+        if (!seen.contains(fallback)) {
+            let _ = seen.insert(fallback.clone())
+            return fallback
+        }
+        idx += 1
+    }
+}
+
+// --- Pure Core Action Handlers (deterministic & offline-testable) ---
+
+/// Execute a core navigation action directly against `deck_model`.
+pub fn core_handle_navigation(
+    mut deck_model: pc_deck.DeckModel,
+    ev: pc_plugin.ActionEvent,
+    mut out: BuiltinOutputs,
+) fails { BuiltinError } {
+    if (ev.action_uuid == ACTION_PAGE_NEXT) {
+        let wrap = setting_bool(ev.settings, "wrap", true)
+        if (pc_deck.next_page(mut deck_model, wrap)) {
+            out.deck_changed = true
+        }
+        return
+    }
+    if (ev.action_uuid == ACTION_PAGE_PREV) {
+        let wrap = setting_bool(ev.settings, "wrap", true)
+        if (pc_deck.prev_page(mut deck_model, wrap)) {
+            out.deck_changed = true
+        }
+        return
+    }
+    if (ev.action_uuid == ACTION_PAGE_GOTO) {
+        let target = setting_i64(ev.settings, "page", 1)
+        pc_deck.go_to_page(mut deck_model, target) catch {
+            e => fail builtin_err("go to page failed: ${e.message}")
+        }
+        out.deck_changed = true
+        return
+    }
+    if (ev.action_uuid == ACTION_PROFILE_SWITCH) {
+        let prof_ref = setting_str(ev.settings, "profile", "")
+        if (prof_ref.is_empty()) {
+            fail builtin_err("switch profile requires a profile name or ID")
+        }
+        pc_deck.select_profile(mut deck_model, prof_ref) catch {
+            e => fail builtin_err("switch profile failed: ${e.message}")
+        }
+        out.deck_changed = true
+        return
+    }
+    if (ev.action_uuid == ACTION_FOLDER_OPEN) {
+        let fid = setting_str(ev.settings, "folderId", "")
+        if (fid.is_empty()) {
+            fid = ev.context.clone()
+        }
+        let fname = setting_str(ev.settings, "folderName", "Folder")
+        pc_deck.open_folder(mut deck_model, fid, fname) catch {
+            e => fail builtin_err("open folder failed: ${e.message}")
+        }
+        out.deck_changed = true
+        return
+    }
+    if (ev.action_uuid == ACTION_FOLDER_BACK) {
+        if (pc_deck.close_folder(mut deck_model)) {
+            out.deck_changed = true
+        }
+        return
+    }
+    fail builtin_err("core provider: unhandled navigation action '${ev.action_uuid}'")
+}
+
+/// Handle lifecycle, key, and dial events for the built-in Counter action.
+pub fn core_handle_counter(
+    mut core: CoreProvider,
+    ev: pc_plugin.ActionEvent,
+    mut out: BuiltinOutputs,
+) {
+    let initial = setting_i64(ev.settings, "initial", 0)
+    let step = setting_i64(ev.settings, "step", 1)
+    let st = core.counters.lookup(ev.context) ?? CounterState { value: initial, initial }
+    let flash = ""
+    match ev.event_type {
+        .WillAppear => {
+            if (st.initial != initial) {
+                st = CounterState { value: initial, initial }
+            }
+        },
+        .SettingsChanged => {
+            if (st.initial != initial) {
+                st = CounterState { value: initial, initial }
+            }
+        },
+        .KeyDown => {
+            st.value += step
+            flash = "ok"
+        },
+        .DialPress => {
+            st.value += step
+            flash = "ok"
+        },
+        .DialRotate => {
+            st.value += ev.ticks * step
+            flash = "ok"
+        },
+        .WillDisappear => {
+            return
+        },
+        .KeyUp => {
+            return
+        },
+    }
+    core.counters.insert(ev.context.clone(), st)
+    let val_str = "${st.value}"
+    let patch = make_visual_patch(.Some(val_str.clone()), .None, .None, .None, flash)
+    patch.feedback.insert("value", json_str(val_str))
+    push_visual(mut out, ev.context, patch)
+}
+
+/// Pure offline Multi-Action runner with recursion depth guard (`MAX_MULTI_ACTION_DEPTH = 8`).
+/// Records delay steps in `out.pending_delays_ms` instead of sleeping, and recursively dispatches
+/// each enabled core action step without network/OS side effects.
+pub fn core_run_multi_action_pure(
+    mut core: CoreProvider,
+    mut deck_model: pc_deck.DeckModel,
+    ev: pc_plugin.ActionEvent,
+    mut out: BuiltinOutputs,
+    depth: i64,
+) fails { BuiltinError } {
+    if (depth >= MAX_MULTI_ACTION_DEPTH) {
+        push_visual(mut out, ev.context, flash_patch("alert"))
+        fail builtin_err("multi-action nesting depth exceeded maximum (${MAX_MULTI_ACTION_DEPTH})")
+    }
+    let steps = parse_multi_action_steps(ev.settings) catch {
+        e => {
+            push_visual(mut out, ev.context, flash_patch("alert"))
+            fail e
+        }
+    }
+    let continue_on_err = multi_action_continue_on_error(ev.settings)
+    let first_err: Option<BuiltinError> = .None
+    for i in 0..steps.len() {
+        let step = steps[i]
+        if (step.disabled) {
+            continue
+        }
+        if (step.delay_ms > 0) {
+            out.pending_delays_ms.push(step.delay_ms)
+        }
+        let uuid = step.action_uuid.trim()
+        if (uuid.is_empty()) {
+            continue
+        }
+        if (uuid == ACTION_DELAY) {
+            let ms = clamp_i64(setting_i64(step.settings, "ms", 250), 0, 600000)
+            if (ms > 0) {
+                out.pending_delays_ms.push(ms)
+            }
+            continue
+        }
+        let child_ev = pc_plugin.new_key_event(
+            .KeyDown,
+            "${ev.context}:step:${i}",
+            uuid,
+            ev.coordinates,
+            step.settings,
+        )
+        let step_res: Result<(), BuiltinError> = try {
+            core_dispatch_pure(mut core, mut deck_model, child_ev, mut out, depth + 1)?
+            .Ok(())
+        } catch {
+            e => .Err(e)
+        }
+        if step_res is .Err(e) {
+            let wrapped = builtin_err("multi-action step ${i} (${uuid}): ${e.message}")
+            if (!continue_on_err) {
+                push_visual(mut out, ev.context, flash_patch("alert"))
+                fail wrapped
+            }
+            if first_err is .None {
+                first_err = .Some(wrapped)
+            }
+        }
+    }
+    if first_err is .Some(e) {
+        push_visual(mut out, ev.context, flash_patch("alert"))
+        fail e
+    }
+    push_visual(mut out, ev.context, flash_patch("ok"))
+}
+
+/// Pure offline dispatch entry point for core actions (no sleep/network/OS side effects).
+pub fn core_dispatch_pure(
+    mut core: CoreProvider,
+    mut deck_model: pc_deck.DeckModel,
+    ev: pc_plugin.ActionEvent,
+    mut out: BuiltinOutputs,
+    depth: i64,
+) fails { BuiltinError } {
+    if (ev.action_uuid == ACTION_COUNTER) {
+        core_handle_counter(mut core, ev, mut out)
+        return
+    }
+    if (ev.action_uuid == ACTION_DELAY) {
+        if (ev.event_type == .KeyDown || ev.event_type == .DialPress) {
+            let ms = clamp_i64(setting_i64(ev.settings, "ms", 250), 0, 600000)
+            if (ms > 0) {
+                out.pending_delays_ms.push(ms)
+            }
+        }
+        return
+    }
+    if (ev.action_uuid == ACTION_MULTI_ACTION) {
+        if (ev.event_type == .KeyDown || ev.event_type == .DialPress) {
+            core_run_multi_action_pure(mut core, mut deck_model, ev, mut out, depth)?
+        }
+        return
+    }
+    if (ev.action_uuid == ACTION_PAGE_NEXT
+        || ev.action_uuid == ACTION_PAGE_PREV
+        || ev.action_uuid == ACTION_PAGE_GOTO
+        || ev.action_uuid == ACTION_PROFILE_SWITCH
+        || ev.action_uuid == ACTION_FOLDER_OPEN
+        || ev.action_uuid == ACTION_FOLDER_BACK) {
+        if (ev.event_type != .KeyDown && ev.event_type != .DialPress) {
+            return
+        }
+        core_handle_navigation(mut deck_model, ev, mut out)?
+        return
+    }
+    fail builtin_err("core provider: unsupported action '${ev.action_uuid}'")
+}
+
+/// Live dispatch for core actions across all built-in providers (supports sleeps for Delay steps
+/// and cross-provider Multi-Action steps with recursion guard).
+pub fn dispatch_core_event(
+    mut state: BuiltinState,
+    mut deck_model: pc_deck.DeckModel,
+    ev: pc_plugin.ActionEvent,
+    mut out: BuiltinOutputs,
+    depth: i64,
+) needs {
+    pc_tls.TlsSys,
+    pc_audio.AudioCodecSys,
+    pc_platform.PlatformDriverSys,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Clock,
+    std.sys.Process,
+} fails { BuiltinError } {
+    if (ev.action_uuid == ACTION_COUNTER) {
+        core_handle_counter(mut state.core, ev, mut out)
+        return
+    }
+    if (ev.action_uuid == ACTION_DELAY) {
+        if (ev.event_type == .KeyDown || ev.event_type == .DialPress) {
+            let ms = clamp_i64(setting_i64(ev.settings, "ms", 250), 0, 600000)
+            if (ms > 0) {
+                std.sys.Clock.sleep(std.time.millis(ms))
+            }
+        }
+        return
+    }
+    if (ev.action_uuid == ACTION_MULTI_ACTION) {
+        if (ev.event_type != .KeyDown && ev.event_type != .DialPress) {
+            return
+        }
+        if (depth >= MAX_MULTI_ACTION_DEPTH) {
+            push_visual(mut out, ev.context, flash_patch("alert"))
+            fail builtin_err("multi-action nesting depth exceeded maximum (${MAX_MULTI_ACTION_DEPTH})")
+        }
+        let steps = parse_multi_action_steps(ev.settings) catch {
+            e => {
+                push_visual(mut out, ev.context, flash_patch("alert"))
+                fail e
+            }
+        }
+        let continue_on_err = multi_action_continue_on_error(ev.settings)
+        let first_err: Option<BuiltinError> = .None
+        for i in 0..steps.len() {
+            let step = steps[i]
+            if (step.disabled) {
+                continue
+            }
+            if (step.delay_ms > 0) {
+                std.sys.Clock.sleep(std.time.millis(clamp_i64(step.delay_ms, 0, 600000)))
+            }
+            let uuid = step.action_uuid.trim()
+            if (uuid.is_empty()) {
+                continue
+            }
+            if (uuid == ACTION_DELAY) {
+                let ms = clamp_i64(setting_i64(step.settings, "ms", 250), 0, 600000)
+                if (ms > 0) {
+                    std.sys.Clock.sleep(std.time.millis(ms))
+                }
+                continue
+            }
+            let child_ev = pc_plugin.new_key_event(
+                .KeyDown,
+                "${ev.context}:step:${i}",
+                uuid,
+                ev.coordinates,
+                step.settings,
+            )
+            let res: Result<bool, BuiltinError> = try {
+                .Ok(dispatch_builtin_event(mut state, mut deck_model, child_ev, mut out, depth + 1)?)
+            } catch {
+                e => .Err(e)
+            }
+            if res is .Err(e) {
+                let wrapped = builtin_err("multi-action step ${i} (${uuid}): ${e.message}")
+                if (!continue_on_err) {
+                    push_visual(mut out, ev.context, flash_patch("alert"))
+                    fail wrapped
+                }
+                if first_err is .None {
+                    first_err = .Some(wrapped)
+                }
+            }
+        }
+        if first_err is .Some(e) {
+            push_visual(mut out, ev.context, flash_patch("alert"))
+            fail e
+        }
+        push_visual(mut out, ev.context, flash_patch("ok"))
+        return
+    }
+    if (ev.action_uuid == ACTION_PAGE_NEXT
+        || ev.action_uuid == ACTION_PAGE_PREV
+        || ev.action_uuid == ACTION_PAGE_GOTO
+        || ev.action_uuid == ACTION_PROFILE_SWITCH
+        || ev.action_uuid == ACTION_FOLDER_OPEN
+        || ev.action_uuid == ACTION_FOLDER_BACK) {
+        if (ev.event_type != .KeyDown && ev.event_type != .DialPress) {
+            return
+        }
+        core_handle_navigation(mut deck_model, ev, mut out)?
+        return
+    }
+    fail builtin_err("core provider: unsupported action '${ev.action_uuid}'")
+}

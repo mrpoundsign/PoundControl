@@ -1,0 +1,1512 @@
+namespace pc_builtin
+
+// Built-in OBS Studio WebSocket v5 plugin provider.
+// Ported from pkg/builtin/obs/provider.go with v0.2.1 `visibleWhen` conditional fields,
+// `targetPct`/`stepPct`/`reset_100` volume migrations, plus virtual cam, trigger hotkey,
+// and screenshot actions.
+
+pub const OBS_PLUGIN_UUID: str = "com.github.mrpoundsign.poundcontrol.obs"
+pub const OBS_SECRET_KEY_PASSWORD: str = "obs.websocket.password"
+pub const OBS_DEFAULT_HOST: str = "127.0.0.1"
+pub const OBS_DEFAULT_PORT: i64 = 4455
+
+pub const OBS_ACTION_SWITCH_SCENE: str = "com.github.mrpoundsign.poundcontrol.obs.scene.switch"
+pub const OBS_ACTION_TOGGLE_SOURCE: str = "com.github.mrpoundsign.poundcontrol.obs.source.visibility"
+pub const OBS_ACTION_TOGGLE_MUTE: str = "com.github.mrpoundsign.poundcontrol.obs.audio.mute"
+pub const OBS_ACTION_AUDIO_VOLUME: str = "com.github.mrpoundsign.poundcontrol.obs.audio.volume"
+pub const OBS_ACTION_STREAM: str = "com.github.mrpoundsign.poundcontrol.obs.stream.toggle"
+pub const OBS_ACTION_RECORD: str = "com.github.mrpoundsign.poundcontrol.obs.record.toggle"
+pub const OBS_ACTION_REPLAY_BUFFER: str = "com.github.mrpoundsign.poundcontrol.obs.replay.save"
+pub const OBS_ACTION_STUDIO_MODE: str = "com.github.mrpoundsign.poundcontrol.obs.studio.transition"
+pub const OBS_ACTION_VIRTUAL_CAM: str = "com.github.mrpoundsign.poundcontrol.obs.virtualcam.toggle"
+pub const OBS_ACTION_TRIGGER_HOTKEY: str = "com.github.mrpoundsign.poundcontrol.obs.hotkey.trigger"
+pub const OBS_ACTION_SCREENSHOT: str = "com.github.mrpoundsign.poundcontrol.obs.screenshot.save"
+pub const OBS_ACTION_CUSTOM_REQUEST: str = "com.github.mrpoundsign.poundcontrol.obs.request.custom"
+
+pub const OBS_OPTIONS_SCENES: str = "obs.scenes"
+pub const OBS_OPTIONS_INPUTS: str = "obs.inputs"
+pub const OBS_OPTIONS_SOURCES: str = "obs.sources"
+
+/// Non-secret OBS connection settings persisted in plugin global settings.
+@derive(std.Eq, std.Show, std.Json)
+pub struct ObsConnectionConfig {
+    pub host: str = "127.0.0.1",
+    pub port: i64 = 4455,
+    @std.Json(rename: "autoConnect")
+    pub auto_connect: bool = false,
+}
+
+pub fn default_obs_connection_config() -> ObsConnectionConfig {
+    ObsConnectionConfig {
+        host: OBS_DEFAULT_HOST,
+        port: OBS_DEFAULT_PORT,
+        auto_connect: false,
+    }
+}
+
+/// Planned OBS WebSocket v5 request emitted by pure/offline dispatch.
+@derive(std.Eq, std.Show)
+pub struct ObsPlannedRequest {
+    pub request_type: str,
+    pub data_json: str,
+}
+
+/// Cached live OBS state used for tile badges, toggles, and dynamic inspector dropdowns.
+pub struct ObsState {
+    pub program_scene: str = "",
+    pub preview_scene: str = "",
+    pub studio_mode: bool = false,
+    pub streaming: bool = false,
+    pub recording: bool = false,
+    pub recording_paused: bool = false,
+    pub replay_active: bool = false,
+    pub virtual_cam_active: bool = false,
+    pub scenes: Vec<str> = [],
+    pub inputs: Vec<str> = [],
+    pub scene_sources: Map<str, Vec<str>> = Map.new(),
+    pub source_item_ids: Map<str, i64> = Map.new(),
+    pub source_enabled: Map<str, bool> = Map.new(),
+    pub input_muted: Map<str, bool> = Map.new(),
+    pub input_volume_pct: Map<str, f64> = Map.new(),
+}
+
+pub fn new_obs_state() -> ObsState {
+    ObsState {
+        program_scene: "",
+        preview_scene: "",
+        studio_mode: false,
+        streaming: false,
+        recording: false,
+        recording_paused: false,
+        replay_active: false,
+        virtual_cam_active: false,
+        scenes: [],
+        inputs: [],
+        scene_sources: Map.new(),
+        source_item_ids: Map.new(),
+        source_enabled: Map.new(),
+        input_muted: Map.new(),
+        input_volume_pct: Map.new(),
+    }
+}
+
+priv fn source_map_key(scene: str, source: str) -> str {
+    "${scene}\n${source}"
+}
+
+pub fn obs_state_reset(mut st: ObsState) {
+    st.program_scene = ""
+    st.preview_scene = ""
+    st.studio_mode = false
+    st.streaming = false
+    st.recording = false
+    st.recording_paused = false
+    st.replay_active = false
+    st.virtual_cam_active = false
+    st.scenes = []
+    st.inputs = []
+    st.scene_sources = Map.new()
+    st.source_item_ids = Map.new()
+    st.source_enabled = Map.new()
+    st.input_muted = Map.new()
+    st.input_volume_pct = Map.new()
+}
+
+/// Runtime state for the built-in OBS Studio WebSocket v5 plugin provider.
+pub struct ObsProvider {
+    pub client: ObsClient,
+    pub secrets: pc_secrets.KeyringStore,
+    pub state: ObsState,
+    pub status: ObsClientStatus,
+}
+
+pub fn new_obs_provider(move secrets: pc_secrets.KeyringStore) -> ObsProvider {
+    ObsProvider {
+        client: new_obs_client(),
+        secrets: move secrets,
+        state: new_obs_state(),
+        status: obs_status_disconnected(),
+    }
+}
+
+pub fn new_obs_provider_memory() -> ObsProvider {
+    new_obs_provider(pc_secrets.KeyringStore.with_memory(pc_secrets.SERVICE_NAME))
+}
+
+// --- Connection Config & Secret Store Helpers ---
+
+pub fn obs_load_connection_config(global_settings: Map<str, std.json.Value>) -> ObsConnectionConfig {
+    let host = setting_str(global_settings, "host", OBS_DEFAULT_HOST)
+    let raw_port = setting_i64(global_settings, "port", OBS_DEFAULT_PORT)
+    let port = if (raw_port > 0 && raw_port <= 65535) { raw_port } else { OBS_DEFAULT_PORT }
+    ObsConnectionConfig {
+        host,
+        port,
+        auto_connect: setting_bool(global_settings, "autoConnect", false),
+    }
+}
+
+pub fn obs_connection_config_to_settings(cfg: ObsConnectionConfig) -> Map<str, std.json.Value> {
+    let host = cfg.host.trim()
+    let eff_host = if (host.is_empty()) { OBS_DEFAULT_HOST } else { host }
+    let eff_port = if (cfg.port > 0 && cfg.port <= 65535) { cfg.port } else { OBS_DEFAULT_PORT }
+    let m: Map<str, std.json.Value> = Map.new()
+    m.insert("host", json_str(eff_host))
+    m.insert("port", json_i64(eff_port))
+    m.insert("autoConnect", json_bool(cfg.auto_connect))
+    m
+}
+
+pub fn obs_save_connection(
+    mut p: ObsProvider,
+    cfg: ObsConnectionConfig,
+    password: str,
+    update_password: bool,
+) -> Map<str, std.json.Value> needs { pc_secrets.SecretsSys } fails { BuiltinError } {
+    if (update_password) {
+        if (password.is_empty()) {
+            p.secrets.delete(OBS_SECRET_KEY_PASSWORD) catch {
+                e => fail builtin_err("delete OBS password failed: ${e}")
+            }
+        } else {
+            p.secrets.set(OBS_SECRET_KEY_PASSWORD, password) catch {
+                e => fail builtin_err("save OBS password failed: ${e}")
+            }
+        }
+    }
+    obs_connection_config_to_settings(cfg)
+}
+
+pub fn obs_has_password(mut p: ObsProvider) -> bool needs { pc_secrets.SecretsSys } {
+    match p.secrets.get(OBS_SECRET_KEY_PASSWORD) {
+        .Ok(pw) => !pw.is_empty(),
+        .Err(_) => false,
+    }
+}
+
+pub fn obs_password(mut p: ObsProvider) -> str needs { pc_secrets.SecretsSys } {
+    match p.secrets.get(OBS_SECRET_KEY_PASSWORD) {
+        .Ok(pw) => pw,
+        .Err(_) => "",
+    }
+}
+
+pub fn obs_connect(
+    mut p: ObsProvider,
+    cfg: ObsConnectionConfig,
+    timeout_ms: i32,
+) needs { pc_tls.TlsSys, pc_secrets.SecretsSys, std.sys.Net, std.sys.Dns, std.sys.Clock } fails { BuiltinError } {
+    let pw = obs_password(mut p)
+    obs_client_connect(mut p.client, cfg.host, cfg.port, pw, timeout_ms) catch {
+        e => {
+            p.status = p.client.status.clone()
+            fail e
+        }
+    }
+    p.status = p.client.status.clone()
+    p.client.reconnect.enabled = cfg.auto_connect
+    obs_hydrate_state_live(mut p, timeout_ms)
+}
+
+pub fn obs_disconnect(mut p: ObsProvider) needs { pc_tls.TlsSys, std.sys.Net } {
+    obs_client_disconnect(mut p.client)
+    obs_state_reset(mut p.state)
+    p.status = obs_status_disconnected()
+}
+
+pub fn obs_status(p: ObsProvider) -> ObsClientStatus {
+    p.status.clone()
+}
+
+pub fn obs_provider_close(move p: ObsProvider) needs { pc_tls.TlsSys, std.sys.Net } {
+    obs_client_close(move p.client)
+}
+
+// --- Manifest & 12 Action Descriptors ---
+
+pub fn obs_manifest() -> pc_plugin.Manifest {
+    pc_plugin.Manifest {
+        uuid: OBS_PLUGIN_UUID,
+        name: "OBS Studio (WebSocket v5)",
+        version: "0.3.0",
+        author: "PoundControl",
+        description: "Control OBS Studio scenes, sources, audio, stream/record, replay buffer, virtual cam, hotkeys, and screenshots via WebSocket v5.",
+        icon: "",
+        category_icon: "",
+        provider: .Builtin,
+        required: false,
+        global_settings_schema: [
+            pc_plugin.SettingField {
+                key: "host",
+                label: "OBS WebSocket Host",
+                field_type: .Text,
+                section: "",
+                default_value: .Some(json_str(OBS_DEFAULT_HOST)),
+                placeholder: OBS_DEFAULT_HOST,
+                help: "",
+                options: [],
+                options_key: "",
+                file_extensions: [],
+                required: false,
+                visible_when: .None,
+            },
+            pc_plugin.SettingField {
+                key: "port",
+                label: "OBS WebSocket Port",
+                field_type: .Number,
+                section: "",
+                default_value: .Some(json_i64(OBS_DEFAULT_PORT)),
+                placeholder: "4455",
+                help: "",
+                options: [],
+                options_key: "",
+                file_extensions: [],
+                required: false,
+                visible_when: .None,
+            },
+            pc_plugin.SettingField {
+                key: "autoConnect",
+                label: "Auto-Connect on Launch",
+                field_type: .Bool,
+                section: "",
+                default_value: .Some(json_bool(false)),
+                placeholder: "",
+                help: "",
+                options: [],
+                options_key: "",
+                file_extensions: [],
+                required: false,
+                visible_when: .None,
+            },
+        ],
+        actions: obs_actions(),
+    }
+}
+
+pub fn obs_actions() -> Vec<pc_plugin.ActionDescriptor> {
+    [
+        pc_plugin.ActionDescriptor {
+            uuid: OBS_ACTION_SWITCH_SCENE,
+            plugin_uuid: OBS_PLUGIN_UUID,
+            name: "Switch Scene",
+            category: "OBS Studio",
+            tooltip: "Switch the OBS program or preview scene",
+            icon: "",
+            default_title: "Scene",
+            default_color: "#38BDF8",
+            default_image: pc_tile.icon_scene(),
+            hide_title: false,
+            hidden: false,
+            controllers: [.Keypad],
+            settings_schema: [
+                pc_plugin.SettingField {
+                    key: "sceneName",
+                    label: "Scene Name",
+                    field_type: .DynamicSelect,
+                    section: "",
+                    default_value: .None,
+                    placeholder: "Main Scene",
+                    help: "",
+                    options: [],
+                    options_key: OBS_OPTIONS_SCENES,
+                    file_extensions: [],
+                    required: true,
+                    visible_when: .None,
+                },
+                pc_plugin.SettingField {
+                    key: "target",
+                    label: "Target Output",
+                    field_type: .Select,
+                    section: "",
+                    default_value: .Some(json_str("program")),
+                    placeholder: "",
+                    help: "",
+                    options: [
+                        make_select_option("Program (Live)", "program"),
+                        make_select_option("Preview (Studio Mode)", "preview"),
+                    ],
+                    options_key: "",
+                    file_extensions: [],
+                    required: false,
+                    visible_when: .None,
+                },
+            ],
+            provider: .Builtin,
+        },
+        pc_plugin.ActionDescriptor {
+            uuid: OBS_ACTION_TOGGLE_SOURCE,
+            plugin_uuid: OBS_PLUGIN_UUID,
+            name: "Source Visibility",
+            category: "OBS Studio",
+            tooltip: "Show, hide, or toggle an OBS source inside a scene",
+            icon: "",
+            default_title: "Source",
+            default_color: "#38BDF8",
+            default_image: pc_tile.icon_webcam(),
+            hide_title: false,
+            hidden: false,
+            controllers: [.Keypad],
+            settings_schema: [
+                pc_plugin.SettingField {
+                    key: "sceneName",
+                    label: "Scene Name",
+                    field_type: .DynamicSelect,
+                    section: "",
+                    default_value: .None,
+                    placeholder: "Active Scene (or specify)",
+                    help: "",
+                    options: [],
+                    options_key: OBS_OPTIONS_SCENES,
+                    file_extensions: [],
+                    required: false,
+                    visible_when: .None,
+                },
+                pc_plugin.SettingField {
+                    key: "sourceName",
+                    label: "Source Name",
+                    field_type: .DynamicSelect,
+                    section: "",
+                    default_value: .None,
+                    placeholder: "Webcam",
+                    help: "",
+                    options: [],
+                    options_key: OBS_OPTIONS_SOURCES,
+                    file_extensions: [],
+                    required: true,
+                    visible_when: .None,
+                },
+                pc_plugin.SettingField {
+                    key: "mode",
+                    label: "Mode",
+                    field_type: .Select,
+                    section: "",
+                    default_value: .Some(json_str("toggle")),
+                    placeholder: "",
+                    help: "",
+                    options: [
+                        make_select_option("Toggle", "toggle"),
+                        make_select_option("Show", "show"),
+                        make_select_option("Hide", "hide"),
+                    ],
+                    options_key: "",
+                    file_extensions: [],
+                    required: false,
+                    visible_when: .None,
+                },
+            ],
+            provider: .Builtin,
+        },
+        pc_plugin.ActionDescriptor {
+            uuid: OBS_ACTION_TOGGLE_MUTE,
+            plugin_uuid: OBS_PLUGIN_UUID,
+            name: "Audio Mute",
+            category: "OBS Studio",
+            tooltip: "Mute, unmute, or toggle an OBS audio input",
+            icon: "",
+            default_title: "Mic Mute",
+            default_color: "#22C55E",
+            default_image: pc_tile.icon_mic(),
+            hide_title: false,
+            hidden: false,
+            controllers: [.Keypad],
+            settings_schema: [
+                pc_plugin.SettingField {
+                    key: "inputName",
+                    label: "Audio Input",
+                    field_type: .DynamicSelect,
+                    section: "",
+                    default_value: .None,
+                    placeholder: "Mic/Aux",
+                    help: "",
+                    options: [],
+                    options_key: OBS_OPTIONS_INPUTS,
+                    file_extensions: [],
+                    required: true,
+                    visible_when: .None,
+                },
+                pc_plugin.SettingField {
+                    key: "mode",
+                    label: "Mode",
+                    field_type: .Select,
+                    section: "",
+                    default_value: .Some(json_str("toggle")),
+                    placeholder: "",
+                    help: "",
+                    options: [
+                        make_select_option("Toggle", "toggle"),
+                        make_select_option("Mute", "mute"),
+                        make_select_option("Unmute", "unmute"),
+                    ],
+                    options_key: "",
+                    file_extensions: [],
+                    required: false,
+                    visible_when: .None,
+                },
+            ],
+            provider: .Builtin,
+        },
+        pc_plugin.ActionDescriptor {
+            uuid: OBS_ACTION_AUDIO_VOLUME,
+            plugin_uuid: OBS_PLUGIN_UUID,
+            name: "Audio Volume",
+            category: "OBS Studio",
+            tooltip: "Adjust OBS audio input volume (0-100%) via keypad or rotary dial",
+            icon: "",
+            default_title: "Volume",
+            default_color: "#38BDF8",
+            default_image: pc_tile.icon_volume(),
+            hide_title: false,
+            hidden: false,
+            controllers: [.Keypad, .Encoder],
+            settings_schema: [
+                pc_plugin.SettingField {
+                    key: "inputName",
+                    label: "Audio Input",
+                    field_type: .DynamicSelect,
+                    section: "",
+                    default_value: .None,
+                    placeholder: "Desktop Audio",
+                    help: "",
+                    options: [],
+                    options_key: OBS_OPTIONS_INPUTS,
+                    file_extensions: [],
+                    required: true,
+                    visible_when: .None,
+                },
+                pc_plugin.SettingField {
+                    key: "mode",
+                    label: "Keypad Mode",
+                    field_type: .Select,
+                    section: "",
+                    default_value: .Some(json_str("step")),
+                    placeholder: "",
+                    help: "",
+                    options: [
+                        make_select_option("Step Delta (%)", "step"),
+                        make_select_option("Set Exact (%)", "set"),
+                    ],
+                    options_key: "",
+                    file_extensions: [],
+                    required: false,
+                    visible_when: .None,
+                },
+                pc_plugin.SettingField {
+                    key: "stepPct",
+                    label: "Step Delta (%)",
+                    field_type: .Number,
+                    section: "",
+                    default_value: .Some(json_f64(5.0)),
+                    placeholder: "5",
+                    help: "Volume change per press (supports 0.5% steps, negative lowers volume) or per dial tick.",
+                    options: [],
+                    options_key: "",
+                    file_extensions: [],
+                    required: false,
+                    visible_when: .Some(make_field_eq("mode", "step")),
+                },
+                pc_plugin.SettingField {
+                    key: "targetPct",
+                    label: "Target Volume (%)",
+                    field_type: .Number,
+                    section: "",
+                    default_value: .Some(json_f64(100.0)),
+                    placeholder: "100",
+                    help: "Exact volume (0-100%, supports 0.5% steps) applied when Keypad Mode is Set Exact (%).",
+                    options: [],
+                    options_key: "",
+                    file_extensions: [],
+                    required: false,
+                    visible_when: .Some(make_field_eq("mode", "set")),
+                },
+                pc_plugin.SettingField {
+                    key: "pushAction",
+                    label: "Dial Push Action",
+                    field_type: .Select,
+                    section: "",
+                    default_value: .Some(json_str("toggle_mute")),
+                    placeholder: "",
+                    help: "",
+                    options: [
+                        make_select_option("Toggle Mute", "toggle_mute"),
+                        make_select_option("Reset to 100%", "reset_100"),
+                        make_select_option("Step Delta (%)", "step"),
+                    ],
+                    options_key: "",
+                    file_extensions: [],
+                    required: false,
+                    visible_when: .None,
+                },
+            ],
+            provider: .Builtin,
+        },
+        pc_plugin.ActionDescriptor {
+            uuid: OBS_ACTION_STREAM,
+            plugin_uuid: OBS_PLUGIN_UUID,
+            name: "Stream Toggle",
+            category: "OBS Studio",
+            tooltip: "Start, stop, or toggle OBS live streaming",
+            icon: "",
+            default_title: "Stream",
+            default_color: "#EF4444",
+            default_image: pc_tile.icon_broadcast(),
+            hide_title: false,
+            hidden: false,
+            controllers: [.Keypad],
+            settings_schema: [
+                pc_plugin.SettingField {
+                    key: "mode",
+                    label: "Action",
+                    field_type: .Select,
+                    section: "",
+                    default_value: .Some(json_str("toggle")),
+                    placeholder: "",
+                    help: "",
+                    options: [
+                        make_select_option("Toggle", "toggle"),
+                        make_select_option("Start Stream", "start"),
+                        make_select_option("Stop Stream", "stop"),
+                    ],
+                    options_key: "",
+                    file_extensions: [],
+                    required: false,
+                    visible_when: .None,
+                },
+            ],
+            provider: .Builtin,
+        },
+        pc_plugin.ActionDescriptor {
+            uuid: OBS_ACTION_RECORD,
+            plugin_uuid: OBS_PLUGIN_UUID,
+            name: "Record Toggle",
+            category: "OBS Studio",
+            tooltip: "Start, stop, toggle, or pause OBS recording",
+            icon: "",
+            default_title: "Record",
+            default_color: "#EF4444",
+            default_image: pc_tile.icon_record(),
+            hide_title: false,
+            hidden: false,
+            controllers: [.Keypad],
+            settings_schema: [
+                pc_plugin.SettingField {
+                    key: "mode",
+                    label: "Action",
+                    field_type: .Select,
+                    section: "",
+                    default_value: .Some(json_str("toggle")),
+                    placeholder: "",
+                    help: "",
+                    options: [
+                        make_select_option("Toggle", "toggle"),
+                        make_select_option("Start Recording", "start"),
+                        make_select_option("Stop Recording", "stop"),
+                        make_select_option("Toggle Pause", "pause_toggle"),
+                    ],
+                    options_key: "",
+                    file_extensions: [],
+                    required: false,
+                    visible_when: .None,
+                },
+            ],
+            provider: .Builtin,
+        },
+        pc_plugin.ActionDescriptor {
+            uuid: OBS_ACTION_REPLAY_BUFFER,
+            plugin_uuid: OBS_PLUGIN_UUID,
+            name: "Save Replay Buffer",
+            category: "OBS Studio",
+            tooltip: "Save, start, stop, or toggle the OBS Replay Buffer",
+            icon: "",
+            default_title: "Replay",
+            default_color: "#22C55E",
+            default_image: pc_tile.icon_replay(),
+            hide_title: false,
+            hidden: false,
+            controllers: [.Keypad],
+            settings_schema: [
+                pc_plugin.SettingField {
+                    key: "mode",
+                    label: "Action",
+                    field_type: .Select,
+                    section: "",
+                    default_value: .Some(json_str("save")),
+                    placeholder: "",
+                    help: "",
+                    options: [
+                        make_select_option("Save Replay", "save"),
+                        make_select_option("Toggle Buffer", "toggle"),
+                        make_select_option("Start Buffer", "start"),
+                        make_select_option("Stop Buffer", "stop"),
+                    ],
+                    options_key: "",
+                    file_extensions: [],
+                    required: false,
+                    visible_when: .None,
+                },
+            ],
+            provider: .Builtin,
+        },
+        pc_plugin.ActionDescriptor {
+            uuid: OBS_ACTION_STUDIO_MODE,
+            plugin_uuid: OBS_PLUGIN_UUID,
+            name: "Studio Mode",
+            category: "OBS Studio",
+            tooltip: "Trigger Studio Mode transition or toggle Studio Mode",
+            icon: "",
+            default_title: "Studio",
+            default_color: "#38BDF8",
+            default_image: pc_tile.icon_studio_mode(),
+            hide_title: false,
+            hidden: false,
+            controllers: [.Keypad],
+            settings_schema: [
+                pc_plugin.SettingField {
+                    key: "mode",
+                    label: "Action",
+                    field_type: .Select,
+                    section: "",
+                    default_value: .Some(json_str("transition")),
+                    placeholder: "",
+                    help: "",
+                    options: [
+                        make_select_option("Trigger Transition", "transition"),
+                        make_select_option("Toggle Studio Mode", "toggle"),
+                        make_select_option("Enable Studio Mode", "enable"),
+                        make_select_option("Disable Studio Mode", "disable"),
+                    ],
+                    options_key: "",
+                    file_extensions: [],
+                    required: false,
+                    visible_when: .None,
+                },
+            ],
+            provider: .Builtin,
+        },
+        pc_plugin.ActionDescriptor {
+            uuid: OBS_ACTION_VIRTUAL_CAM,
+            plugin_uuid: OBS_PLUGIN_UUID,
+            name: "Virtual Camera",
+            category: "OBS Studio",
+            tooltip: "Start, stop, or toggle the OBS Virtual Camera",
+            icon: "",
+            default_title: "Virt Cam",
+            default_color: "#38BDF8",
+            default_image: pc_tile.icon_webcam(),
+            hide_title: false,
+            hidden: false,
+            controllers: [.Keypad],
+            settings_schema: [
+                pc_plugin.SettingField {
+                    key: "mode",
+                    label: "Action",
+                    field_type: .Select,
+                    section: "",
+                    default_value: .Some(json_str("toggle")),
+                    placeholder: "",
+                    help: "",
+                    options: [
+                        make_select_option("Toggle", "toggle"),
+                        make_select_option("Start Virtual Cam", "start"),
+                        make_select_option("Stop Virtual Cam", "stop"),
+                    ],
+                    options_key: "",
+                    file_extensions: [],
+                    required: false,
+                    visible_when: .None,
+                },
+            ],
+            provider: .Builtin,
+        },
+        pc_plugin.ActionDescriptor {
+            uuid: OBS_ACTION_TRIGGER_HOTKEY,
+            plugin_uuid: OBS_PLUGIN_UUID,
+            name: "Trigger OBS Hotkey",
+            category: "OBS Studio",
+            tooltip: "Trigger a named OBS hotkey via TriggerHotkeyByName",
+            icon: "",
+            default_title: "Hotkey",
+            default_color: "#A855F7",
+            default_image: pc_tile.icon_keyboard(),
+            hide_title: false,
+            hidden: false,
+            controllers: [.Keypad],
+            settings_schema: [
+                pc_plugin.SettingField {
+                    key: "hotkeyName",
+                    label: "OBS Hotkey Name",
+                    field_type: .Text,
+                    section: "",
+                    default_value: .None,
+                    placeholder: "OBSBasic.Screenshot",
+                    help: "",
+                    options: [],
+                    options_key: "",
+                    file_extensions: [],
+                    required: true,
+                    visible_when: .None,
+                },
+            ],
+            provider: .Builtin,
+        },
+        pc_plugin.ActionDescriptor {
+            uuid: OBS_ACTION_SCREENSHOT,
+            plugin_uuid: OBS_PLUGIN_UUID,
+            name: "Save Source Screenshot",
+            category: "OBS Studio",
+            tooltip: "Save a PNG/JPEG screenshot of an OBS scene or source to disk",
+            icon: "",
+            default_title: "Screenshot",
+            default_color: "#38BDF8",
+            default_image: pc_tile.icon_scene(),
+            hide_title: false,
+            hidden: false,
+            controllers: [.Keypad],
+            settings_schema: [
+                pc_plugin.SettingField {
+                    key: "sourceName",
+                    label: "Scene or Source",
+                    field_type: .DynamicSelect,
+                    section: "",
+                    default_value: .None,
+                    placeholder: "Active Program Scene",
+                    help: "",
+                    options: [],
+                    options_key: OBS_OPTIONS_SCENES,
+                    file_extensions: [],
+                    required: false,
+                    visible_when: .None,
+                },
+                pc_plugin.SettingField {
+                    key: "imageFilePath",
+                    label: "Output File Path",
+                    field_type: .File,
+                    section: "",
+                    default_value: .None,
+                    placeholder: "C:\\Captures\\shot.png",
+                    help: "",
+                    options: [],
+                    options_key: "",
+                    file_extensions: [".png", ".jpg", ".jpeg", ".webp"],
+                    required: true,
+                    visible_when: .None,
+                },
+                pc_plugin.SettingField {
+                    key: "imageFormat",
+                    label: "Format",
+                    field_type: .Select,
+                    section: pc_plugin.SECTION_ADVANCED,
+                    default_value: .Some(json_str("png")),
+                    placeholder: "",
+                    help: "",
+                    options: [
+                        make_select_option("PNG", "png"),
+                        make_select_option("JPEG", "jpg"),
+                        make_select_option("WebP", "webp"),
+                    ],
+                    options_key: "",
+                    file_extensions: [],
+                    required: false,
+                    visible_when: .None,
+                },
+            ],
+            provider: .Builtin,
+        },
+        pc_plugin.ActionDescriptor {
+            uuid: OBS_ACTION_CUSTOM_REQUEST,
+            plugin_uuid: OBS_PLUGIN_UUID,
+            name: "Custom OBS Request",
+            category: "OBS Studio",
+            tooltip: "Invoke any OBS WebSocket v5 requestType with JSON requestData",
+            icon: "",
+            default_title: "OBS Req",
+            default_color: "#A855F7",
+            default_image: pc_tile.icon_custom_obs(),
+            hide_title: false,
+            hidden: false,
+            controllers: [.Keypad],
+            settings_schema: [
+                pc_plugin.SettingField {
+                    key: "requestType",
+                    label: "Request Type",
+                    field_type: .Text,
+                    section: "",
+                    default_value: .None,
+                    placeholder: "TriggerHotkeyByName",
+                    help: "",
+                    options: [],
+                    options_key: "",
+                    file_extensions: [],
+                    required: true,
+                    visible_when: .None,
+                },
+                pc_plugin.SettingField {
+                    key: "requestData",
+                    label: "Request Data (JSON)",
+                    field_type: .Multiline,
+                    section: "",
+                    default_value: .Some(json_str("{}")),
+                    placeholder: "{\"hotkeyName\":\"OBSBasic.Screenshot\"}",
+                    help: "",
+                    options: [],
+                    options_key: "",
+                    file_extensions: [],
+                    required: false,
+                    visible_when: .None,
+                },
+            ],
+            provider: .Builtin,
+        },
+    ]
+}
+
+// --- Dynamic Options ---
+
+priv fn to_select_options(items: [str]) -> Vec<pc_plugin.SelectOption> {
+    let out: Vec<pc_plugin.SelectOption> = []
+    for s in items {
+        out.push(make_select_option(s, s))
+    }
+    out
+}
+
+pub fn obs_dynamic_options(
+    p: ObsProvider,
+    options_key: str,
+    current_settings: Map<str, std.json.Value>,
+) -> Vec<pc_plugin.SelectOption> {
+    if (options_key == OBS_OPTIONS_SCENES) {
+        return to_select_options(p.state.scenes.view_of())
+    }
+    if (options_key == OBS_OPTIONS_INPUTS) {
+        return to_select_options(p.state.inputs.view_of())
+    }
+    if (options_key == OBS_OPTIONS_SOURCES) {
+        let scene = setting_str(current_settings, "sceneName", p.state.program_scene)
+        if p.state.scene_sources.get_view(scene) is .Some(srcs) {
+            return to_select_options(srcs.view_of())
+        }
+        return []
+    }
+    []
+}
+
+// --- Pure Request Planning (deterministic & offline-testable) ---
+
+/// Build the OBS WebSocket v5 request sequence for an action event using cached state.
+pub fn obs_plan_action_requests(
+    st: ObsState,
+    ev: pc_plugin.ActionEvent,
+) -> Vec<ObsPlannedRequest> fails { BuiltinError } {
+    if (ev.action_uuid == OBS_ACTION_SWITCH_SCENE) {
+        let scene = setting_str(ev.settings, "sceneName", "")
+        if (scene.is_empty()) {
+            fail builtin_err("switch scene requires sceneName")
+        }
+        let target = setting_str(ev.settings, "target", "program")
+        let qs = json_quote_str(scene)
+        if (target == "preview") {
+            return [ObsPlannedRequest { request_type: "SetCurrentPreviewScene", data_json: "{\"sceneName\":${qs}}" }]
+        }
+        return [ObsPlannedRequest { request_type: "SetCurrentProgramScene", data_json: "{\"sceneName\":${qs}}" }]
+    }
+    if (ev.action_uuid == OBS_ACTION_TOGGLE_SOURCE) {
+        let scene = setting_str(ev.settings, "sceneName", st.program_scene)
+        let source = setting_str(ev.settings, "sourceName", "")
+        if (scene.is_empty() || source.is_empty()) {
+            fail builtin_err("source visibility requires sceneName and sourceName")
+        }
+        let key = source_map_key(scene, source)
+        let item_id = st.source_item_ids.lookup(key) ?? 0
+        if (item_id <= 0) {
+            fail builtin_err("scene item '${source}' not cached for scene '${scene}'")
+        }
+        let mode = setting_str(ev.settings, "mode", "toggle")
+        let desired = if (mode == "show") {
+            true
+        } else if (mode == "hide") {
+            false
+        } else {
+            let cur = st.source_enabled.lookup(key) ?? false
+            !cur
+        }
+        let qs = json_quote_str(scene)
+        return [ObsPlannedRequest {
+            request_type: "SetSceneItemEnabled",
+            data_json: "{\"sceneName\":${qs},\"sceneItemId\":${item_id},\"sceneItemEnabled\":${json_bool_lit(desired)}}",
+        }]
+    }
+    if (ev.action_uuid == OBS_ACTION_TOGGLE_MUTE) {
+        let input = setting_str(ev.settings, "inputName", "")
+        if (input.is_empty()) {
+            fail builtin_err("audio mute requires inputName")
+        }
+        let qi = json_quote_str(input)
+        let mode = setting_str(ev.settings, "mode", "toggle")
+        if (mode == "mute" || mode == "unmute") {
+            let muted = mode == "mute"
+            return [ObsPlannedRequest {
+                request_type: "SetInputMute",
+                data_json: "{\"inputName\":${qi},\"inputMuted\":${json_bool_lit(muted)}}",
+            }]
+        }
+        return [ObsPlannedRequest {
+            request_type: "ToggleInputMute",
+            data_json: "{\"inputName\":${qi}}",
+        }]
+    }
+    if (ev.action_uuid == OBS_ACTION_AUDIO_VOLUME) {
+        let input = setting_str(ev.settings, "inputName", "")
+        if (input.is_empty()) {
+            fail builtin_err("audio volume requires inputName")
+        }
+        let qi = json_quote_str(input)
+        let step_pct = obs_resolve_step_pct(ev.settings)
+        let target_pct = obs_resolve_target_pct(ev.settings)
+        let mode = setting_str(ev.settings, "mode", "step")
+        let push_action = obs_resolve_push_action(ev.settings)
+
+        if (ev.event_type == .DialPress && push_action == "toggle_mute") {
+            return [ObsPlannedRequest {
+                request_type: "ToggleInputMute",
+                data_json: "{\"inputName\":${qi}}",
+            }]
+        }
+        let cur_pct = st.input_volume_pct.lookup(input) ?? 0.0
+        let new_pct = if (ev.event_type == .DialRotate) {
+            let step = std.f64.abs(step_pct)
+            let eff_step = if (step == 0.0) { 5.0 } else { step }
+            obs_round_half_pct(cur_pct + ev.ticks.to_f64() * eff_step)
+        } else if (ev.event_type == .DialPress && push_action == "reset_100") {
+            100.0
+        } else if (mode == "set") {
+            obs_round_half_pct(target_pct)
+        } else {
+            obs_round_half_pct(cur_pct + step_pct)
+        }
+        let mul = obs_fader_pct_to_mul(new_pct)
+        return [ObsPlannedRequest {
+            request_type: "SetInputVolume",
+            data_json: "{\"inputName\":${qi},\"inputVolumeMul\":${obs_json_f64(mul)}}",
+        }]
+    }
+    if (ev.action_uuid == OBS_ACTION_STREAM) {
+        let mode = setting_str(ev.settings, "mode", "toggle")
+        let rt = if (mode == "start") { "StartStream" } else if (mode == "stop") { "StopStream" } else { "ToggleStream" }
+        return [ObsPlannedRequest { request_type: rt, data_json: "{}" }]
+    }
+    if (ev.action_uuid == OBS_ACTION_RECORD) {
+        let mode = setting_str(ev.settings, "mode", "toggle")
+        let rt = if (mode == "start") {
+            "StartRecord"
+        } else if (mode == "stop") {
+            "StopRecord"
+        } else if (mode == "pause_toggle") {
+            "ToggleRecordPause"
+        } else {
+            "ToggleRecord"
+        }
+        return [ObsPlannedRequest { request_type: rt, data_json: "{}" }]
+    }
+    if (ev.action_uuid == OBS_ACTION_REPLAY_BUFFER) {
+        let mode = setting_str(ev.settings, "mode", "save")
+        let rt = if (mode == "start") {
+            "StartReplayBuffer"
+        } else if (mode == "stop") {
+            "StopReplayBuffer"
+        } else if (mode == "toggle") {
+            "ToggleReplayBuffer"
+        } else {
+            "SaveReplayBuffer"
+        }
+        return [ObsPlannedRequest { request_type: rt, data_json: "{}" }]
+    }
+    if (ev.action_uuid == OBS_ACTION_STUDIO_MODE) {
+        let mode = setting_str(ev.settings, "mode", "transition")
+        if (mode == "enable") {
+            return [ObsPlannedRequest { request_type: "SetStudioModeEnabled", data_json: "{\"studioModeEnabled\":true}" }]
+        }
+        if (mode == "disable") {
+            return [ObsPlannedRequest { request_type: "SetStudioModeEnabled", data_json: "{\"studioModeEnabled\":false}" }]
+        }
+        if (mode == "toggle") {
+            return [ObsPlannedRequest {
+                request_type: "SetStudioModeEnabled",
+                data_json: "{\"studioModeEnabled\":${json_bool_lit(!st.studio_mode)}}",
+            }]
+        }
+        return [ObsPlannedRequest { request_type: "TriggerStudioModeTransition", data_json: "{}" }]
+    }
+    if (ev.action_uuid == OBS_ACTION_VIRTUAL_CAM) {
+        let mode = setting_str(ev.settings, "mode", "toggle")
+        let rt = if (mode == "start") { "StartVirtualCam" } else if (mode == "stop") { "StopVirtualCam" } else { "ToggleVirtualCam" }
+        return [ObsPlannedRequest { request_type: rt, data_json: "{}" }]
+    }
+    if (ev.action_uuid == OBS_ACTION_TRIGGER_HOTKEY) {
+        let hk = setting_str(ev.settings, "hotkeyName", "")
+        if (hk.is_empty()) {
+            fail builtin_err("trigger OBS hotkey requires hotkeyName")
+        }
+        let qh = json_quote_str(hk)
+        return [ObsPlannedRequest { request_type: "TriggerHotkeyByName", data_json: "{\"hotkeyName\":${qh}}" }]
+    }
+    if (ev.action_uuid == OBS_ACTION_SCREENSHOT) {
+        let src = setting_str(ev.settings, "sourceName", st.program_scene)
+        let path = setting_str(ev.settings, "imageFilePath", "")
+        if (src.is_empty() || path.is_empty()) {
+            fail builtin_err("save screenshot requires sourceName and imageFilePath")
+        }
+        let fmt = setting_str(ev.settings, "imageFormat", "png")
+        let qs = json_quote_str(src)
+        let qp = json_quote_str(path)
+        let qf = json_quote_str(fmt)
+        return [ObsPlannedRequest {
+            request_type: "SaveSourceScreenshot",
+            data_json: "{\"sourceName\":${qs},\"imageFormat\":${qf},\"imageFilePath\":${qp}}",
+        }]
+    }
+    if (ev.action_uuid == OBS_ACTION_CUSTOM_REQUEST) {
+        let rt = setting_str(ev.settings, "requestType", "")
+        if (rt.is_empty()) {
+            fail builtin_err("custom OBS request requires requestType")
+        }
+        let raw_data = setting_str(ev.settings, "requestData", "{}")
+        // Validate requestData parses as a JSON object.
+        let bytes = std.bytes.of_str(raw_data)
+        let cur = std.json.Cursor.new(bytes.view_of())
+        let kind = cur.kind() catch { e => fail builtin_err("invalid OBS requestData JSON: ${e}") }
+        if !(kind is .Object) {
+            fail builtin_err("OBS requestData must be a JSON object")
+        }
+        return [ObsPlannedRequest { request_type: rt, data_json: raw_data }]
+    }
+    fail builtin_err("obs provider: unsupported action '${ev.action_uuid}'")
+}
+
+/// Apply an OBS op=5 asynchronous event to update cached live state.
+pub fn obs_apply_event(mut st: ObsState, ev: ObsEvent) {
+    let bytes = std.bytes.of_str(ev.event_data_json)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let et = ev.event_type
+    if (et == "CurrentProgramSceneChanged") {
+        let sc = cur_str_or(cur, "sceneName", "")
+        if (!sc.is_empty()) { st.program_scene = sc }
+        return
+    }
+    if (et == "CurrentPreviewSceneChanged") {
+        let sc = cur_str_or(cur, "sceneName", "")
+        if (!sc.is_empty()) { st.preview_scene = sc }
+        return
+    }
+    if (et == "SceneListChanged") {
+        let scenes = extract_obs_names(cur, "scenes", "sceneName")
+        let rev: Vec<str> = []
+        let n = scenes.len()
+        for i in 0..n {
+            rev.push(scenes[n - 1 - i].clone())
+        }
+        st.scenes = rev
+        return
+    }
+    if (et == "InputMuteStateChanged") {
+        let name = cur_str_or(cur, "inputName", "")
+        if (!name.is_empty()) {
+            st.input_muted.insert(name, cur_bool_or(cur, "inputMuted", false))
+        }
+        return
+    }
+    if (et == "InputVolumeChanged") {
+        let name = cur_str_or(cur, "inputName", "")
+        if (!name.is_empty()) {
+            if obs_extract_volume_pct_json(ev.event_data_json) is .Some(pct) {
+                st.input_volume_pct.insert(name, pct)
+            }
+        }
+        return
+    }
+    if (et == "SceneItemEnableStateChanged") {
+        let scene = cur_str_or(cur, "sceneName", "")
+        let item_id = cur_i64_or(cur, "sceneItemId", 0)
+        let enabled = cur_bool_or(cur, "sceneItemEnabled", false)
+        let match_keys: Vec<str> = []
+        let prefix = "${scene}\n"
+        st.source_item_ids.for_each { k, id =>
+            if (k.starts_with(prefix) && id == item_id) {
+                match_keys.push(k.clone())
+            }
+        }
+        for k in match_keys {
+            st.source_enabled.insert(k.clone(), enabled)
+        }
+        return
+    }
+    if (et == "StreamStateChanged") {
+        st.streaming = cur_bool_or(cur, "outputActive", false)
+        return
+    }
+    if (et == "RecordStateChanged") {
+        st.recording = cur_bool_or(cur, "outputActive", false)
+        let out_state = cur_str_or(cur, "outputState", "")
+        if (out_state == "OBS_WEBSOCKET_OUTPUT_PAUSED") {
+            st.recording_paused = true
+        } else if (!out_state.is_empty()) {
+            st.recording_paused = false
+        }
+        return
+    }
+    if (et == "ReplayBufferStateChanged") {
+        st.replay_active = cur_bool_or(cur, "outputActive", false)
+        return
+    }
+    if (et == "StudioModeStateChanged") {
+        st.studio_mode = cur_bool_or(cur, "studioModeEnabled", false)
+        return
+    }
+    if (et == "VirtualcamStateChanged") {
+        st.virtual_cam_active = cur_bool_or(cur, "outputActive", false)
+        return
+    }
+}
+
+priv fn extract_obs_names(cur: std.json.Cursor, array_key: str, item_key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let arr_opt: Option<std.json.Cursor> = try { .Some(cur.field(array_key)?) } catch { std.json.Bad { .. } => .None }
+    let .Some(arr) = arr_opt else {
+        return out
+    }
+    loop {
+        let eo = arr.next_elem() catch { std.json.Bad { .. } => .None }
+        let .Some(el) = eo else { break }
+        let name = cur_str_or(el, item_key, "").trim()
+        if (!name.is_empty() && !out.contains(name)) {
+            out.push(name)
+        }
+    }
+    out
+}
+
+/// Compute a tile `VisualPatch` representing current live OBS state for `action_uuid`.
+pub fn obs_build_visual_patch(
+    st: ObsState,
+    connected: bool,
+    action_uuid: str,
+    settings: Map<str, std.json.Value>,
+    flash: str,
+) -> pc_plugin.VisualPatch {
+    if (!connected) {
+        let p = make_visual_patch(.Some("Offline"), .Some("#64748B"), .None, .Some(0), flash)
+        p.feedback.insert("value", json_str("Offline"))
+        return p
+    }
+    if (action_uuid == OBS_ACTION_SWITCH_SCENE) {
+        let scene = setting_str(settings, "sceneName", "")
+        let target = setting_str(settings, "target", "program")
+        if (target == "preview") {
+            if (!scene.is_empty() && ascii_lower(scene) == ascii_lower(st.preview_scene)) {
+                return make_visual_patch(.Some("PREVIEW"), .Some("#FBBF24"), .None, .Some(1), flash)
+            }
+            return make_visual_patch(.Some("Ready"), .Some("#38BDF8"), .None, .Some(0), flash)
+        }
+        if (!scene.is_empty() && ascii_lower(scene) == ascii_lower(st.program_scene)) {
+            return make_visual_patch(.Some("ACTIVE"), .Some("#22C55E"), .None, .Some(1), flash)
+        }
+        return make_visual_patch(.Some("Ready"), .Some("#38BDF8"), .None, .Some(0), flash)
+    }
+    if (action_uuid == OBS_ACTION_TOGGLE_SOURCE) {
+        let scene = setting_str(settings, "sceneName", st.program_scene)
+        let source = setting_str(settings, "sourceName", "")
+        let key = source_map_key(scene, source)
+        match st.source_enabled.lookup(key) {
+            .Some(true) => return make_visual_patch(.Some("SHOWN"), .Some("#22C55E"), .None, .Some(1), flash),
+            .Some(false) => return make_visual_patch(.Some("HIDDEN"), .Some("#64748B"), .None, .Some(0), flash),
+            .None => return make_visual_patch(.Some("Ready"), .Some("#38BDF8"), .None, .Some(0), flash),
+        }
+    }
+    if (action_uuid == OBS_ACTION_TOGGLE_MUTE) {
+        let input = setting_str(settings, "inputName", "")
+        match st.input_muted.lookup(input) {
+            .Some(true) => return make_visual_patch(.Some("MUTED"), .Some("#EF4444"), .None, .Some(1), flash),
+            .Some(false) => return make_visual_patch(.Some("LIVE"), .Some("#22C55E"), .None, .Some(0), flash),
+            .None => return make_visual_patch(.Some("Ready"), .Some("#38BDF8"), .None, .Some(0), flash),
+        }
+    }
+    if (action_uuid == OBS_ACTION_AUDIO_VOLUME) {
+        let input = setting_str(settings, "inputName", "")
+        let muted = st.input_muted.lookup(input) ?? false
+        if (muted) {
+            let p = make_visual_patch(.Some("MUTED"), .Some("#EF4444"), .None, .Some(1), flash)
+            p.feedback.insert("value", json_str("MUTED"))
+            p.feedback.insert("indicator", json_i64(0))
+            return p
+        }
+        match st.input_volume_pct.lookup(input) {
+            .Some(pct) => {
+                let txt = if (pct == std.f64.floor(pct)) { "${pct.to_i64()}%" } else { "${pct}%" }
+                let p = make_visual_patch(.Some(txt.clone()), .Some("#38BDF8"), .None, .Some(0), flash)
+                p.feedback.insert("value", json_str(txt))
+                p.feedback.insert("indicator", json_i64(pct.to_i64()))
+                return p
+            },
+            .None => return make_visual_patch(.Some("Ready"), .Some("#38BDF8"), .None, .Some(0), flash),
+        }
+    }
+    if (action_uuid == OBS_ACTION_STREAM) {
+        if (st.streaming) {
+            return make_visual_patch(.Some("LIVE"), .Some("#EF4444"), .None, .Some(1), flash)
+        }
+        return make_visual_patch(.Some("OFF"), .Some("#64748B"), .None, .Some(0), flash)
+    }
+    if (action_uuid == OBS_ACTION_RECORD) {
+        if (st.recording && st.recording_paused) {
+            return make_visual_patch(.Some("PAUSED"), .Some("#FBBF24"), .None, .Some(1), flash)
+        }
+        if (st.recording) {
+            return make_visual_patch(.Some("REC"), .Some("#EF4444"), .None, .Some(1), flash)
+        }
+        return make_visual_patch(.Some("OFF"), .Some("#64748B"), .None, .Some(0), flash)
+    }
+    if (action_uuid == OBS_ACTION_REPLAY_BUFFER) {
+        if (st.replay_active) {
+            return make_visual_patch(.Some("ON"), .Some("#22C55E"), .None, .Some(1), flash)
+        }
+        return make_visual_patch(.Some("OFF"), .Some("#64748B"), .None, .Some(0), flash)
+    }
+    if (action_uuid == OBS_ACTION_STUDIO_MODE) {
+        if (st.studio_mode) {
+            return make_visual_patch(.Some("STUDIO ON"), .Some("#38BDF8"), .None, .Some(1), flash)
+        }
+        return make_visual_patch(.Some("Ready"), .Some("#64748B"), .None, .Some(0), flash)
+    }
+    if (action_uuid == OBS_ACTION_VIRTUAL_CAM) {
+        if (st.virtual_cam_active) {
+            return make_visual_patch(.Some("ON"), .Some("#22C55E"), .None, .Some(1), flash)
+        }
+        return make_visual_patch(.Some("OFF"), .Some("#64748B"), .None, .Some(0), flash)
+    }
+    make_visual_patch(.Some("Ready"), .Some("#38BDF8"), .None, .Some(0), flash)
+}
+
+// --- Live Hydration & Dispatch ---
+
+priv fn obs_call_data_opt(
+    mut p: ObsProvider,
+    request_type: str,
+    data_json: str,
+    timeout_ms: i32,
+) -> Option<ObsRpcResponse> needs { pc_tls.TlsSys, std.sys.Net, std.sys.Clock } {
+    let res: Result<(ObsRpcResponse, Vec<ObsEvent>), BuiltinError> = try {
+        .Ok(obs_client_call(mut p.client, request_type, data_json, timeout_ms)?)
+    } catch {
+        e => .Err(e)
+    }
+    let .Ok((resp, evs)) = res else {
+        return .None
+    }
+    for e in evs {
+        obs_apply_event(mut p.state, e)
+    }
+    .Some(resp)
+}
+
+priv fn obs_call_opt(
+    mut p: ObsProvider,
+    request_type: str,
+    timeout_ms: i32,
+) -> Option<ObsRpcResponse> needs { pc_tls.TlsSys, std.sys.Net, std.sys.Clock } {
+    obs_call_data_opt(mut p, request_type, "{}", timeout_ms)
+}
+
+/// Hydrate scene item enabled states and input volume/mute states for specific deck targets.
+pub fn obs_hydrate_targets_live(
+    mut p: ObsProvider,
+    scenes: [str],
+    inputs: [str],
+    timeout_ms: i32,
+) needs { pc_tls.TlsSys, std.sys.Net, std.sys.Clock } {
+    if (!obs_client_is_connected(p.client)) {
+        return
+    }
+    let seen_scenes: Set<str> = Set.new()
+    for sc_raw in scenes {
+        let sc = sc_raw.trim()
+        if (sc.is_empty() || seen_scenes.contains(sc)) { continue }
+        let _ = seen_scenes.insert(sc.clone())
+        let req_json = "{\"sceneName\":${std.json.encode(sc)}}"
+        if (obs_call_data_opt(mut p, "GetSceneItemList", req_json, timeout_ms) is .Some(resp)) {
+            let cur = std.json.Cursor.new(std.bytes.of_str(resp.response_data_json).view_of())
+            let arr_opt: Option<std.json.Cursor> = try { .Some(cur.field("sceneItems")?) } catch { std.json.Bad { .. } => .None }
+            if (arr_opt is .Some(arr)) {
+                let cur_arr = arr
+                loop {
+                    let eo = cur_arr.next_elem() catch { std.json.Bad { .. } => .None }
+                    let .Some(el) = eo else { break }
+                    let src_name = cur_str_or(el, "sourceName", "").trim()
+                    if (src_name.is_empty()) { continue }
+                    let item_id = cur_i64_or(el, "sceneItemId", 0)
+                    let enabled = cur_bool_or(el, "sceneItemEnabled", false)
+                    let key = source_map_key(sc, src_name)
+                    if (item_id > 0) {
+                        p.state.source_item_ids.insert(key.clone(), item_id)
+                    }
+                    p.state.source_enabled.insert(key, enabled)
+                }
+            }
+        }
+    }
+    let seen_inputs: Set<str> = Set.new()
+    for inp_raw in inputs {
+        let inp = inp_raw.trim()
+        if (inp.is_empty() || seen_inputs.contains(inp)) { continue }
+        let _ = seen_inputs.insert(inp.clone())
+        let req_json = "{\"inputName\":${std.json.encode(inp)}}"
+        if (obs_call_data_opt(mut p, "GetInputVolume", req_json, timeout_ms) is .Some(resp)) {
+            if (obs_extract_volume_pct_json(resp.response_data_json) is .Some(pct)) {
+                p.state.input_volume_pct.insert(inp.clone(), pct)
+            }
+        }
+        if (obs_call_data_opt(mut p, "GetInputMute", req_json, timeout_ms) is .Some(resp)) {
+            let cur = std.json.Cursor.new(std.bytes.of_str(resp.response_data_json).view_of())
+            p.state.input_muted.insert(inp.clone(), cur_bool_or(cur, "inputMuted", false))
+        }
+    }
+}
+
+pub fn obs_hydrate_state_live(
+    mut p: ObsProvider,
+    timeout_ms: i32,
+) needs { pc_tls.TlsSys, std.sys.Net, std.sys.Clock } {
+    if (!obs_client_is_connected(p.client)) {
+        return
+    }
+    if obs_call_opt(mut p, "GetVersion", timeout_ms) is .Some(resp) {
+        let cur = std.json.Cursor.new(std.bytes.of_str(resp.response_data_json).view_of())
+        p.status.obs_version = cur_str_or(cur, "obsVersion", "")
+        let wsv = cur_str_or(cur, "obsWebSocketVersion", "")
+        if (!wsv.is_empty()) { p.status.websocket_version = wsv }
+    }
+    if obs_call_opt(mut p, "GetSceneList", timeout_ms) is .Some(resp) {
+        let cur = std.json.Cursor.new(std.bytes.of_str(resp.response_data_json).view_of())
+        let scenes = extract_obs_names(cur, "scenes", "sceneName")
+        let rev: Vec<str> = []
+        let n = scenes.len()
+        for i in 0..n { rev.push(scenes[n - 1 - i].clone()) }
+        p.state.scenes = rev
+        let prog = cur_str_or(cur, "currentProgramSceneName", "")
+        if (!prog.is_empty()) { p.state.program_scene = prog }
+        let prev = cur_str_or(cur, "currentPreviewSceneName", "")
+        if (!prev.is_empty()) { p.state.preview_scene = prev }
+    }
+    if obs_call_opt(mut p, "GetInputList", timeout_ms) is .Some(resp) {
+        let cur = std.json.Cursor.new(std.bytes.of_str(resp.response_data_json).view_of())
+        p.state.inputs = extract_obs_names(cur, "inputs", "inputName")
+    }
+    if obs_call_opt(mut p, "GetStreamStatus", timeout_ms) is .Some(resp) {
+        let cur = std.json.Cursor.new(std.bytes.of_str(resp.response_data_json).view_of())
+        p.state.streaming = cur_bool_or(cur, "outputActive", false)
+    }
+    if obs_call_opt(mut p, "GetRecordStatus", timeout_ms) is .Some(resp) {
+        let cur = std.json.Cursor.new(std.bytes.of_str(resp.response_data_json).view_of())
+        p.state.recording = cur_bool_or(cur, "outputActive", false)
+        p.state.recording_paused = cur_bool_or(cur, "outputPaused", false)
+    }
+    if obs_call_opt(mut p, "GetReplayBufferStatus", timeout_ms) is .Some(resp) {
+        let cur = std.json.Cursor.new(std.bytes.of_str(resp.response_data_json).view_of())
+        p.state.replay_active = cur_bool_or(cur, "outputActive", false)
+    }
+    if obs_call_opt(mut p, "GetStudioModeEnabled", timeout_ms) is .Some(resp) {
+        let cur = std.json.Cursor.new(std.bytes.of_str(resp.response_data_json).view_of())
+        p.state.studio_mode = cur_bool_or(cur, "studioModeEnabled", false)
+    }
+    if obs_call_opt(mut p, "GetVirtualCamStatus", timeout_ms) is .Some(resp) {
+        let cur = std.json.Cursor.new(std.bytes.of_str(resp.response_data_json).view_of())
+        p.state.virtual_cam_active = cur_bool_or(cur, "outputActive", false)
+    }
+}
+
+pub fn obs_dispatch_live(
+    mut p: ObsProvider,
+    ev: pc_plugin.ActionEvent,
+    mut out: BuiltinOutputs,
+) needs { pc_tls.TlsSys, std.sys.Net, std.sys.Clock } fails { BuiltinError } {
+    if (ev.event_type == .WillAppear || ev.event_type == .SettingsChanged) {
+        let patch = obs_build_visual_patch(p.state, obs_client_is_connected(p.client), ev.action_uuid, ev.settings, "")
+        push_visual(mut out, ev.context, patch)
+        return
+    }
+    if (ev.event_type == .WillDisappear || ev.event_type == .KeyUp) {
+        return
+    }
+    if (!obs_client_is_connected(p.client)) {
+        let patch = obs_build_visual_patch(p.state, false, ev.action_uuid, ev.settings, "alert")
+        push_visual(mut out, ev.context, patch)
+        fail builtin_err("OBS is not connected")
+    }
+    let reqs = obs_plan_action_requests(p.state, ev) catch {
+        e => {
+            push_visual(mut out, ev.context, obs_build_visual_patch(p.state, true, ev.action_uuid, ev.settings, "alert"))
+            fail e
+        }
+    }
+    for req in reqs {
+        let (resp, evs) = obs_client_call(mut p.client, req.request_type, req.data_json, 5000) catch {
+            e => {
+                p.status = p.client.status.clone()
+                push_visual(mut out, ev.context, obs_build_visual_patch(p.state, obs_client_is_connected(p.client), ev.action_uuid, ev.settings, "alert"))
+                fail e
+            }
+        }
+        for oev in evs {
+            obs_apply_event(mut p.state, oev)
+        }
+        obs_apply_response_to_state(mut p.state, req.request_type, ev.settings, resp.response_data_json)
+    }
+    p.status = p.client.status.clone()
+    push_visual(mut out, ev.context, obs_build_visual_patch(p.state, true, ev.action_uuid, ev.settings, "ok"))
+}
+
+priv fn obs_apply_response_to_state(
+    mut st: ObsState,
+    request_type: str,
+    settings: Map<str, std.json.Value>,
+    data_json: str,
+) {
+    let cur = std.json.Cursor.new(std.bytes.of_str(data_json).view_of())
+    if (request_type == "SetCurrentProgramScene") {
+        let sc = setting_str(settings, "sceneName", "")
+        if (!sc.is_empty()) { st.program_scene = sc }
+    } else if (request_type == "SetCurrentPreviewScene") {
+        let sc = setting_str(settings, "sceneName", "")
+        if (!sc.is_empty()) { st.preview_scene = sc }
+    } else if (request_type == "ToggleInputMute") {
+        let inp = setting_str(settings, "inputName", "")
+        if (!inp.is_empty()) { st.input_muted.insert(inp, cur_bool_or(cur, "inputMuted", false)) }
+    } else if (request_type == "ToggleStream") {
+        st.streaming = cur_bool_or(cur, "outputActive", !st.streaming)
+    } else if (request_type == "StartStream") {
+        st.streaming = true
+    } else if (request_type == "StopStream") {
+        st.streaming = false
+    } else if (request_type == "ToggleRecord") {
+        st.recording = cur_bool_or(cur, "outputActive", !st.recording)
+        st.recording_paused = false
+    } else if (request_type == "StartRecord") {
+        st.recording = true
+        st.recording_paused = false
+    } else if (request_type == "StopRecord") {
+        st.recording = false
+        st.recording_paused = false
+    } else if (request_type == "ToggleRecordPause") {
+        st.recording_paused = cur_bool_or(cur, "outputPaused", !st.recording_paused)
+    } else if (request_type == "ToggleReplayBuffer") {
+        st.replay_active = cur_bool_or(cur, "outputActive", !st.replay_active)
+    } else if (request_type == "StartReplayBuffer") {
+        st.replay_active = true
+    } else if (request_type == "StopReplayBuffer") {
+        st.replay_active = false
+    } else if (request_type == "ToggleVirtualCam") {
+        st.virtual_cam_active = cur_bool_or(cur, "outputActive", !st.virtual_cam_active)
+    } else if (request_type == "StartVirtualCam") {
+        st.virtual_cam_active = true
+    } else if (request_type == "StopVirtualCam") {
+        st.virtual_cam_active = false
+    }
+}

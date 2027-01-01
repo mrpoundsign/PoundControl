@@ -1,0 +1,1738 @@
+namespace pc_kit
+
+// PoundControl Obsidian Slate Widget Library built directly on Blood pkg/ui primitives.
+// Covers Studio chrome, hardware Deck Key Tiles (standard & borderless full_bleed_art),
+// Rotary Dial encoder tiles, Collapsible Action Catalog groups, searchable selects,
+// dropdown z-order backdrops, color swatches, modals, confirm dialogs, and toasts.
+
+@derive(Copy, Eq, Show)
+pub enum BtnKind {
+    Primary
+    Secondary
+    Ghost
+    Danger
+    Icon
+    NavTab
+    SubTab
+}
+
+@derive(Copy, Eq, Show)
+pub enum SubTabTone {
+    Normal
+    Warning
+}
+
+// --- UTF-8 safe text helpers ---
+
+fn push_utf8_cp(mut b: std.bytes.Bytes, cp: u32) {
+    if (cp <= 0x7Fu32) {
+        b.push_byte(cp.to_u8())
+    } else if (cp <= 0x7FFu32) {
+        b.push_byte((0xC0u32 | (cp >> 6)).to_u8())
+        b.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if (cp <= 0xFFFFu32) {
+        b.push_byte((0xE0u32 | (cp >> 12)).to_u8())
+        b.push_byte((0x80u32 | ((cp >> 6) & 0x3Fu32)).to_u8())
+        b.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if (cp <= 0x10FFFFu32) {
+        b.push_byte((0xF0u32 | (cp >> 18)).to_u8())
+        b.push_byte((0x80u32 | ((cp >> 12) & 0x3Fu32)).to_u8())
+        b.push_byte((0x80u32 | ((cp >> 6) & 0x3Fu32)).to_u8())
+        b.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    }
+}
+
+/// Counts Unicode scalar characters safely.
+pub fn char_count(s: str) -> u64 {
+    let count: u64 = 0
+    let at: u64 = 0
+    while (at < s.len()) {
+        let d = std.text.decode_char(s, at)
+        at += std.num.max<u64>(d.len, 1u64)
+        count += 1u64
+    }
+    count
+}
+
+/// UTF-8 safe prefix slice of at most `max_chars` Unicode scalar characters.
+pub fn safe_slice_chars(s: str, max_chars: u64) -> str {
+    let b = std.bytes.Bytes.with_capacity(max_chars * 4u64)
+    let count: u64 = 0
+    let at: u64 = 0
+    while (at < s.len() && count < max_chars) {
+        let d = std.text.decode_char(s, at)
+        push_utf8_cp(mut b, d.c)
+        at += std.num.max<u64>(d.len, 1u64)
+        count += 1u64
+    }
+    b.to_str() ?? "?"
+}
+
+/// UTF-8 safe truncation appending "..." when exceeding `max_chars` scalar characters.
+pub fn safe_truncate(s: str, max_chars: u64) -> str {
+    if (max_chars == 0u64) { return "" }
+    if (char_count(s) <= max_chars) { return s.clone() }
+    let keep = if (max_chars > 3u64) { max_chars - 3u64 } else { max_chars }
+    let out = safe_slice_chars(s, keep)
+    if (max_chars > 3u64) { out.push("...") }
+    out
+}
+
+/// Compact hotkey label matching PoundControl's Go UI (`Ctrl+Shift+M` -> `C+S+M`).
+pub fn compact_hotkey(hotkey: str) -> str {
+    let s = hotkey.trim()
+    if (s.is_empty()) { return "" }
+    s.replace("Control+", "C+")
+        .replace("Ctrl+", "C+")
+        .replace("Shift+", "S+")
+        .replace("Alt+", "A+")
+        .replace("Cmd+", "M+")
+        .replace("Win+", "W+")
+}
+
+/// Wraps a deck key title into at most `max_lines` short centered lines.
+pub fn wrap_tile_title(title: str, max_chars_per_line: u64, max_lines: u64) -> Vec<str> {
+    let trimmed = title.trim()
+    if (trimmed.is_empty() || max_lines == 0u64) { return [] }
+    let out: Vec<str> = []
+    let raw_lines = trimmed.replace("\r\n", "\n").split("\n")
+    for li in 0..raw_lines.len() {
+        let words = raw_lines[li].split(" ")
+        let cur = ""
+        for wi in 0..words.len() {
+            let w = words[wi].trim()
+            if (w.is_empty()) { continue }
+            if (out.len() + 1u64 >= max_lines) {
+                if (cur.is_empty()) {
+                    cur = w.clone()
+                } else {
+                    cur.push(" ")
+                    cur.push(w)
+                }
+                continue
+            }
+            if (cur.is_empty()) {
+                cur = safe_truncate(w, max_chars_per_line)
+            } else {
+                let cand_len = char_count(cur) + 1u64 + char_count(w)
+                if (cand_len <= max_chars_per_line) {
+                    cur.push(" ")
+                    cur.push(w)
+                } else {
+                    out.push(cur)
+                    cur = safe_truncate(w, max_chars_per_line)
+                }
+            }
+        }
+        if (!cur.is_empty()) {
+            out.push(safe_truncate(cur, max_chars_per_line))
+        }
+        if (out.len() >= max_lines) { break }
+    }
+    out
+}
+
+// --- Layout primitives ---
+
+/// Crisp 1pt horizontal hairline divider.
+pub fn divider<Msg>(mut v: ui.View<Msg>, key: str) {
+    let st = v.style(ui.Style { bg: .Some(border_subtle()) })
+    v.rect(key, ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: st })
+}
+
+/// Elevated Obsidian Slate card panel with subtle border.
+@inline
+pub fn card<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    w: ui.Sizing,
+    h: ui.Sizing,
+    gap: f32,
+    pad: f32,
+    body: |mut ui.View<Msg>| -> (),
+) {
+    let st = st_card(mut v, pad)
+    v.col(key, ui.Box { w, h, gap, style: st }) { mut v =>
+        body(mut v)
+    }
+}
+
+/// Inset dark panel well (for deck tray, logs, catalog containers).
+@inline
+pub fn well<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    w: ui.Sizing,
+    gap: f32,
+    body: |mut ui.View<Msg>| -> (),
+) {
+    let st = v.style(ui.Style {
+        bg: .Some(inset())
+        border_w: 1.0
+        border: .Some(border_subtle())
+        radius: RADIUS_MD
+        pad: ui.Insets.xy(12.0, 9.0)
+    })
+    v.col(key, ui.Box { w, h: .Hug, gap, style: st }) { mut v =>
+        body(mut v)
+    }
+}
+
+/// Section header with 3pt Electric Sky Blue accent bar, title, optional subtitle, and right slot.
+@inline
+pub fn section_header<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    title: str,
+    subtitle: str,
+    right: |mut ui.View<Msg>| -> (),
+) {
+    let bar_st = v.style(ui.Style { bg: .Some(primary()), radius: 2.0 })
+    let t_st = st_section_title(mut v)
+    let s_st = st_muted(mut v)
+    v.row(key, ui.Box.row(10.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+        v.rect("bar", ui.Box { w: .Fixed { pt: 3.0 }, h: .Fixed { pt: if (subtitle.is_empty()) { 18.0 } else { 30.0 } }, style: bar_st })
+        v.col("txt", ui.Box.col(1.0).with_w(.Hug).with_h(.Hug)) { mut v =>
+            v.text("t", title, t_st)
+            if (!subtitle.is_empty()) {
+                v.text("s", subtitle, s_st)
+            }
+        }
+        v.space()
+        right(mut v)
+    }
+}
+
+/// Compact uppercase section label with optional right-hand action slot.
+@inline
+pub fn section_label<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    label: str,
+    right: |mut ui.View<Msg>| -> (),
+) {
+    let lb_st = v.style(ui.Style {
+        font: ui.Font.sized(11.0, ui.FACE_BOLD)
+        color: .Some(fg_secondary())
+    })
+    v.row(key, ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+        v.text("lb", label, lb_st)
+        v.space()
+        right(mut v)
+    }
+}
+
+/// Fixed-width right-aligned label + flexible control row.
+@inline
+pub fn form_row<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    label: str,
+    label_width: f32,
+    control: |mut ui.View<Msg>| -> (),
+) {
+    let lb_st = v.style(ui.Style { font: font_label(), color: .Some(fg_secondary()) })
+    v.row(key, ui.Box.row(12.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+        v.row("lbl_box", ui.Box.row(0.0).with_w(.Fixed { pt: label_width }).with_h(.Hug).with_align(.Center).with_justify(.End)) { mut v =>
+            v.text("lb", label, lb_st)
+        }
+        v.row("ctl_box", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+            control(mut v)
+        }
+    }
+}
+
+/// Settings row with title + muted description on left and control on right.
+@inline
+pub fn form_row_desc<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    title: str,
+    description: str,
+    right: |mut ui.View<Msg>| -> (),
+) {
+    let t_st = st_body(mut v)
+    let d_st = st_muted(mut v)
+    v.row(key, ui.Box.row(14.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+        v.col("meta", ui.Box.col(2.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+            v.text("t", title, t_st)
+            if (!description.is_empty()) {
+                v.text("d", description, d_st)
+            }
+        }
+        right(mut v)
+    }
+}
+
+// --- Badges, pills & banners ---
+
+/// Filled or bordered badge chip with descender-safe vertical padding.
+pub fn badge<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    label: str,
+    bg_col: ui.Color,
+    fg_col: ui.Color,
+    border_col: Option<ui.Color>,
+    capsule: bool,
+) {
+    let bw = if (border_col is .Some(_)) { 1.0 } else { 0.0 }
+    let st = v.style(ui.Style {
+        bg: .Some(bg_col)
+        border_w: bw
+        border: border_col
+        radius: if (capsule) { RADIUS_PILL } else { 5.0 }
+        corners: if (capsule) { .Capsule } else { .Rounded }
+        pad: ui.Insets.xy(if (capsule) { 9.0 } else { 7.0 }, if (capsule) { 3.5 } else { 2.5 })
+    })
+    let txt_st = v.style(ui.Style { font: font_badge(), color: .Some(fg_col) })
+    v.row(key, ui.Box { w: .Hug, h: .Hug, min_h: 20.0, align: .Center, justify: .Center, style: st }) { mut v =>
+        v.text("t", label, txt_st)
+    }
+}
+
+/// Status pill with leading colored indicator dot (e.g. "● OBS: Live (31.0.2)").
+pub fn status_pill<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    dot_col: ui.Color,
+    label: str,
+    bg_col: ui.Color,
+    fg_col: ui.Color,
+    border_col: Option<ui.Color>,
+) {
+    let bw = if (border_col is .Some(_)) { 1.0 } else { 0.0 }
+    let st = v.style(ui.Style {
+        bg: .Some(bg_col)
+        border_w: bw
+        border: border_col
+        corners: .Capsule
+        pad: ui.Insets.xy(10.0, 4.0)
+    })
+    let dot_st = v.style(ui.Style { bg: .Some(dot_col), corners: .Circle })
+    let txt_st = v.style(ui.Style { font: font_label(), color: .Some(fg_col) })
+    v.row(key, ui.Box.row(6.0).with_w(.Hug).with_h(.Hug).with_align(.Center).with_style(st)) { mut v =>
+        v.rect("dot", ui.Box { w: .Fixed { pt: 7.5 }, h: .Fixed { pt: 7.5 }, style: dot_st })
+        v.text("t", label, txt_st)
+    }
+}
+
+/// Warning/info callout banner with optional right-aligned action button.
+pub fn banner<Msg: std.Clone>(
+    mut v: ui.View<Msg>,
+    key: str,
+    text: str,
+    is_warn: bool,
+    action_label: str,
+    move on_action: Msg,
+) {
+    let accent = if (is_warn) { warning() } else { primary() }
+    let bg_col = if (is_warn) { warning_bg() } else { info_bg() }
+    let bd_col = if (is_warn) { warning_border() } else { info_border() }
+    let box_st = v.style(ui.Style {
+        bg: .Some(bg_col)
+        border_w: 1.0
+        border: .Some(bd_col)
+        radius: RADIUS_MD
+        pad: ui.Insets.xy(12.0, 7.0)
+    })
+    let txt_st = v.style(ui.Style {
+        font: ui.Font.sized(12.0, ui.FACE_REGULAR)
+        color: .Some(if (is_warn) { fg() } else { fg_secondary() })
+    })
+    v.row(key, ui.Box.row(10.0).with_w(.Fill).with_h(.Hug).with_align(.Center).with_style(box_st)) { mut v =>
+        draw_icon(mut v, "ic", if (is_warn) { .Warn } else { .Info }, 15.0, accent)
+        v.text("tx", text, txt_st)
+        v.space()
+        if (!action_label.is_empty()) {
+            btn(mut v, "act", action_label, .Secondary, .None, false, on_action.clone())
+        }
+    }
+}
+
+// --- Buttons & navigation tabs ---
+
+/// Obsidian Slate button supporting Primary, Secondary, Ghost, Danger, Icon, NavTab, SubTab.
+pub fn btn<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    label: str,
+    kind: BtnKind,
+    icon: Option<IconKind>,
+    active: bool,
+    move msg: Msg,
+) {
+    if (kind is .NavTab) {
+        let fg_col = if (active) { primary() } else { fg() }
+        let ic_col = if (active) { primary() } else { fg_secondary() }
+        let tab_st = v.style(ui.Style {
+            bg: .Some(if (active) { primary().with_alpha(0.10) } else { ui.Color.clear() })
+            hover_bg: .Some(if (active) { primary().with_alpha(0.16) } else { btn_hover().with_alpha(0.55) })
+            pressed_bg: .Some(inset())
+            radius: 4.0
+            pad: ui.Insets.xy(10.0, 6.0)
+        })
+        let txt_st = v.style(ui.Style {
+            font: ui.Font.sized(12.5, if (active) { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM })
+            color: .Some(fg_col)
+        })
+        let bar_st = v.style(ui.Style {
+            bg: .Some(if (active) { primary() } else { ui.Color.clear() })
+            radius: 1.0
+        })
+        v.col(key, ui.Box.col(0.0).with_w(.Hug).with_h(.Hug)) { mut v =>
+            v.on_click(move msg)
+            v.row("inner", ui.Box.row(6.0).with_w(.Hug).with_h(.Hug).with_align(.Center).with_style(tab_st)) { mut v =>
+                if (icon is .Some(ik)) {
+                    draw_icon(mut v, "ic", ik, 13.5, ic_col)
+                }
+                v.text("lb", label, txt_st)
+            }
+            v.rect("ul", ui.Box { w: .Fill, h: .Fixed { pt: 2.0 }, style: bar_st })
+        }
+        return
+    }
+
+    if (kind is .Icon) {
+        let st = v.style(ui.Style {
+            bg: .Some(if (active) { primary() } else { btn_bg() })
+            hover_bg: .Some(if (active) { primary_hover() } else { btn_hover() })
+            pressed_bg: .Some(if (active) { primary_pressed() } else { btn_pressed() })
+            border_w: 1.0
+            border: .Some(if (active) { primary() } else { border() })
+            radius: RADIUS_SM
+        })
+        let ic_col = if (active) { fg_on_primary() } else { fg_secondary() }
+        v.row(key, ui.Box.row(0.0).with_w(.Fixed { pt: 30.0 }).with_h(.Fixed { pt: 30.0 }).with_align(.Center).with_justify(.Center).with_style(st)) { mut v =>
+            v.on_click(move msg)
+            if (icon is .Some(ik)) {
+                draw_icon(mut v, "ic", ik, 14.0, ic_col)
+            }
+        }
+        return
+    }
+
+    let (bg_col, hbg, pbg, fg_col, bcol, bw, pad_x, pad_y, font): (ui.Color, ui.Color, ui.Color, ui.Color, Option<ui.Color>, f32, f32, f32, ui.Font) = match (kind) {
+        .Primary => (
+            primary(), primary_hover(), primary_pressed(), fg_on_primary(),
+            .Some(primary_hover().with_alpha(0.45)), 1.0, 13.0, 6.5,
+            ui.Font.sized(12.5, ui.FACE_SEMIBOLD)
+        )
+        .Secondary => (
+            btn_bg(), btn_hover(), btn_pressed(), fg(),
+            .Some(border()), 1.0, 11.0, 6.0,
+            ui.Font.sized(12.0, ui.FACE_MEDIUM)
+        )
+        .Ghost => (
+            ui.Color.clear(), btn_hover(), btn_pressed(), fg_secondary(),
+            .None, 0.0, 8.0, 5.0,
+            ui.Font.sized(12.0, ui.FACE_MEDIUM)
+        )
+        .Danger => (
+            if (active) { error() } else { error_bg() },
+            error(), error_pressed(), fg(),
+            .Some(if (active) { error() } else { error_border() }), 1.0, 12.0, 6.0,
+            ui.Font.sized(12.0, ui.FACE_SEMIBOLD)
+        )
+        .SubTab => (
+            if (active) { primary() } else { btn_bg() },
+            if (active) { primary_hover() } else { btn_hover() },
+            if (active) { primary_pressed() } else { btn_pressed() },
+            if (active) { fg_on_primary() } else { fg() },
+            .Some(if (active) { primary() } else { border() }), 1.0, 11.0, 5.5,
+            ui.Font.sized(12.0, if (active) { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM })
+        )
+        _ => (btn_bg(), btn_hover(), btn_pressed(), fg(), .Some(border()), 1.0, 10.0, 5.5, font_body())
+    }
+    let st = v.style(ui.Style {
+        bg: .Some(bg_col)
+        hover_bg: .Some(hbg)
+        pressed_bg: .Some(pbg)
+        border_w: bw
+        border: bcol
+        radius: RADIUS_SM
+        pad: ui.Insets.xy(pad_x, pad_y)
+    })
+    let txt_st = v.style(ui.Style { font, color: .Some(fg_col) })
+    v.row(key, ui.Box.row(6.0).with_w(.Hug).with_h(.Hug).with_align(.Center).with_style(st)) { mut v =>
+        v.on_click(move msg)
+        if (icon is .Some(ik)) {
+            draw_icon(mut v, "ic", ik, 13.5, fg_col)
+        }
+        if (!label.is_empty()) {
+            v.text("lb", label, txt_st)
+        }
+    }
+}
+
+/// Top navigation tab shortcut.
+pub fn nav_tab<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    label: str,
+    icon: Option<IconKind>,
+    active: bool,
+    move msg: Msg,
+) {
+    btn(mut v, key, label, .NavTab, icon, active, move msg)
+}
+
+/// Sub-tab pill (e.g. Page 1, Alerts & Chat, or Settings sub-tabs).
+pub fn sub_tab<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    label: str,
+    active: bool,
+    tone: SubTabTone,
+    move msg: Msg,
+) {
+    if (tone is .Warning) {
+        let st = v.style(ui.Style {
+            bg: .Some(if (active) { warning() } else { warning_bg() })
+            hover_bg: .Some(warning_hover())
+            border_w: 1.0
+            border: .Some(if (active) { warning() } else { warning_border() })
+            radius: RADIUS_SM
+            pad: ui.Insets.xy(11.0, 5.5)
+        })
+        let txt_col = if (active) { fg_on_primary() } else { warning() }
+        let txt_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD), color: .Some(txt_col) })
+        v.row(key, ui.Box.row(6.0).with_w(.Hug).with_h(.Hug).with_align(.Center).with_style(st)) { mut v =>
+            v.on_click(move msg)
+            v.text("lb", label, txt_st)
+        }
+    } else {
+        btn(mut v, key, label, .SubTab, .None, active, move msg)
+    }
+}
+
+// --- Inputs & controls ---
+
+/// Styled Obsidian Slate text input.
+pub fn text_input<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    placeholder: str,
+    value: str,
+    w: ui.Sizing,
+    on_change: |move str| -> Msg,
+) {
+    let wrap_st = st_input(mut v)
+    v.row(key, ui.Box.row(4.0).with_w(w).with_h(.Hug).with_align(.Center).with_style(wrap_st)) { mut v =>
+        v.field("f", placeholder, value, ui.FieldSpec {}, on_change)
+    }
+}
+
+/// Search input with leading magnifying glass icon and optional clear button.
+pub fn search_input<Msg: std.Clone>(
+    mut v: ui.View<Msg>,
+    key: str,
+    placeholder: str,
+    value: str,
+    w: ui.Sizing,
+    on_change: |move str| -> Msg,
+    clear_msg: Option<Msg>,
+) {
+    let wrap_st = st_input(mut v)
+    let show_clear = !value.is_empty() && clear_msg is .Some(_)
+    v.row(key, ui.Box.row(6.0).with_w(w).with_h(.Hug).with_align(.Center).with_style(wrap_st)) { mut v =>
+        draw_icon(mut v, "srch", .Search, 13.5, muted())
+        v.field("f", placeholder, value, ui.FieldSpec {}, on_change)
+        if (show_clear) {
+            if (clear_msg is .Some(cm)) {
+                btn(mut v, "clr", "", .Ghost, .Some(.Close), false, cm.clone())
+            }
+        }
+    }
+}
+
+/// Styled text input with Enter-key submit and optional clear button.
+pub fn text_input_submit<Msg: std.Clone>(
+    mut v: ui.View<Msg>,
+    key: str,
+    placeholder: str,
+    value: str,
+    w: ui.Sizing,
+    on_change: |move str| -> Msg,
+    move on_submit: Msg,
+    clear_msg: Option<Msg>,
+) {
+    let wrap_st = st_input(mut v)
+    let show_clear = !value.is_empty() && clear_msg is .Some(_)
+    v.row(key, ui.Box.row(4.0).with_w(w).with_h(.Hug).with_align(.Center).with_style(wrap_st)) { mut v =>
+        v.key(.Enter, ui.Mods {}, on_submit.clone())
+        v.field("f", placeholder, value, ui.FieldSpec {}, on_change)
+        if (show_clear) {
+            if (clear_msg is .Some(cm)) {
+                btn(mut v, "clr", "", .Ghost, .Some(.Close), false, cm.clone())
+            }
+        }
+    }
+}
+
+/// Styled multi-line text area well with explicit height.
+pub fn multiline_input<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    placeholder: str,
+    value: str,
+    w: ui.Sizing,
+    height_pt: f32,
+    on_change: |move str| -> Msg,
+) {
+    let wrap_st = st_input(mut v)
+    let spec = ui.FieldSpec {
+        w: .Fill
+        h: .Fixed { pt: height_pt }
+    }
+    v.row(key, ui.Box.row(4.0).with_w(w).with_h(.Fixed { pt: height_pt + 11.0 }).with_align(.Start).with_style(wrap_st)) { mut v =>
+        v.field("f", placeholder, value, spec, on_change)
+    }
+}
+
+/// Numeric input with `-` / `+` stepper affordances.
+pub fn number_input<Msg: std.Clone>(
+    mut v: ui.View<Msg>,
+    key: str,
+    placeholder: str,
+    value: str,
+    width_pt: f32,
+    on_change: |move str| -> Msg,
+    move on_dec: Msg,
+    move on_inc: Msg,
+) {
+    let wrap_st = st_input(mut v)
+    let step_st = v.style(ui.Style {
+        bg: .Some(btn_bg())
+        hover_bg: .Some(btn_hover())
+        pressed_bg: .Some(btn_pressed())
+        border_w: 1.0
+        border: .Some(border())
+        radius: RADIUS_SM
+        pad: ui.Insets.xy(10.0, 6.0)
+    })
+    let lbl_st = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_BOLD), color: .Some(fg()) })
+    v.row(key, ui.Box.row(4.0).with_w(.Fixed { pt: width_pt }).with_h(.Hug).with_align(.Center)) { mut v =>
+        v.row("dec", ui.Box.row(0.0).with_w(.Hug).with_h(.Hug).with_align(.Center).with_justify(.Center).with_style(step_st)) { mut v =>
+            v.on_click(on_dec.clone())
+            v.text("m", "-", lbl_st)
+        }
+        v.row("box", ui.Box.row(0.0).with_w(.Fill).with_h(.Hug).with_align(.Center).with_style(wrap_st)) { mut v =>
+            v.field("f", placeholder, value, ui.FieldSpec {}, on_change)
+        }
+        v.row("inc", ui.Box.row(0.0).with_w(.Hug).with_h(.Hug).with_align(.Center).with_justify(.Center).with_style(step_st)) { mut v =>
+            v.on_click(on_inc.clone())
+            v.text("p", "+", lbl_st)
+        }
+    }
+}
+
+/// Masked password/token input with Eye/EyeOff reveal toggle and optional clear button.
+pub fn password_input<Msg: std.Clone>(
+    mut v: ui.View<Msg>,
+    key: str,
+    placeholder: str,
+    value: str,
+    revealed: bool,
+    w: ui.Sizing,
+    on_change: |move str| -> Msg,
+    move on_toggle_reveal: Msg,
+    clear_msg: Option<Msg>,
+) {
+    let wrap_st = st_input(mut v)
+    let mask_st = v.style(ui.Style {
+        font: font_body()
+        color: .Some(fg_secondary())
+    })
+    v.row(key, ui.Box.row(6.0).with_w(w).with_h(.Hug).with_align(.Center).with_style(wrap_st)) { mut v =>
+        if (!value.is_empty() && !revealed) {
+            v.text("msk", "••••••••••••••••", mask_st)
+            v.space()
+            btn(mut v, "eye", "", .Ghost, .Some(.Eye), false, on_toggle_reveal.clone())
+        } else {
+            v.field("f", placeholder, value, ui.FieldSpec {}, on_change)
+            btn(mut v, "eye", "", .Ghost, .Some(if (revealed) { .EyeOff } else { .Eye }), false, on_toggle_reveal.clone())
+        }
+        if (!value.is_empty()) {
+            if (clear_msg is .Some(cm)) {
+                btn(mut v, "clr", "", .Ghost, .Some(.Close), false, cm.clone())
+            }
+        }
+    }
+}
+
+/// Electric Sky Blue pill toggle switch.
+pub fn toggle<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    label: str,
+    checked: bool,
+    move msg: Msg,
+) {
+    let row_st = v.style(ui.Style {
+        bg: .Some(ui.Color.clear())
+        hover_bg: .Some(fg().with_alpha(0.05))
+        radius: RADIUS_SM
+        pad: ui.Insets.xy(4.0, 3.0)
+    })
+    let track_st = v.style(ui.Style {
+        bg: .Some(if (checked) { primary() } else { border_strong() })
+        corners: .Capsule
+        pad: ui.Insets.all(2.5)
+    })
+    let thumb_st = v.style(ui.Style {
+        bg: .Some(if (checked) { fg_on_primary() } else { fg() })
+        corners: .Circle
+    })
+    let lb_st = st_secondary(mut v)
+    v.row(key, ui.Box.row(9.0).with_w(.Hug).with_h(.Hug).with_align(.Center).with_style(row_st)) { mut v =>
+        v.on_click(move msg)
+        let pad_left: f32 = if (checked) { 16.0 } else { 0.0 }
+        v.row("trk", ui.Box.row(0.0).with_w(.Fixed { pt: 36.0 }).with_h(.Fixed { pt: 20.0 }).with_align(.Center).with_style(track_st)) { mut v =>
+            if (pad_left > 0.0) {
+                v.spacer("sl", .Fixed { pt: pad_left }, .Fixed { pt: 1.0 })
+            }
+            v.rect("th", ui.Box { w: .Fixed { pt: 15.0 }, h: .Fixed { pt: 15.0 }, style: thumb_st })
+        }
+        if (!label.is_empty()) {
+            v.text("lb", label, lb_st)
+        }
+    }
+}
+
+/// Checkbox with Electric Sky Blue fill and crisp vector checkmark.
+pub fn checkbox<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    label: str,
+    checked: bool,
+    move msg: Msg,
+) {
+    let row_st = v.style(ui.Style {
+        bg: .Some(ui.Color.clear())
+        hover_bg: .Some(fg().with_alpha(0.05))
+        radius: 5.0
+        pad: ui.Insets.xy(3.0, 3.0)
+    })
+    let box_st = v.style(ui.Style {
+        bg: .Some(if (checked) { primary() } else { input_bg() })
+        border_w: 1.5
+        border: .Some(if (checked) { primary() } else { border_strong() })
+        radius: 4.0
+    })
+    let lb_st = v.style(ui.Style { font: font_body(), color: .Some(fg_secondary()) })
+    v.row(key, ui.Box.row(8.0).with_w(.Hug).with_h(.Hug).with_align(.Center).with_style(row_st)) { mut v =>
+        v.on_click(move msg)
+        v.row("bx", ui.Box.row(0.0).with_w(.Fixed { pt: 16.0 }).with_h(.Fixed { pt: 16.0 }).with_align(.Center).with_justify(.Center).with_style(box_st)) { mut v =>
+            if (checked) {
+                draw_icon(mut v, "ck", .Check, 11.0, fg_on_primary())
+            }
+        }
+        if (!label.is_empty()) {
+            v.text("lb", label, lb_st)
+        }
+    }
+}
+
+fn radio_group_items<Msg>(
+    mut v: ui.View<Msg>,
+    options: [str],
+    selected_idx: u64,
+    on_pick: |u64| -> Msg,
+) {
+    for i in 0..options.len() {
+        let sel = i == selected_idx
+        let row_st = v.style(ui.Style {
+            bg: .Some(ui.Color.clear())
+            hover_bg: .Some(fg().with_alpha(0.04))
+            radius: 5.0
+            pad: ui.Insets.xy(4.0, 3.0)
+        })
+        let outer_st = v.style(ui.Style {
+            bg: .Some(input_bg())
+            border_w: 1.5
+            border: .Some(if (sel) { primary() } else { border_strong() })
+            corners: .Circle
+        })
+        let inner_st = v.style(ui.Style { bg: .Some(primary()), corners: .Circle })
+        let lb_st = v.style(ui.Style {
+            font: font_body()
+            color: .Some(if (sel) { fg() } else { fg_secondary() })
+        })
+        v.row("opt_${i}", ui.Box.row(8.0).with_w(.Hug).with_h(.Hug).with_align(.Center).with_style(row_st)) { mut v =>
+            v.on_click(on_pick(i))
+            v.row("ring", ui.Box.row(0.0).with_w(.Fixed { pt: 16.0 }).with_h(.Fixed { pt: 16.0 }).with_align(.Center).with_justify(.Center).with_style(outer_st)) { mut v =>
+                if (sel) {
+                    v.rect("dot", ui.Box { w: .Fixed { pt: 8.0 }, h: .Fixed { pt: 8.0 }, style: inner_st })
+                }
+            }
+            v.text("lb", options[i], lb_st)
+        }
+    }
+}
+
+/// Horizontal or vertical radio button group.
+pub fn radio_group<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    options: [str],
+    selected_idx: u64,
+    horizontal: bool,
+    on_pick: |u64| -> Msg,
+) {
+    if (horizontal) {
+        v.row(key, ui.Box.row(14.0).with_w(.Hug).with_h(.Hug).with_align(.Center)) { mut v =>
+            radio_group_items(mut v, options, selected_idx, on_pick)
+        }
+    } else {
+        v.col(key, ui.Box.col(6.0).with_w(.Hug).with_h(.Hug)) { mut v =>
+            radio_group_items(mut v, options, selected_idx, on_pick)
+        }
+    }
+}
+
+/// Rounded progress bar (`.Fill` width) with customizable accent fill color.
+pub fn progress_bar<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    value: f32,
+    fill_col: ui.Color = ui.Color.from_rgb(0x38BDF8u32, 1.0),
+    height_pt: f32 = 4.5,
+) {
+    let clamped = ui.clamp01(value)
+    let track_st = v.style(ui.Style {
+        bg: .Some(border())
+        corners: .Capsule
+        clip_children: true
+    })
+    let fill_st = v.style(ui.Style {
+        bg: .Some(fill_col)
+        corners: .Capsule
+    })
+    if (clamped <= 0.005) {
+        v.rect(key, ui.Box { w: .Fill, h: .Fixed { pt: height_pt }, style: track_st })
+    } else if (clamped >= 0.995) {
+        v.row(key, ui.Box.row(0.0).with_w(.Fill).with_h(.Fixed { pt: height_pt }).with_style(track_st)) { mut v =>
+            v.rect("fill", ui.Box { w: .Fill, h: .Fill, style: fill_st })
+        }
+    } else {
+        let cols: [ui.GridTrack; 2] = [
+            ui.GridTrack.Fr { n: clamped }
+            ui.GridTrack.Fr { n: 1.0 - clamped }
+        ]
+        v.grid(key, ui.Box { w: .Fill, h: .Fixed { pt: height_pt }, style: track_st }, cols) { mut v =>
+            v.rect("fill", ui.Box { w: .Fill, h: .Fill, style: fill_st })
+        }
+    }
+}
+
+priv fn slider_track_inner<Msg: std.Clone>(
+    mut v: ui.View<Msg>,
+    value: f32,
+    min_v: f32,
+    max_v: f32,
+    step: f32,
+    width_pt: f32,
+    on_change: |f32| -> Msg,
+) {
+    let span = max_v - min_v
+    let ratio = if (span > 0.0) { ui.clamp01((value - min_v) / span) } else { 0.0 }
+    let thumb_sz: f32 = 13.0
+    let track_h: f32 = 4.0
+    let travel = std.num.max<f32>(width_pt - thumb_sz, 0.0)
+    let thumb_x = travel * ratio
+    let fill_w = if (ratio > 0.0) { thumb_x + thumb_sz * 0.5 } else { 0.0 }
+    let inc_step = if (step > 0.0) { step } else { span * 0.02 }
+    let inc_val = std.num.min<f32>(value + inc_step, max_v)
+    let dec_val = std.num.max<f32>(value - inc_step, min_v)
+
+    v.stack("ctrl", ui.Box { w: .Fixed { pt: width_pt }, h: .Fixed { pt: 22.0 } }) { mut v =>
+        let clear_st = v.style(ui.Style { bg: .Some(ui.Color.clear()), pad: ui.Insets.zero() })
+        v.rect("hit", ui.Box { w: .Fill, h: .Fill, style: clear_st })
+        v.on_drag(|ev: ui.DragEvent| -> Option<Msg> {
+            if (ev.kind is .Cancel) { return .None }
+            let usable = ev.rect.w - thumb_sz
+            let r = if (usable > 0.0) { (ev.x - ev.rect.x - thumb_sz * 0.5) / usable } else { 0.0 }
+            let clamped_r = ui.clamp01(r)
+            let raw = min_v + clamped_r * span
+            let next = if (step > 0.0) {
+                let k = std.f64.round(((raw - min_v) / step).to_f64()).to_f32()
+                std.num.clamp<f32>(min_v + k * step, min_v, max_v)
+            } else {
+                std.num.clamp<f32>(raw, min_v, max_v)
+            }
+            if (next == value) { .None } else { .Some(on_change(next)) }
+        })
+        v.on_key(.Left, ui.Mods {}, on_change(dec_val))
+        v.on_key(.Right, ui.Mods {}, on_change(inc_val))
+        v.row("tr_r", ui.Box.row(0.0).with_w(.Fill).with_h(.Fill).with_align(.Center)) { mut v =>
+            v.decorative()
+            let trk_st = v.style(ui.Style { bg: .Some(border_strong()), corners: .Capsule, clip_children: true })
+            let fl_st = v.style(ui.Style { bg: .Some(primary()), corners: .Capsule })
+            v.row("trk", ui.Box.row(0.0).with_w(.Fill).with_h(.Fixed { pt: track_h }).with_style(trk_st)) { mut v =>
+                if (fill_w > 0.0) {
+                    v.rect("fl", ui.Box { w: .Fixed { pt: fill_w }, h: .Fill, style: fl_st })
+                }
+            }
+        }
+        let th_pad = v.style(ui.Style {
+            pad: ui.Insets { left: thumb_x, top: 0.0, right: std.num.max<f32>(travel - thumb_x, 0.0), bottom: 0.0 }
+        })
+        v.row("th_r", ui.Box.row(0.0).with_w(.Fill).with_h(.Fill).with_align(.Center).with_style(th_pad)) { mut v =>
+            v.decorative()
+            let th_st = v.style(ui.Style {
+                bg: .Some(fg())
+                border_w: 1.5
+                border: .Some(primary())
+                corners: .Circle
+                shadow_blur: 3.0
+                shadow_dy: 1.0
+                shadow_alpha: 0.35
+            })
+            v.rect("th", ui.Box { w: .Fixed { pt: thumb_sz }, h: .Fixed { pt: thumb_sz }, style: th_st })
+        }
+    }
+}
+
+/// Interactive horizontal range slider with click-to-seek, drag, and keyboard stepping.
+pub fn slider<Msg: std.Clone>(
+    mut v: ui.View<Msg>,
+    key: str,
+    label: str,
+    value: f32,
+    min_v: f32,
+    max_v: f32,
+    step: f32,
+    width_pt: f32,
+    on_change: |f32| -> Msg,
+) {
+    if (label.is_empty()) {
+        v.row(key, ui.Box.row(0.0).with_w(.Hug).with_h(.Hug).with_align(.Center)) { mut v =>
+            slider_track_inner(mut v, value, min_v, max_v, step, width_pt, on_change)
+        }
+    } else {
+        let lb_st = st_label(mut v)
+        v.row(key, ui.Box.row(8.0).with_w(.Hug).with_h(.Hug).with_align(.Center)) { mut v =>
+            v.text("lb", label, lb_st)
+            slider_track_inner(mut v, value, min_v, max_v, step, width_pt, on_change)
+        }
+    }
+}
+
+/// Color swatch picker with preview box, hex input, Clear button, and clickable preset swatches.
+pub fn color_swatch_picker<Msg: std.Clone>(
+    mut v: ui.View<Msg>,
+    key: str,
+    value_hex: str,
+    swatches: [str],
+    on_change: |move str| -> Msg,
+    on_pick_swatch: |str| -> Msg,
+    clear_msg: Option<Msg>,
+) {
+    let preview_col = if (value_hex.trim().is_empty()) {
+        surface()
+    } else {
+        parse_hex_color(value_hex, surface())
+    }
+    let has_valid = !value_hex.trim().is_empty()
+    let prev_st = v.style(ui.Style {
+        bg: .Some(preview_col)
+        border_w: 1.5
+        border: .Some(if (has_valid) { fg() } else { border_strong() })
+        radius: RADIUS_SM
+    })
+    let wrap_st = st_input(mut v)
+    v.col(key, ui.Box.col(6.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+        v.row("top", ui.Box.row(6.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+            v.rect("prev", ui.Box { w: .Fixed { pt: 28.0 }, h: .Fixed { pt: 28.0 }, style: prev_st })
+            v.row("inp", ui.Box.row(4.0).with_w(.Fill).with_h(.Hug).with_align(.Center).with_style(wrap_st)) { mut v =>
+                v.field("f", "#38BDF8", value_hex, ui.FieldSpec {}, on_change)
+            }
+            if (clear_msg is .Some(cm)) {
+                btn(mut v, "clr", "Clear", .Secondary, .None, false, cm.clone())
+            }
+        }
+        if (swatches.len() > 0u64) {
+            v.row("sw", ui.Box.row(5.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                let norm_cur = value_hex.trim()
+                for i in 0..swatches.len() {
+                    let hx = swatches[i]
+                    let is_sel = !norm_cur.is_empty() && std.text.ascii_lower_str(norm_cur) == std.text.ascii_lower_str(hx.trim())
+                    let sw_col = parse_hex_color(hx, card_elevated())
+                    let sw_st = v.style(ui.Style {
+                        bg: .Some(sw_col)
+                        border_w: if (is_sel) { 2.0 } else { 1.0 }
+                        border: .Some(if (is_sel) { fg() } else { border_strong() })
+                        hover_bg: .Some(sw_col)
+                        radius: 4.0
+                    })
+                    v.row("s_${i}", ui.Box.row(0.0).with_w(.Fixed { pt: 20.0 }).with_h(.Fixed { pt: 20.0 }).with_style(sw_st)) { mut v =>
+                        v.on_click(on_pick_swatch(hx))
+                    }
+                }
+            }
+        }
+    }
+}
+
+// --- Dropdown & searchable select ---
+
+/// Full-window transparent click-outside backdrop helper for root stacks when any dropdown is open.
+/// Mount BEFORE main content in the root `v.stack`: both use `overlay: true`, so `dropdown_backdrop`
+/// sits ABOVE non-overlay content and BELOW any `overlay: true` `dropdown` menu declared inside content.
+pub fn dropdown_backdrop<Msg>(mut v: ui.View<Msg>, key: str, open: bool, move on_close: Msg) {
+    if (!open) { return }
+    let back_st = v.style(ui.Style {
+        overlay: true
+        blocks_input: true
+        bg: .Some(ui.Color.clear())
+    })
+    v.rect(key, ui.Box { w: .Fill, h: .Fill, style: back_st })
+    v.on_click(move on_close)
+}
+
+/// Scrollable dropdown select with Escape dismissal and `v.scroll` (no hard item cap).
+/// Pair with `dropdown_backdrop` in the root `v.stack`.
+pub fn dropdown<Msg: std.Clone>(
+    mut v: ui.View<Msg>,
+    key: str,
+    options: [str],
+    selected_idx: u64,
+    open: bool,
+    width_pt: f32,
+    move on_toggle: Msg,
+    on_pick: |u64| -> Msg,
+) {
+    let cur_label = if (selected_idx < options.len()) {
+        options[selected_idx]
+    } else if (options.len() > 0u64) {
+        options[0u64]
+    } else {
+        "(none)"
+    }
+    let trig_st = v.style(ui.Style {
+        bg: .Some(input_bg())
+        hover_bg: .Some(btn_hover())
+        border_w: 1.0
+        border: .Some(if (open) { primary() } else { border() })
+        radius: RADIUS_SM
+        pad: ui.Insets.xy(10.0, 5.5)
+    })
+    let txt_st = st_body(mut v)
+    v.col(key, ui.Box.col(3.0).with_w(.Fixed { pt: width_pt }).with_h(.Hug)) { mut v =>
+        if (open) {
+            v.key(.Escape, ui.Mods {}, on_toggle.clone())
+        }
+        v.row("trig", ui.Box.row(6.0).with_w(.Fill).with_h(.Hug).with_align(.Center).with_style(trig_st)) { mut v =>
+            v.on_click(on_toggle.clone())
+            v.text("lbl", cur_label, txt_st)
+            v.space()
+            draw_icon(mut v, "chv", if (open) { .ChevronUp } else { .ChevronDown }, 12.0, muted())
+        }
+        if (open && options.len() > 0u64) {
+            let menu_st = v.style(ui.Style {
+                bg: .Some(card_elevated())
+                border_w: 1.0
+                border: .Some(border_strong())
+                radius: 7.0
+                pad: ui.Insets.all(4.0)
+                shadow_blur: 16.0
+                shadow_dy: 6.0
+                shadow_alpha: 0.44
+                overlay: true
+                blocks_input: true
+            })
+            let est_h = options.len().to_f32() * 28.0 + 4.0
+            let menu_h = std.num.min<f32>(est_h, 280.0)
+            v.col("menu", ui.Box.col(2.0).with_w(.Fill).with_h(.Hug).with_style(menu_st)) { mut v =>
+                v.scroll("sc", ui.Box.col(2.0).with_w(.Fill).with_h(.Fixed { pt: menu_h })) { mut v =>
+                    for i in 0..options.len() {
+                        let is_sel = i == selected_idx
+                        let item_st = v.style(ui.Style {
+                            bg: .Some(if (is_sel) { primary_tint() } else { ui.Color.clear() })
+                            hover_bg: .Some(if (is_sel) { primary_tint() } else { btn_hover() })
+                            radius: 5.0
+                            pad: ui.Insets.xy(8.0, 5.0)
+                        })
+                        let it_txt = v.style(ui.Style {
+                            font: ui.Font.sized(12.0, if (is_sel) { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR })
+                            color: .Some(if (is_sel) { primary() } else { fg() })
+                        })
+                        v.row("opt_${i}", ui.Box.row(6.0).with_w(.Fill).with_h(.Hug).with_align(.Center).with_style(item_st)) { mut v =>
+                            v.on_click(on_pick(i))
+                            v.text("it", options[i], it_txt)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Filterable dynamic dropdown select for plugin/OBS/scene options.
+/// Passes the original unfiltered index to `on_pick(orig_idx)`.
+pub fn searchable_select<Msg: std.Clone>(
+    mut v: ui.View<Msg>,
+    key: str,
+    options: [str],
+    selected_idx: u64,
+    query: str,
+    open: bool,
+    width_pt: f32,
+    move on_toggle: Msg,
+    on_query: |move str| -> Msg,
+    on_pick: |u64| -> Msg,
+) {
+    let cur_label = if (selected_idx < options.len()) {
+        options[selected_idx]
+    } else {
+        "Select..."
+    }
+    let trig_st = v.style(ui.Style {
+        bg: .Some(input_bg())
+        hover_bg: .Some(btn_hover())
+        border_w: 1.0
+        border: .Some(if (open) { primary() } else { border() })
+        radius: RADIUS_SM
+        pad: ui.Insets.xy(10.0, 5.5)
+    })
+    let txt_st = st_body(mut v)
+    let empty_st = st_muted(mut v)
+    v.col(key, ui.Box.col(3.0).with_w(.Fixed { pt: width_pt }).with_h(.Hug)) { mut v =>
+        if (open) {
+            v.key(.Escape, ui.Mods {}, on_toggle.clone())
+        }
+        v.row("trig", ui.Box.row(6.0).with_w(.Fill).with_h(.Hug).with_align(.Center).with_style(trig_st)) { mut v =>
+            v.on_click(on_toggle.clone())
+            v.text("lbl", cur_label, txt_st)
+            v.space()
+            draw_icon(mut v, "srch", .Search, 12.0, muted())
+            draw_icon(mut v, "chv", if (open) { .ChevronUp } else { .ChevronDown }, 12.0, muted())
+        }
+        if (open) {
+            let q_low = std.text.ascii_lower_str(query.trim())
+            let matched: Vec<u64> = []
+            for i in 0..options.len() {
+                if (q_low.is_empty() || std.text.ascii_lower_str(options[i]).contains(q_low)) {
+                    matched.push(i)
+                }
+            }
+            let menu_st = v.style(ui.Style {
+                bg: .Some(card_elevated())
+                border_w: 1.0
+                border: .Some(border_strong())
+                radius: 7.0
+                pad: ui.Insets.all(6.0)
+                shadow_blur: 16.0
+                shadow_dy: 6.0
+                shadow_alpha: 0.44
+                overlay: true
+                blocks_input: true
+            })
+            let list_h = std.num.min<f32>(std.num.max<f32>(matched.len().to_f32() * 28.0 + 4.0, 32.0), 220.0)
+            v.col("menu", ui.Box.col(6.0).with_w(.Fill).with_h(.Hug).with_style(menu_st)) { mut v =>
+                let srch_st = v.style(ui.Style {
+                    bg: .Some(inset())
+                    border_w: 1.0
+                    border: .Some(border())
+                    radius: 5.0
+                    pad: ui.Insets.xy(8.0, 4.0)
+                    color: .Some(fg())
+                })
+                v.row("qbox", ui.Box.row(6.0).with_w(.Fill).with_h(.Hug).with_align(.Center).with_style(srch_st)) { mut v =>
+                    draw_icon(mut v, "qi", .Search, 12.0, muted())
+                    v.field("qf", "Filter options...", query, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 24.0 } }, on_query)
+                }
+                if (matched.is_empty()) {
+                    v.text("none", "No matching options", empty_st)
+                } else {
+                    v.scroll("sc", ui.Box.col(2.0).with_w(.Fill).with_h(.Fixed { pt: list_h })) { mut v =>
+                        for mi in 0..matched.len() {
+                            let orig_idx = matched[mi]
+                            let is_sel = orig_idx == selected_idx
+                            let item_st = v.style(ui.Style {
+                                bg: .Some(if (is_sel) { primary_tint() } else { ui.Color.clear() })
+                                hover_bg: .Some(if (is_sel) { primary_tint() } else { btn_hover() })
+                                radius: 5.0
+                                pad: ui.Insets.xy(8.0, 5.0)
+                            })
+                            let it_txt = v.style(ui.Style {
+                                font: ui.Font.sized(12.0, if (is_sel) { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR })
+                                color: .Some(if (is_sel) { primary() } else { fg() })
+                            })
+                            v.row("opt_${orig_idx}", ui.Box.row(6.0).with_w(.Fill).with_h(.Hug).with_align(.Center).with_style(item_st)) { mut v =>
+                                v.on_click(on_pick(orig_idx))
+                                v.text("it", options[orig_idx], it_txt)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// --- Hardware Deck Key Tile Widget ---
+
+/// Descriptor for one hardware-style rounded Obsidian deck key tile.
+pub struct DeckKeyProps {
+    pub title: str = ""
+    pub subtitle: str = ""
+    pub caption: str = ""
+    pub badge_text: str = ""
+    pub accent_hex: str = ""
+    pub bg_hex: str = ""
+    pub icon: Option<IconKind> = .None
+    pub image_id: ui.ImageId = ui.ImageId.none()
+    pub full_bleed_art: bool = false
+    pub assigned: bool = false
+    pub active: bool = false
+    pub selected: bool = false
+    pub pressed: bool = false
+    pub state_dot_color: Option<ui.Color> = .None
+    pub size_pt: f32 = 112.0
+}
+
+/// Hardware-style rounded Obsidian Slate deck key tile.
+/// - Standard mode: colored top accent bar, optional glow/tint when assigned/active,
+///   centered icon or artwork, wrapped title, colored subtitle, coord/hotkey caption,
+///   optional badge pill and state indicator dot, Electric Sky Blue selection/press ring.
+/// - Borderless `full_bleed_art` mode: renders edge-to-edge art with ZERO outer color glow,
+///   ZERO shadow, ZERO double border (only a crisp Sky Blue ring when selected/pressed).
+pub fn deck_key_tile<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    props: DeckKeyProps,
+    move on_tap: Msg,
+) {
+    let sz = props.size_pt
+    let has_img = !props.image_id.is_none()
+    let has_text = !props.title.trim().is_empty() || !props.subtitle.trim().is_empty()
+    let is_full_art = has_img && !has_text
+    let is_borderless_art = props.full_bleed_art && is_full_art
+
+    let accent_rgb = if (props.accent_hex.trim().is_empty()) {
+        if (props.assigned) { Rgb { r: 56u8, g: 189u8, b: 248u8 } }
+        else { Rgb { r: 71u8, g: 85u8, b: 105u8 } }
+    } else {
+        parse_hex_rgb(props.accent_hex, Rgb { r: 56u8, g: 189u8, b: 248u8 })
+    }
+    let accent_col = accent_rgb.to_color()
+
+    let base_bg_rgb = if (props.assigned && !props.bg_hex.trim().is_empty()) {
+        parse_hex_rgb(props.bg_hex, Rgb { r: 20u8, g: 20u8, b: 22u8 })
+    } else if (props.selected || props.pressed) {
+        Rgb { r: 30u8, g: 41u8, b: 59u8 }
+    } else {
+        Rgb { r: 20u8, g: 20u8, b: 22u8 }
+    }
+
+    let eff_bg_rgb = if (!is_borderless_art && props.active && props.bg_hex.trim().is_empty()) {
+        blend_rgb(base_bg_rgb, accent_rgb, 0.16)
+    } else {
+        base_bg_rgb
+    }
+
+    let has_ring = props.selected || props.pressed
+    // Strict borderless full_bleed_art rule: ZERO outer color glow, ZERO shadow, ZERO double border!
+    let (stroke_w, stroke_col, shadow_b, shadow_a): (f32, Option<ui.Color>, f32, f32) = if (is_borderless_art) {
+        if (has_ring) {
+            (2.5, .Some(primary()), 0.0, 0.0)
+        } else {
+            (0.0, .None, 0.0, 0.0)
+        }
+    } else if (has_ring) {
+        (2.5, .Some(primary()), 10.0, 0.30)
+    } else if (props.active) {
+        (2.0, .Some(blend_rgb(accent_rgb, Rgb { r: 255u8, g: 255u8, b: 255u8 }, 0.22).to_color()), 12.0, 0.36)
+    } else if (props.assigned) {
+        let amb_a: f32 = if (is_chromatic(accent_rgb)) { 0.22 } else { 0.0 }
+        let amb_b: f32 = if (is_chromatic(accent_rgb)) { 7.0 } else { 0.0 }
+        (1.5, .Some(accent_col), amb_b, amb_a)
+    } else {
+        (1.5, .Some(border_strong()), 0.0, 0.0)
+    }
+
+    let tile_st = v.style(ui.Style {
+        bg: .Some(if (is_borderless_art) { ui.Color.clear() } else { eff_bg_rgb.to_color() })
+        hover_bg: .Some(if (is_borderless_art) { ui.Color.clear() } else { blend_rgb(eff_bg_rgb, Rgb { r: 255u8, g: 255u8, b: 255u8 }, 0.06).to_color() })
+        pressed_bg: .Some(if (is_borderless_art) { ui.Color.clear() } else { card_elevated() })
+        border_w: stroke_w
+        border: stroke_col
+        radius: RADIUS_TILE
+        clip_children: true
+        shadow_blur: shadow_b
+        shadow_dy: 0.0
+        shadow_alpha: shadow_a
+    })
+
+    v.stack(key, ui.Box { w: .Fixed { pt: sz }, h: .Fixed { pt: sz }, style: tile_st }) { mut v =>
+        v.on_click(move on_tap)
+
+        if (is_full_art) {
+            if (is_borderless_art) {
+                // Edge-to-edge art without padding, accent bar, or inner border.
+                v.image("art", ui.Size { w: sz, h: sz }, props.image_id)
+            } else {
+                // Framed full-tile art (e.g. TownCrier/CrowdDJ WASM tiles with hideTitle).
+                let art_sz = std.num.max<f32>(16.0, sz - 10.0)
+                v.col("art_wrap", ui.Box.col(0.0).with_w(.Fill).with_h(.Fill).with_align(.Center).with_justify(.Center)) { mut v =>
+                    v.decorative()
+                    v.image("art", ui.Size { w: art_sz, h: art_sz }, props.image_id)
+                }
+            }
+            if (props.state_dot_color is .Some(dc)) {
+                v.row("dot_ov", ui.Box.row(0.0).with_w(.Fill).with_h(.Hug).with_pad_xy(7.0, 7.0)) { mut v =>
+                    v.decorative()
+                    v.space()
+                    let dst = v.style(ui.Style { bg: .Some(dc), corners: .Circle })
+                    v.rect("dot", ui.Box { w: .Fixed { pt: 7.0 }, h: .Fixed { pt: 7.0 }, style: dst })
+                }
+            }
+            return
+        }
+
+        // Standard hardware key contents
+        let title_col = if (props.assigned && !props.bg_hex.trim().is_empty()) {
+            contrast_fg(eff_bg_rgb)
+        } else if (props.assigned || props.selected || props.pressed) {
+            fg()
+        } else {
+            fg_secondary()
+        }
+        let sub_col = if (props.assigned && !props.bg_hex.trim().is_empty() && contrast_ratio(accent_rgb, eff_bg_rgb) < 3.0) {
+            contrast_fg(eff_bg_rgb)
+        } else {
+            accent_col
+        }
+        let cap_col = if (has_ring) { primary() } else { fg_secondary() }
+
+        let bar_st = v.style(ui.Style {
+            bg: .Some(if (props.assigned) { accent_col } else { border() })
+            radius: 2.0
+        })
+        let title_st = v.style(ui.Style { font: font_tile_title(), color: .Some(title_col) })
+        let sub_st = v.style(ui.Style { font: font_tile_sub(), color: .Some(sub_col) })
+        let cap_st = v.style(ui.Style { font: font_caption(), color: .Some(cap_col) })
+
+        // Background full-bleed mode when text is empty is already handled above.
+        // Here we lay out: top accent bar, icon/art, wrapped title, subtitle, caption.
+        v.col("body", ui.Box.col(2.0).with_w(.Fill).with_h(.Fill).with_align(.Center).with_justify(.Center).with_pad_xy(6.0, 6.0)) { mut v =>
+            v.decorative()
+            if (props.assigned) {
+                v.rect("bar", ui.Box { w: .Fixed { pt: std.num.max<f32>(24.0, sz - 30.0) }, h: .Fixed { pt: 3.0 }, style: bar_st })
+            }
+            v.spacer("sp_t", .Fixed { pt: 0.0 }, .Fill)
+
+            let icon_ratio: f32 = if (props.subtitle.trim().is_empty()) { 0.36 } else { 0.28 }
+            let icon_sz = std.num.min<f32>(36.0, std.num.max<f32>(22.0, sz * icon_ratio))
+            if (has_img) {
+                v.image("img", ui.Size { w: icon_sz, h: icon_sz }, props.image_id)
+            } else if (props.icon is .Some(ik)) {
+                draw_icon(mut v, "ic", ik, icon_sz, if (props.assigned) { accent_col } else { fg_secondary() })
+            }
+
+            if (!props.title.trim().is_empty()) {
+                let max_ch = std.num.max<u64>(8u64, (sz / 8.5).to_u64())
+                let lines = wrap_tile_title(props.title, max_ch, if (props.subtitle.is_empty()) { 3u64 } else { 2u64 })
+                for li in 0..lines.len() {
+                    v.text("tl_${li}", lines[li], title_st)
+                }
+            }
+            if (!props.subtitle.trim().is_empty()) {
+                v.text("sub", safe_truncate(props.subtitle, 14u64), sub_st)
+            }
+            if (!props.caption.trim().is_empty()) {
+                v.text("cap", safe_truncate(props.caption, 18u64), cap_st)
+            }
+            v.spacer("sp_b", .Fixed { pt: 0.0 }, .Fill)
+        }
+
+        // Top overlay row for optional badge pill + state indicator dot
+        if (!props.badge_text.is_empty() || props.state_dot_color is .Some(_)) {
+            v.row("ov", ui.Box.row(4.0).with_w(.Fill).with_h(.Hug).with_align(.Center).with_pad_xy(6.0, 10.0)) { mut v =>
+                v.decorative()
+                if (!props.badge_text.is_empty()) {
+                    let bdg_st = v.style(ui.Style {
+                        bg: .Some(accent_col)
+                        corners: .Capsule
+                        pad: ui.Insets.xy(5.0, 1.5)
+                    })
+                    let bdg_txt = v.style(ui.Style {
+                        font: ui.Font.sized(9.5, ui.FACE_BOLD)
+                        color: .Some(contrast_fg(accent_rgb))
+                    })
+                    v.row("bdg", ui.Box.row(0.0).with_w(.Hug).with_h(.Hug).with_style(bdg_st)) { mut v =>
+                        v.text("bt", safe_truncate(props.badge_text, 8u64), bdg_txt)
+                    }
+                }
+                v.space()
+                if (props.state_dot_color is .Some(dc)) {
+                    let dst = v.style(ui.Style { bg: .Some(dc), corners: .Circle })
+                    v.rect("dot", ui.Box { w: .Fixed { pt: 7.0 }, h: .Fixed { pt: 7.0 }, style: dst })
+                }
+            }
+        }
+    }
+}
+
+// --- Rotary Dial Tile Widget ---
+
+/// Descriptor for one encoder / rotary dial card.
+pub struct DialTileProps {
+    pub title: str = "Dial"
+    pub feedback_label: str = ""
+    pub feedback_sublabel: str = ""
+    pub push_label: str = "Mute"
+    pub value_norm: f32 = 0.0
+    pub accent_hex: str = "#38BDF8"
+    pub selected: bool = false
+    pub width_pt: f32 = 164.0
+}
+
+/// Rotary encoder dial card matching PoundControl's Virtual Dials strip:
+/// circular progress arc/ring, bold title, feedback.label / feedback.sublabel,
+/// linear progress bar, and `- / push / +` encoder buttons.
+pub fn dial_tile<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    props: DialTileProps,
+    move on_select: Msg,
+    move on_dec: Msg,
+    move on_push: Msg,
+    move on_inc: Msg,
+) {
+    let clamped = ui.clamp01(props.value_norm)
+    let accent_rgb = parse_hex_rgb(props.accent_hex, Rgb { r: 56u8, g: 189u8, b: 248u8 })
+    let accent_col = accent_rgb.to_color()
+
+    let card_st = v.style(ui.Style {
+        bg: .Some(surface())
+        border_w: if (props.selected) { 2.0 } else { 1.0 }
+        border: .Some(if (props.selected) { primary() } else { border() })
+        radius: RADIUS_TILE
+        pad: ui.Insets.all(8.0)
+    })
+    let title_st = v.style(ui.Style { font: font_tile_title(), color: .Some(fg()) })
+    let lbl_st = v.style(ui.Style { font: font_tile_sub(), color: .Some(accent_col) })
+    let sub_st = v.style(ui.Style { font: font_caption(), color: .Some(fg_secondary()) })
+    let ctrl_st = v.style(ui.Style {
+        bg: .Some(btn_bg())
+        hover_bg: .Some(btn_hover())
+        pressed_bg: .Some(btn_pressed())
+        border_w: 1.0
+        border: .Some(border())
+        radius: RADIUS_SM
+        pad: ui.Insets.xy(8.0, 4.5)
+    })
+    let ctrl_txt = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_SEMIBOLD), color: .Some(fg()) })
+
+    v.col(key, ui.Box.col(6.0).with_w(.Fixed { pt: props.width_pt }).with_h(.Hug).with_style(card_st)) { mut v =>
+        // Clickable upper readout area selects the encoder
+        v.col("top", ui.Box.col(4.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+            v.on_click(move on_select)
+            let ring_sz: f32 = 34.0
+            v.canvas("arc", ui.Size { w: ring_sz, h: ring_sz }) { mut c, _t =>
+                let cx = ring_sz * 0.5
+                let cy = ring_sz * 0.5
+                let r = ring_sz * 0.39
+                let start = 2.3561945
+                let sweep = 4.7123890
+                let trk = ui.canvas.StrokeStyle { width: 3.0, ink: border_strong(), caps: ui.CAP_ROUND }
+                c.arc(ui.canvas.Pt.new(cx, cy), r, start, start + sweep, trk)
+                if (clamped > 0.01) {
+                    let act = ui.canvas.StrokeStyle { width: 3.2, ink: accent_col, caps: ui.CAP_ROUND }
+                    c.arc(ui.canvas.Pt.new(cx, cy), r, start, start + sweep * clamped, act)
+                }
+                // Indicator dot
+                let dot_st = ui.canvas.StrokeStyle { width: 5.0, ink: fg(), caps: ui.CAP_ROUND }
+                let ang = start + sweep * clamped
+                let dx = cx + r * std.f64.cos(ang.to_f64()).to_f32()
+                let dy = cy + r * std.f64.sin(ang.to_f64()).to_f32()
+                c.line(ui.canvas.Pt.new(dx, dy), ui.canvas.Pt.new(dx + 0.01, dy), dot_st)
+            }
+            v.text("ttl", safe_truncate(props.title, 18u64), title_st)
+            if (!props.feedback_label.trim().is_empty()) {
+                v.text("fl", safe_truncate(props.feedback_label, 18u64), lbl_st)
+            }
+            if (!props.feedback_sublabel.trim().is_empty()) {
+                v.text("fs", safe_truncate(props.feedback_sublabel, 22u64), sub_st)
+            }
+            progress_bar(mut v, "pb", clamped, accent_col, 4.0)
+        }
+
+        // Push & Rotate affordance row: [-] [Push/Mute] [+]
+        v.row("btns", ui.Box.row(4.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+            v.row("dec", ui.Box.row(0.0).with_w(.Fixed { pt: 30.0 }).with_h(.Hug).with_align(.Center).with_justify(.Center).with_style(ctrl_st)) { mut v =>
+                v.on_click(move on_dec)
+                v.text("t", "-", ctrl_txt)
+            }
+            v.row("push", ui.Box.row(0.0).with_w(.Fill).with_h(.Hug).with_align(.Center).with_justify(.Center).with_style(ctrl_st)) { mut v =>
+                v.on_click(move on_push)
+                let pl = if (props.push_label.trim().is_empty()) { "Push" } else { props.push_label }
+                v.text("t", safe_truncate(pl, 12u64), ctrl_txt)
+            }
+            v.row("inc", ui.Box.row(0.0).with_w(.Fixed { pt: 30.0 }).with_h(.Hug).with_align(.Center).with_justify(.Center).with_style(ctrl_st)) { mut v =>
+                v.on_click(move on_inc)
+                v.text("t", "+", ctrl_txt)
+            }
+        }
+    }
+}
+
+// --- Collapsible Action Catalog Group Widget ---
+
+/// One row item inside a collapsible plugin action catalog group.
+pub struct CatalogActionItem {
+    pub id: str
+    pub name: str
+    pub subtitle: str = ""
+    pub icon: Option<IconKind> = .None
+    pub image_id: ui.ImageId = ui.ImageId.none()
+}
+
+/// Per-plugin collapsible Action Catalog group with chevron, count badge, optional gear button,
+/// and selectable action rows. Renders uploaded `image_id` textures when provided, falling back
+/// to monochrome vector `icon` glyphs.
+pub fn catalog_group<Msg: std.Clone>(
+    mut v: ui.View<Msg>,
+    key: str,
+    title: str,
+    icon: Option<IconKind>,
+    image_id: ui.ImageId,
+    count: u64,
+    expanded: bool,
+    items: [CatalogActionItem],
+    move on_toggle: Msg,
+    on_settings: Option<Msg>,
+    on_pick_action: |u64| -> Msg,
+) {
+    let hdr_st = v.style(ui.Style {
+        bg: .Some(if (expanded) { subtle_bg() } else { card_bg() })
+        hover_bg: .Some(btn_hover())
+        border_w: 1.0
+        border: .Some(if (expanded) { border() } else { border_subtle() })
+        radius: RADIUS_SM
+        pad: ui.Insets.xy(8.0, 6.5)
+    })
+    let title_st = v.style(ui.Style {
+        font: ui.Font.sized(12.5, ui.FACE_SEMIBOLD)
+        color: .Some(fg())
+    })
+    let row_st = v.style(ui.Style {
+        bg: .Some(ui.Color.clear())
+        hover_bg: .Some(btn_hover())
+        radius: 5.0
+        pad: ui.Insets.xy(10.0, 5.5)
+    })
+    let act_st = v.style(ui.Style { font: font_body(), color: .Some(fg()) })
+    let sub_st = st_muted(mut v)
+
+    v.col(key, ui.Box.col(2.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+        v.row("hdr", ui.Box.row(6.0).with_w(.Fill).with_h(.Hug).with_align(.Center).with_style(hdr_st)) { mut v =>
+            v.row("tog", ui.Box.row(6.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                v.on_click(move on_toggle)
+                draw_icon(mut v, "chv", if (expanded) { .ChevronDown } else { .ChevronRight }, 12.0, fg_secondary())
+                if (!image_id.is_none()) {
+                    v.image("pic_img", ui.Size { w: 20.0, h: 20.0 }, image_id)
+                } else if (icon is .Some(ik)) {
+                    draw_icon(mut v, "pic", ik, 14.0, primary())
+                }
+                v.text("ttl", title, title_st)
+                v.space()
+                badge(mut v, "cnt", "${count}", card_elevated(), fg_secondary(), .Some(border()), true)
+            }
+            if (on_settings is .Some(sm)) {
+                btn(mut v, "cfg", "", .Ghost, .Some(.Settings), false, sm.clone())
+            }
+        }
+        if (expanded && items.len() > 0u64) {
+            v.col("items", ui.Box.col(2.0).with_w(.Fill).with_h(.Hug).with_pad_xy(8.0, 2.0)) { mut v =>
+                for i in 0..items.len() {
+                    let it = items[i]
+                    v.row("a_${i}", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center).with_style(row_st)) { mut v =>
+                        v.on_click(on_pick_action(i))
+                        if (!it.image_id.is_none()) {
+                            v.image("ic_img", ui.Size { w: 22.0, h: 22.0 }, it.image_id)
+                        } else if (it.icon is .Some(ik)) {
+                            draw_icon(mut v, "ic", ik, 13.0, fg_secondary())
+                        }
+                        v.col("txt", ui.Box.col(1.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+                            v.text("nm", it.name, act_st)
+                            if (!it.subtitle.trim().is_empty()) {
+                                v.text("sb", it.subtitle, sub_st)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// --- Modals, confirmation dialog & toast ---
+
+/// Generic Obsidian Slate modal dialog with scrim backdrop dismissal and Escape support.
+pub fn modal<Msg: std.Clone>(
+    mut v: ui.View<Msg>,
+    key: str,
+    open: bool,
+    title: str,
+    width_pt: f32,
+    move on_close: Msg,
+    body: |mut ui.View<Msg>| -> (),
+) {
+    if (!open) { return }
+    let scrim_st = v.style(ui.Style {
+        overlay: true
+        blocks_input: true
+        bg: .Some(scrim())
+    })
+    v.stack(key, ui.Box { style: scrim_st, w: .Fill, h: .Fill }) { mut v =>
+        let clear_st = v.style(ui.Style { bg: .Some(ui.Color.clear()) })
+        v.rect("back", ui.Box { style: clear_st, w: .Fill, h: .Fill })
+        v.on_click(on_close.clone())
+        v.decorative()
+        v.col("ctr", ui.Box.fill()) { mut v =>
+            v.spacer("t", .Fixed { pt: 0.0 }, .Fill)
+            v.row("mid", ui.Box.row(0.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+                v.spacer("l", .Fill, .Fixed { pt: 0.0 })
+                let panel_st = v.style(ui.Style {
+                    overlay: true
+                    blocks_input: true
+                    bg: .Some(card_bg())
+                    border_w: 1.0
+                    border: .Some(border_strong())
+                    radius: RADIUS_MODAL
+                    corners: .Squircle
+                    pad: ui.Insets.all(20.0)
+                    shadow_blur: 24.0
+                    shadow_dy: 10.0
+                    shadow_alpha: 0.50
+                })
+                v.col("panel", ui.Box.col(12.0).with_w(.Fixed { pt: width_pt }).with_h(.Hug).with_style(panel_st)) { mut v =>
+                    v.describe_dialog()
+                    v.key(.Escape, ui.Mods {}, on_close.clone())
+                    v.row("hdr", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                        let bar_st = v.style(ui.Style { bg: .Some(primary()), radius: 2.0 })
+                        v.rect("bar", ui.Box { w: .Fixed { pt: 3.0 }, h: .Fixed { pt: 18.0 }, style: bar_st })
+                        let t_st = st_section_title(mut v)
+                        v.text("ttl", title, t_st)
+                        v.space()
+                        btn(mut v, "cls", "", .Ghost, .Some(.Close), false, on_close.clone())
+                    }
+                    divider(mut v, "div")
+                    body(mut v)
+                }
+                v.spacer("r", .Fill, .Fixed { pt: 0.0 })
+            }
+            v.spacer("b", .Fixed { pt: 0.0 }, .Fill)
+        }
+    }
+}
+
+/// Obsidian Slate confirmation modal for destructive actions.
+pub fn confirm_modal<Msg: std.Clone>(
+    mut v: ui.View<Msg>,
+    key: str,
+    open: bool,
+    title: str,
+    message: str,
+    confirm_label: str,
+    move on_cancel: Msg,
+    move on_confirm: Msg,
+) {
+    if (!open) { return }
+    let scrim_st = v.style(ui.Style {
+        overlay: true
+        blocks_input: true
+        bg: .Some(scrim())
+    })
+    v.stack(key, ui.Box { style: scrim_st, w: .Fill, h: .Fill }) { mut v =>
+        let clear_st = v.style(ui.Style { bg: .Some(ui.Color.clear()) })
+        v.rect("back", ui.Box { style: clear_st, w: .Fill, h: .Fill })
+        v.on_click(on_cancel.clone())
+        v.decorative()
+        v.col("ctr", ui.Box.fill()) { mut v =>
+            v.spacer("t", .Fixed { pt: 0.0 }, .Fill)
+            v.row("mid", ui.Box.row(0.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+                v.spacer("l", .Fill, .Fixed { pt: 0.0 })
+                let panel_st = v.style(ui.Style {
+                    overlay: true
+                    blocks_input: true
+                    bg: .Some(card_bg())
+                    border_w: 1.0
+                    border: .Some(border_strong())
+                    radius: RADIUS_MODAL
+                    corners: .Squircle
+                    pad: ui.Insets.all(20.0)
+                    shadow_blur: 24.0
+                    shadow_dy: 10.0
+                    shadow_alpha: 0.50
+                })
+                v.col("panel", ui.Box.col(12.0).with_w(.Fixed { pt: 420.0 }).with_h(.Hug).with_style(panel_st)) { mut v =>
+                    v.describe_dialog()
+                    v.key(.Escape, ui.Mods {}, on_cancel.clone())
+                    v.row("hdr", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug).with_align(.Center)) { mut v =>
+                        let bar_st = v.style(ui.Style { bg: .Some(error()), radius: 2.0 })
+                        v.rect("bar", ui.Box { w: .Fixed { pt: 3.0 }, h: .Fixed { pt: 18.0 }, style: bar_st })
+                        let t_st = st_section_title(mut v)
+                        v.text("ttl", title, t_st)
+                        v.space()
+                        btn(mut v, "cls", "", .Ghost, .Some(.Close), false, on_cancel.clone())
+                    }
+                    divider(mut v, "div")
+                    v.text("msg", message, st_body(mut v))
+                    v.row("btns", ui.Box.row(8.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+                        v.space()
+                        btn(mut v, "cancel", "Cancel", .Secondary, .None, false, on_cancel.clone())
+                        btn(mut v, "confirm", confirm_label, .Danger, .Some(.Trash), true, on_confirm.clone())
+                    }
+                }
+                v.spacer("r", .Fill, .Fixed { pt: 0.0 })
+            }
+            v.spacer("b", .Fixed { pt: 0.0 }, .Fill)
+        }
+    }
+}
+
+/// Floating bottom-right toast banner with colored left accent stripe.
+pub fn toast<Msg>(mut v: ui.View<Msg>, key: str, msg: str, is_err: bool, move on_dismiss: Msg) {
+    let accent = if (is_err) { error() } else { success() }
+    let wrap_st = v.style(ui.Style {
+        overlay: true
+        blocks_input: false
+        pad: ui.Insets { left: 0.0, top: 0.0, right: 16.0, bottom: 38.0 }
+    })
+    let card_st = v.style(ui.Style {
+        overlay: true
+        blocks_input: true
+        bg: .Some(card_elevated())
+        border_w: 1.0
+        border: .Some(accent.with_alpha(0.65))
+        radius: RADIUS_MD
+        shadow_blur: 14.0
+        shadow_dy: 4.0
+        shadow_alpha: 0.45
+        clip_children: true
+    })
+    let bar_st = v.style(ui.Style { bg: .Some(accent) })
+    let txt_st = st_body(mut v)
+    v.col(key, ui.Box.fill().with_style(wrap_st)) { mut v =>
+        v.spacer("sp", .Fixed { pt: 0.0 }, .Fill)
+        v.row("tr", ui.Box.row(0.0).with_w(.Fill).with_h(.Hug)) { mut v =>
+            v.space()
+            v.stack("tc", ui.Box { w: .Hug, h: .Hug, style: card_st }) { mut v =>
+                v.row("ti", ui.Box.row(10.0).with_w(.Hug).with_h(.Hug).with_align(.Center).with_pad_xy(14.0, 8.0)) { mut v =>
+                    draw_icon(mut v, "ic", if (is_err) { .Warn } else { .Check }, 14.0, accent)
+                    v.text("msg", msg, txt_st)
+                    btn(mut v, "dis", "", .Ghost, .Some(.Close), false, move on_dismiss)
+                }
+                v.row("tbr", ui.Box.row(0.0).with_w(.Fill).with_h(.Fill)) { mut v =>
+                    v.decorative()
+                    v.rect("tb", ui.Box { w: .Fixed { pt: 4.0 }, h: .Fill, style: bar_st })
+                }
+            }
+        }
+    }
+}

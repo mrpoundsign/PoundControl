@@ -1,0 +1,151 @@
+namespace pc_deck
+
+// Configuration persistence: in-memory store for tests and atomic file store
+// honoring POUNDCONTROL_CONFIG_DIR (works with both SystemFs and MemFs).
+
+/// Environment variable that overrides the default PoundControl configuration directory.
+pub const CONFIG_DIR_ENV: str = "POUNDCONTROL_CONFIG_DIR"
+
+/// In-memory Config store suitable for isolated unit and UI tests.
+pub struct MemoryStore {
+    pub config: Config,
+}
+
+/// Create an in-memory store seeded with a normalized clone of `initial` (or `default_config()`).
+pub fn new_memory_store(initial: Option<Config>) -> MemoryStore needs { std.sys.Random } {
+    let cfg = match initial {
+        .Some(c) => {
+            let cp = clone_config(c)
+            normalize_config(mut cp)
+            cp
+        },
+        .None => default_config(),
+    }
+    MemoryStore { config: cfg }
+}
+
+/// Load a deep copy of the stored configuration.
+pub fn memory_load(store: MemoryStore) -> Config {
+    clone_config(store.config)
+}
+
+/// Validate, normalize, and store a deep copy of `cfg`.
+pub fn memory_save(mut store: MemoryStore, cfg: Config) needs { std.sys.Random } fails { DeckError } {
+    let cp = clone_config(cfg)
+    normalize_config(mut cp)
+    validate_config(cp)?
+    store.config = cp
+}
+
+/// File-backed atomic JSON configuration store (uses std.sys.Fs; testable under MemFs).
+pub struct FileStore {
+    pub path: str,
+}
+
+/// Construct a FileStore targeting an explicit path.
+pub fn new_file_store(path: str) -> FileStore {
+    FileStore { path: path.clone() }
+}
+
+/// Read, normalize, and validate configuration from disk (returns `default_config()` if missing).
+pub fn file_load(store: FileStore) -> Config needs { std.sys.Fs, std.sys.Random } fails { DeckError } {
+    let text = std.sys.Fs.read_text(store.path) catch {
+        std.sys.IoError { kind, path } => {
+            if (kind == .NotFound) {
+                return default_config()
+            }
+            fail deck_err("read config '$path': $kind")
+        },
+        std.Malformed { .. } => fail deck_err("config '${store.path}' is not valid UTF-8"),
+    }
+    let cfg = decode_config(text) catch {
+        err => fail deck_err("parse config '${store.path}': ${err.format()}")
+    }
+    normalize_config(mut cfg)
+    validate_config(cfg) catch {
+        DeckError { message } => fail deck_err("validate config '${store.path}': $message")
+    }
+    cfg
+}
+
+priv fn prepare_config_bytes(cfg: Config) -> Vec<u8> needs { std.sys.Random } fails { DeckError } {
+    let cp = clone_config(cfg)
+    normalize_config(mut cp)
+    validate_config(cp)?
+    let pretty = encode_config_pretty(cp) catch {
+        err => fail deck_err("marshal config: ${err.format()}")
+    }
+    std.bytes.of_str(pretty)
+}
+
+priv fn ensure_parent_dir(path: str) needs { std.sys.Fs } fails { DeckError } {
+    let parent = std.path.parent_in(std.path.host_flavor(), path) catch {
+        NotFound { .. } => return
+    }
+    if (parent.trim().is_empty()) {
+        return
+    }
+    std.sys.Fs.make_dir_all(parent) catch {
+        std.sys.IoError { kind, .. } => fail deck_err("create config directory '$parent': $kind")
+    }
+}
+
+/// Validate and durably save `cfg` atomically (temp + fsync + rename via `std.sys.Fs.write`).
+pub fn file_save(store: FileStore, cfg: Config) needs { std.sys.Fs, std.sys.Random } fails { DeckError } {
+    let raw = prepare_config_bytes(cfg)?
+    ensure_parent_dir(store.path)?
+    std.sys.Fs.write(store.path, raw) catch {
+        std.sys.IoError { kind, path } => fail deck_err("save config '$path': $kind")
+    }
+}
+
+/// Validate and save `cfg` via fast atomic temp+rename (`std.sys.Fs.write_atomic`, no fsync).
+pub fn file_save_fast(store: FileStore, cfg: Config) needs { std.sys.Fs, std.sys.Random } fails { DeckError } {
+    let raw = prepare_config_bytes(cfg)?
+    ensure_parent_dir(store.path)?
+    std.sys.Fs.write_atomic(store.path, raw.view_of()) catch {
+        std.sys.IoError { kind, path } => fail deck_err("save config '$path': $kind")
+    }
+}
+
+/// Resolve the active PoundControl config file path.
+/// Honors `POUNDCONTROL_CONFIG_DIR` first; otherwise uses `<user config dir>/PoundControl/config.json`.
+pub fn resolve_config_path() -> str needs { std.sys.Env } fails { DeckError } {
+    let flavor = std.path.host_flavor()
+    if std.sys.Env.var(CONFIG_DIR_ENV) is .Some(override_dir) {
+        let trimmed = override_dir.trim()
+        if (!trimmed.is_empty()) {
+            return std.path.join_in(flavor, trimmed, "config.json")
+        }
+    }
+    let .Some(base) = std.sys.config_dir() else {
+        fail deck_err("resolve user config dir: unavailable")
+    }
+    let dir = std.path.join_in(flavor, base, "PoundControl")
+    std.path.join_in(flavor, dir, "config.json")
+}
+
+/// Resolve the machine-local PoundControl cache directory, falling back alongside `config_path`.
+pub fn default_cache_dir(config_path: str) -> str needs { std.sys.Env } {
+    let flavor = std.path.host_flavor()
+    if std.sys.Env.var(CONFIG_DIR_ENV) is .Some(override_dir) {
+        let trimmed = override_dir.trim()
+        if (!trimmed.is_empty()) {
+            return std.path.join_in(flavor, trimmed, "cache")
+        }
+    }
+    if std.sys.cache_dir() is .Some(base) {
+        if (!base.trim().is_empty()) {
+            let app_dir = std.path.join_in(flavor, base, "PoundControl")
+            return std.path.join_in(flavor, app_dir, "cache")
+        }
+    }
+    if (!config_path.trim().is_empty()) {
+        if std.path.parent_view_in(flavor, config_path) is .Some(parent) {
+            if (!parent.is_empty()) {
+                return std.path.join_in(flavor, parent, "cache")
+            }
+        }
+    }
+    ""
+}

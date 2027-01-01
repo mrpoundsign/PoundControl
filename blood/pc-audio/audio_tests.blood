@@ -1,0 +1,249 @@
+namespace pc_audio
+
+fn make_const_clip(frames: u64, left: f32, right: f32) -> Clip {
+    let s: Vec<f32> = Vec.with_capacity(frames * 2)
+    for _ in 0..frames {
+        s.push(left)
+        s.push(right)
+    }
+    Clip.from_stereo_48k(move s)
+}
+
+fn make_test_wav(audio_format: u16, channels: u16, sample_rate: u32, bits: u16, payload: [u8]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(44 + payload.len())
+    let byte_rate = sample_rate * channels.to_u32() * (bits / 8u16).to_u32()
+    let block_align = channels * (bits / 8u16)
+    b.push_str("RIFF")
+    b.push_u32_le((36 + payload.len()).to_u32())
+    b.push_str("WAVE")
+    b.push_str("fmt ")
+    b.push_u32_le(16u32)
+    b.push_u16_le(audio_format)
+    b.push_u16_le(channels)
+    b.push_u32_le(sample_rate)
+    b.push_u32_le(byte_rate)
+    b.push_u16_le(block_align)
+    b.push_u16_le(bits)
+    b.push_str("data")
+    b.push_u32_le(payload.len().to_u32())
+    b.push_bytes(payload)
+    b
+}
+
+fn push_test_ogg_page(mut out: std.bytes.Bytes, header_type: u8, serial: u32, seq: u32, segs: [u8], body: [u8]) {
+    out.push_str("OggS")
+    out.push_byte(0u8)
+    out.push_byte(header_type)
+    out.push_u64_le(0u64)
+    out.push_u32_le(serial)
+    out.push_u32_le(seq)
+    out.push_u32_le(0u32)
+    out.push_byte(segs.len().to_u8())
+    out.push_bytes(segs)
+    out.push_bytes(body)
+}
+
+test "mixer overlap mode mixes concurrent voices with per-pad and master gain" {
+    let nb = NullBackend.new()
+    let c1 = make_const_clip(4, 0.5f32, 0.25f32)
+    let c2 = make_const_clip(4, 0.4f32, 0.25f32)
+    nb.mixer.set_master_volume(0.5f32)
+    let r1 = nb.mixer.trigger("pad-a", c1, 1.0f32, .Overlap, 0)
+    let r2 = nb.mixer.trigger("pad-a", c2, 0.5f32, .Overlap, 0)
+    assert r1.voice_id != 0 && r2.voice_id != 0 && r1.voice_id != r2.voice_id
+    assert nb.mixer.total_active() == 2
+
+    let finished = nb.pump_frames(2)
+    assert finished == 0
+    assert nb.rendered.len() == 4
+    // L = (0.5*1.0 + 0.4*0.5) * 0.5 = 0.35
+    // R = (0.25*1.0 + 0.25*0.5) * 0.5 = 0.1875
+    assert nb.rendered[0] > 0.349f32 && nb.rendered[0] < 0.351f32
+    assert nb.rendered[1] > 0.186f32 && nb.rendered[1] < 0.189f32
+
+    let fin2 = nb.pump_frames(4)
+    assert fin2 == 2
+    assert nb.mixer.total_active() == 0
+}
+
+test "mixer restart, toggle, and hold modes" {
+    let m = Mixer.new()
+    let clip = make_const_clip(100, 0.5f32, 0.5f32)
+
+    let t1 = m.trigger("pad-1", clip.clone_clip(), 1.0f32, .Toggle, 0)
+    assert !t1.stopped && t1.voice_id != 0
+    assert m.total_active() == 1
+
+    let t2 = m.trigger("pad-1", clip.clone_clip(), 1.0f32, .Toggle, 0)
+    assert t2.stopped && t2.voice_id == 0
+    assert m.total_active() == 0
+
+    let r1 = m.trigger("pad-2", clip.clone_clip(), 1.0f32, .Restart, 0)
+    let r2 = m.trigger("pad-2", clip.clone_clip(), 1.0f32, .Restart, 0)
+    assert r1.voice_id != r2.voice_id
+    assert !m.has_voice(r1.voice_id)
+    assert m.has_voice(r2.voice_id)
+
+    let h1 = m.trigger("pad-hold", clip.clone_clip(), 1.0f32, .Hold, 0)
+    assert m.has_voice(h1.voice_id)
+    m.stop_slot("pad-hold", 0)
+    assert !m.has_voice(h1.voice_id)
+}
+
+test "mixer stop_by_id, stop_others, stop_all, mute, and max_voices eviction" {
+    let nb = NullBackend.new()
+    nb.mixer.set_max_voices(2)
+    let clip = make_const_clip(10, 0.5f32, 0.5f32)
+    let v1 = nb.mixer.add_voice("a", clip.clone_clip(), 1.0f32)
+    let v2 = nb.mixer.add_voice("b", clip.clone_clip(), 1.0f32)
+    let v3 = nb.mixer.add_voice("c", clip.clone_clip(), 1.0f32)
+    assert !nb.mixer.has_voice(v1)
+    assert nb.mixer.has_voice(v2) && nb.mixer.has_voice(v3)
+
+    nb.mixer.set_muted(true)
+    let _ = nb.pump_frames(2)
+    assert nb.rendered[0] == 0.0f32 && nb.rendered[1] == 0.0f32
+    assert nb.mixer.total_active() == 2
+
+    nb.mixer.set_muted(false)
+    nb.mixer.stop_others("b", 0)
+    assert nb.mixer.has_voice(v2) && !nb.mixer.has_voice(v3)
+    nb.mixer.stop_by_id(v2, 0)
+    assert nb.mixer.total_active() == 0
+
+    let _ = nb.mixer.add_voice("x", clip.clone_clip(), 1.0f32)
+    let _ = nb.mixer.add_voice("y", clip.clone_clip(), 1.0f32)
+    nb.mixer.stop_all(0)
+    assert nb.mixer.total_active() == 0
+}
+
+test "mixer linear fade-out and soft-limit protection" {
+    let nb = NullBackend.new()
+    let hot = make_const_clip(4800, 1.0f32, -1.0f32)
+    let _ = nb.mixer.add_voice("hot-1", hot.clone_clip(), 1.5f32)
+    let _ = nb.mixer.add_voice("hot-2", hot.clone_clip(), 1.5f32)
+    let _ = nb.pump_frames(4)
+    // Soft limiter must clamp strictly within [-1.0, 1.0]
+    assert nb.rendered[0] > 0.95f32 && nb.rendered[0] <= 1.0f32
+    assert nb.rendered[1] < -0.95f32 && nb.rendered[1] >= -1.0f32
+
+    let nb2 = NullBackend.new()
+    let tone = make_const_clip(4800, 1.0f32, 1.0f32)
+    let _ = nb2.mixer.add_voice("fade", tone, 1.0f32)
+    nb2.mixer.stop_all(10) // 10 ms = 480 frames
+    let _ = nb2.pump_frames(240)
+    let mid = nb2.rendered[240 * 2 - 2]
+    assert mid > 0.45f32 && mid < 0.55f32
+    let fin = nb2.pump_frames(300)
+    assert fin == 1
+    assert nb2.mixer.total_active() == 0
+}
+
+test "wav decode pcm16, pcm24, pcm8, float32 mono resampling" {
+    let p16 = std.bytes.Bytes.new()
+    p16.push_u16_le(16384u16)
+    p16.push_u16_le(0xC000u16)
+    let w16 = make_test_wav(1u16, 2u16, 48000u32, 16u16, p16.view_of())
+    let c16 = decode_wav(w16.view_of())?
+    assert c16.samples.len() == 2
+    assert c16.samples[0] == 0.5f32 && c16.samples[1] == -0.5f32
+
+    let p8 = std.bytes.Bytes.new()
+    p8.push_byte(192u8) // +0.5
+    let w8 = make_test_wav(1u16, 1u16, 48000u32, 8u16, p8.view_of())
+    let c8 = decode_wav(w8.view_of())?
+    assert c8.samples.len() == 2 && c8.samples[0] == 0.5f32 && c8.samples[1] == 0.5f32
+
+    let p24 = std.bytes.Bytes.new()
+    p24.push_bytes([0x00u8, 0x00u8, 0x40u8])
+    let w24 = make_test_wav(1u16, 1u16, 48000u32, 24u16, p24.view_of())
+    let c24 = decode_wav(w24.view_of())?
+    assert c24.samples[0] == 0.5f32
+
+    let pf = std.bytes.Bytes.new()
+    pf.push_u32_le(std.f32.to_bits(0.0f32))
+    pf.push_u32_le(std.f32.to_bits(1.0f32))
+    let wf = make_test_wav(3u16, 1u16, 24000u32, 32u16, pf.view_of())
+    let cf = decode_wav(wf.view_of())?
+    assert cf.samples.len() == 8 // 2 frames @ 24k -> 4 frames @ 48k stereo
+}
+
+test "flac encode round-trip decode to 48k stereo" {
+    let pcm = std.bytes.Bytes.with_capacity(64)
+    for i in 0..16i16 {
+        let s: i16 = if ((i % 2) == 0) { 16384i16 } else { -16384i16 }
+        pcm.push_u16_le(s.to_u16())
+        pcm.push_u16_le((-s).to_u16())
+    }
+    let fmt = flac.Format { sample_rate: 48000u32, channels: 2u8, bits_per_sample: 16u8 }
+    let encoded = flac.encode(fmt, pcm.view_of())?
+    let clip = decode_flac(encoded.view_of())?
+    assert clip.sample_rate == 48000
+    assert clip.samples.len() == 32
+    assert clip.samples[0] == 0.5f32 && clip.samples[1] == -0.5f32
+    assert clip.samples[2] == -0.5f32 && clip.samples[3] == 0.5f32
+}
+
+test "ogg opus demux skips headers and reassembles laced packets" {
+    let file = std.bytes.Bytes.new()
+    let head = std.bytes.Bytes.new()
+    head.push_str("OpusHead")
+    head.push_bytes([1u8, 2u8])
+    head.push_u16_le(312u16)
+    head.push_u32_le(48000u32)
+    head.push_u16_le(0u16)
+    head.push_byte(0u8)
+    push_test_ogg_page(mut file, 0x02u8, 7u32, 0u32, [19u8], head.view_of())
+
+    let tags = std.bytes.Bytes.new()
+    tags.push_str("OpusTags")
+    tags.push_u32_le(0u32)
+    tags.push_u32_le(0u32)
+    push_test_ogg_page(mut file, 0x00u8, 7u32, 1u32, [16u8], tags.view_of())
+
+    let p2: Vec<u8> = Vec.filled(255, 0x33u8)
+    push_test_ogg_page(mut file, 0x00u8, 7u32, 2u32, [255u8], p2.view_of())
+    let p3 = std.bytes.Bytes.new()
+    p3.push_bytes([0x44u8, 0x55u8])
+    push_test_ogg_page(mut file, 0x01u8, 7u32, 3u32, [2u8], p3.view_of())
+
+    let st = demux_ogg_opus(file.view_of())?
+    assert st.channels == 2 && st.pre_skip == 312
+    assert st.packets.len() == 1
+    assert st.packets[0].len() == 257
+    assert st.packets[0][0] == 0x33u8 && st.packets[0][256] == 0x55u8
+}
+
+test "detect_audio_format and clip cache LRU eviction" {
+    assert detect_audio_format(".WAV", []) == .Wav
+    assert detect_audio_format("", ['f', 'L', 'a', 'C', 0u8]) == .Flac
+    assert detect_audio_format("", ['O', 'g', 'g', 'S']) == .Ogg
+    assert detect_audio_format("", ['I', 'D', '3', 3u8]) == .Mp3
+    assert detect_audio_format("", [0u8, 0u8, 0u8, 24u8, 'f', 't', 'y', 'p']) == .Mp4
+
+    // 4 frames stereo float32 = 8 floats = 32 bytes each
+    let cache = ClipCache.new(64)
+    cache.store("a", make_const_clip(4, 0.1f32, 0.1f32))
+    cache.store("b", make_const_clip(4, 0.2f32, 0.2f32))
+    assert cache.lookup("a").is_some() // promotes "a" -> LRU is "b"
+    cache.store("c", make_const_clip(4, 0.3f32, 0.3f32))
+    assert cache.lookup("b").is_none()
+    assert cache.lookup("a").is_some()
+    assert cache.lookup("c").is_some()
+    cache.invalidate("a")
+    assert cache.lookup("a").is_none()
+}
+
+test "ffi bridge probe does not block or crash" {
+    provide { WinAudioSys, PulseAudioSys, AudioCodecSys } {
+        let avail = probe_backends()
+        let _ = avail.winaudio || avail.pulseaudio || avail.media_foundation || avail.opus
+        let devs = list_output_devices()
+        assert devs.len() >= 1
+        assert devs[0].name == SYSTEM_DEFAULT_DEVICE
+        let _ = winaudio_last_error_str()
+        let _ = pulse_last_error_str()
+        let sup = query_decode_support()
+        assert sup.wav && sup.flac && sup.ogg_opus_demux && !sup.ogg_vorbis
+    }
+}

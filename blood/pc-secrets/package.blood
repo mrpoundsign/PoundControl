@@ -1,0 +1,26 @@
+Package {
+    name: "pc_secrets"
+    version: "0.3.0"
+    ffi: Ffi {
+        symbols: [
+            "pc_secret_set"
+            "pc_secret_get"
+            "pc_secret_delete"
+            "pc_secret_backend"
+        ]
+        linux: Link {
+            c_sources: ["secrets_bridge.c"]
+            libs: ["dl"]
+            c_flags: ["-O2", "-Wall"]
+        }
+        macos: Link {
+            c_sources: ["secrets_bridge.c"]
+            c_flags: ["-O2", "-Wall"]
+        }
+        windows: Link {
+            c_sources: ["secrets_bridge.c"]
+            libs: ["advapi32"]
+            c_flags: ["-O2", "-Wall"]
+        }
+    }
+}

@@ -1,0 +1,716 @@
+namespace pc_builtin
+
+// OBS Studio WebSocket v5 client, auth challenge-response, message codecs,
+// perceptual cubic fader volume math, request/response correlation tracker,
+// reconnect backoff state, and live pc-tls WebSocket session.
+// Ported from pkg/builtin/obs/client.go and TownCrier's tc-obs/{lib,live}.blood.
+
+pub const OBS_OP_HELLO: i64 = 0
+pub const OBS_OP_IDENTIFY: i64 = 1
+pub const OBS_OP_IDENTIFIED: i64 = 2
+pub const OBS_OP_EVENT: i64 = 5
+pub const OBS_OP_REQUEST: i64 = 6
+pub const OBS_OP_REQUEST_RESPONSE: i64 = 7
+
+// Standard non-high-volume OBS WebSocket v5 event categories.
+pub const OBS_DEFAULT_EVENT_SUBSCRIPTIONS: i64 = 2047
+
+/// OBS WebSocket v5 client lifecycle state.
+@derive(std.Eq, Copy, std.Show, std.Json)
+pub enum ObsConnectionState {
+    @std.Json(rename: "disconnected")
+    Disconnected,
+    @std.Json(rename: "connecting")
+    Connecting,
+    @std.Json(rename: "connected")
+    Connected,
+    @std.Json(rename: "error")
+    Error,
+}
+
+pub fn obs_connection_state_str(s: ObsConnectionState) -> str {
+    match s {
+        .Disconnected => "disconnected",
+        .Connecting => "connecting",
+        .Connected => "connected",
+        .Error => "error",
+    }
+}
+
+/// Snapshot of OBS connection state, endpoint, version info, and recent error.
+@derive(std.Eq, std.Show, std.Json)
+pub struct ObsClientStatus {
+    pub state: ObsConnectionState = .Disconnected,
+    @std.Json(omit_empty)
+    pub address: str = "",
+    @std.Json(rename: "obsVersion", omit_empty)
+    pub obs_version: str = "",
+    @std.Json(rename: "webSocketVersion", omit_empty)
+    pub websocket_version: str = "",
+    @std.Json(rename: "lastError", omit_empty)
+    pub last_error: str = "",
+}
+
+pub fn obs_status_disconnected() -> ObsClientStatus {
+    ObsClientStatus {
+        state: .Disconnected,
+        address: "",
+        obs_version: "",
+        websocket_version: "",
+        last_error: "",
+    }
+}
+
+/// Parsed OBS WebSocket v5 op=5 asynchronous event.
+@derive(std.Eq, std.Show)
+pub struct ObsEvent {
+    pub event_type: str,
+    pub event_data_json: str,
+}
+
+/// Parsed OBS WebSocket v5 op=7 RequestResponse frame.
+@derive(std.Eq, std.Show)
+pub struct ObsRpcResponse {
+    pub request_id: str = "",
+    pub request_type: str = "",
+    pub ok: bool = false,
+    pub status_code: i64 = 0,
+    pub comment: str = "",
+    pub response_data_json: str = "{}",
+}
+
+/// In-flight OBS RPC entry tracked for response correlation and timeout expiry.
+@derive(std.Eq, std.Show)
+pub struct ObsPendingRpc {
+    pub request_id: str,
+    pub request_type: str,
+    pub deadline_ms: i64,
+}
+
+/// Request-ID correlation tracker matching op=6 requests to op=7 responses.
+pub struct ObsRpcTracker {
+    pub seq: u64 = 0,
+    pub pending: Map<str, ObsPendingRpc> = Map.new(),
+    pub completed: Map<str, ObsRpcResponse> = Map.new(),
+}
+
+pub fn new_obs_rpc_tracker() -> ObsRpcTracker {
+    ObsRpcTracker {
+        seq: 0,
+        pending: Map.new(),
+        completed: Map.new(),
+    }
+}
+
+pub fn obs_rpc_next_id(mut t: ObsRpcTracker) -> str {
+    t.seq += 1
+    "req-${t.seq}"
+}
+
+pub fn obs_rpc_register(mut t: ObsRpcTracker, request_type: str, now_ms: i64, timeout_ms: i64) -> str {
+    let rid = obs_rpc_next_id(mut t)
+    let eff_timeout = if (timeout_ms > 0) { timeout_ms } else { 5000 }
+    t.pending.insert(rid.clone(), ObsPendingRpc {
+        request_id: rid.clone(),
+        request_type: request_type.clone(),
+        deadline_ms: now_ms + eff_timeout,
+    })
+    rid
+}
+
+pub fn obs_rpc_complete(mut t: ObsRpcTracker, resp: ObsRpcResponse) -> Option<ObsRpcResponse> {
+    if (resp.request_id.is_empty()) {
+        return .None
+    }
+    if t.pending.remove(resp.request_id) is .Some(_) {
+        t.completed.insert(resp.request_id.clone(), resp.clone())
+        return .Some(resp.clone())
+    }
+    .None
+}
+
+pub fn obs_rpc_take_completed(mut t: ObsRpcTracker, request_id: str) -> Option<ObsRpcResponse> {
+    t.completed.remove(request_id)
+}
+
+pub fn obs_rpc_expire_stale(mut t: ObsRpcTracker, now_ms: i64) -> Vec<ObsRpcResponse> {
+    let expired_ids: Vec<str> = []
+    t.pending.for_each { rid, p =>
+        if (now_ms >= p.deadline_ms) {
+            expired_ids.push(rid.clone())
+        }
+    }
+    let out: Vec<ObsRpcResponse> = []
+    for rid in expired_ids {
+        if t.pending.remove(rid) is .Some(p) {
+            let resp = ObsRpcResponse {
+                request_id: p.request_id.clone(),
+                request_type: p.request_type,
+                ok: false,
+                status_code: 408,
+                comment: "OBS RPC request timed out",
+                response_data_json: "{}",
+            }
+            t.completed.insert(p.request_id, resp.clone())
+            out.push(resp)
+        }
+    }
+    out
+}
+
+pub fn obs_rpc_fail_all(mut t: ObsRpcTracker, reason: str) -> Vec<ObsRpcResponse> {
+    let ids: Vec<str> = []
+    t.pending.for_each { rid, _ =>
+        ids.push(rid.clone())
+    }
+    let out: Vec<ObsRpcResponse> = []
+    for rid in ids {
+        if t.pending.remove(rid) is .Some(p) {
+            let resp = ObsRpcResponse {
+                request_id: p.request_id.clone(),
+                request_type: p.request_type,
+                ok: false,
+                status_code: 0,
+                comment: reason.clone(),
+                response_data_json: "{}",
+            }
+            t.completed.insert(p.request_id, resp.clone())
+            out.push(resp)
+        }
+    }
+    out
+}
+
+/// Exponential backoff state for OBS WebSocket auto-reconnect (1s -> 2s -> 4s -> 8s -> 15s cap).
+@derive(std.Eq, Copy, std.Show)
+pub struct ObsReconnectState {
+    pub enabled: bool = false,
+    pub backoff_ms: i64 = 1000,
+    pub attempts: u64 = 0,
+    pub next_retry_ms: i64 = 0,
+}
+
+pub const OBS_RECONNECT_INITIAL_MS: i64 = 1000
+pub const OBS_RECONNECT_MAX_MS: i64 = 15000
+
+pub fn new_obs_reconnect_state(enabled: bool) -> ObsReconnectState {
+    ObsReconnectState {
+        enabled,
+        backoff_ms: OBS_RECONNECT_INITIAL_MS,
+        attempts: 0,
+        next_retry_ms: 0,
+    }
+}
+
+pub fn obs_reconnect_on_success(mut r: ObsReconnectState) {
+    r.backoff_ms = OBS_RECONNECT_INITIAL_MS
+    r.attempts = 0
+    r.next_retry_ms = 0
+}
+
+pub fn obs_reconnect_on_failure(mut r: ObsReconnectState, now_ms: i64) -> i64 {
+    let wait = r.backoff_ms
+    r.attempts += 1
+    r.next_retry_ms = now_ms + wait
+    let doubled = r.backoff_ms * 2
+    r.backoff_ms = if (doubled > OBS_RECONNECT_MAX_MS) { OBS_RECONNECT_MAX_MS } else { doubled }
+    wait
+}
+
+pub fn obs_reconnect_should_retry(r: ObsReconnectState, now_ms: i64) -> bool {
+    r.enabled && now_ms >= r.next_retry_ms
+}
+
+// --- OBS WebSocket v5 Auth & Message Codecs ---
+
+/// Compute the OBS WebSocket v5 auth token:
+/// `base64(sha256(base64(sha256(password + salt)) + challenge))`.
+pub fn obs_compute_auth(password: str, salt: str, challenge: str) -> str {
+    let step1 = "${password}${salt}"
+    let h1 = std.crypto.sha256(std.bytes.of_str(step1).view_of())
+    let secret_b64 = pc_tls.ws_base64_encode(h1[0..32])
+    let step2 = "${secret_b64}${challenge}"
+    let h2 = std.crypto.sha256(std.bytes.of_str(step2).view_of())
+    pc_tls.ws_base64_encode(h2[0..32])
+}
+
+pub fn obs_build_identify_json(rpc_version: i64, auth: Option<str>, event_subscriptions: i64) -> str {
+    let rv = if (rpc_version < 1) { 1 } else { rpc_version }
+    if auth is .Some(a) {
+        let qa = json_quote_str(a)
+        "{\"op\":1,\"d\":{\"rpcVersion\":${rv},\"authentication\":${qa},\"eventSubscriptions\":${event_subscriptions}}}"
+    } else {
+        "{\"op\":1,\"d\":{\"rpcVersion\":${rv},\"eventSubscriptions\":${event_subscriptions}}}"
+    }
+}
+
+pub fn obs_build_request_json(request_type: str, request_id: str, data_json: str) -> str {
+    let qrt = json_quote_str(request_type)
+    let qid = json_quote_str(request_id)
+    let dj = data_json.trim()
+    let payload = if (dj.is_empty()) { "{}" } else { dj }
+    "{\"op\":6,\"d\":{\"requestType\":${qrt},\"requestId\":${qid},\"requestData\":${payload}}}"
+}
+
+pub fn obs_parse_op(raw: str) -> i64 {
+    let bytes = std.bytes.of_str(raw)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let op = cur.field("op").as_u64() catch { std.json.Bad { .. } => return -1 }
+    op.to_i64()
+}
+
+pub struct ObsHelloInfo {
+    pub obs_ws_version: str,
+    pub rpc_version: i64,
+    pub auth_salt: str,
+    pub auth_challenge: str,
+}
+
+pub fn obs_parse_hello(raw: str) -> Option<ObsHelloInfo> {
+    let bytes = std.bytes.of_str(raw)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let op = (cur.field("op").as_u64() catch { std.json.Bad { .. } => return .None }).to_i64()
+    if (op != OBS_OP_HELLO) {
+        return .None
+    }
+    let d = cur.field("d") catch { std.json.Bad { .. } => return .None }
+    let ws_ver = cur_str_or(d, "obsWebSocketVersion", "")
+    let rpc_ver = cur_i64_or(d, "rpcVersion", 1)
+    let salt = ""
+    let challenge = ""
+    let auth_opt: Option<std.json.Cursor> = try { .Some(d.field("authentication")?) } catch { std.json.Bad { .. } => .None }
+    if auth_opt is .Some(a) {
+        salt = cur_str_or(a, "salt", "")
+        challenge = cur_str_or(a, "challenge", "")
+    }
+    .Some(ObsHelloInfo {
+        obs_ws_version: ws_ver,
+        rpc_version: if (rpc_ver < 1) { 1 } else { rpc_ver },
+        auth_salt: salt,
+        auth_challenge: challenge,
+    })
+}
+
+pub fn obs_parse_rpc_response(raw: str) -> Option<ObsRpcResponse> {
+    let bytes = std.bytes.of_str(raw)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let op = (cur.field("op").as_u64() catch { std.json.Bad { .. } => return .None }).to_i64()
+    if (op != OBS_OP_REQUEST_RESPONSE) {
+        return .None
+    }
+    let d = cur.field("d") catch { std.json.Bad { .. } => return .None }
+    let rid = cur_str_or(d, "requestId", "")
+    let rtype = cur_str_or(d, "requestType", "")
+    let ok = false
+    let code: i64 = 0
+    let comment = ""
+    let st_opt: Option<std.json.Cursor> = try { .Some(d.field("requestStatus")?) } catch { std.json.Bad { .. } => .None }
+    if st_opt is .Some(st) {
+        ok = cur_bool_or(st, "result", false)
+        code = cur_i64_or(st, "code", 0)
+        comment = cur_str_or(st, "comment", "")
+    }
+    let rd_json = try {
+        let rd_raw = d.field("responseData")?.raw()?
+        std.text.from_utf8_slice(rd_raw)?
+    } catch {
+        std.json.Bad { .. } => "{}"
+        std.Malformed { .. } => "{}"
+    }
+    .Some(ObsRpcResponse {
+        request_id: rid,
+        request_type: rtype,
+        ok,
+        status_code: code,
+        comment,
+        response_data_json: rd_json,
+    })
+}
+
+pub fn obs_parse_event(raw: str) -> Option<ObsEvent> {
+    let bytes = std.bytes.of_str(raw)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let op = (cur.field("op").as_u64() catch { std.json.Bad { .. } => return .None }).to_i64()
+    if (op != OBS_OP_EVENT) {
+        return .None
+    }
+    let d = cur.field("d") catch { std.json.Bad { .. } => return .None }
+    let etype = cur_str_or(d, "eventType", "")
+    if (etype.is_empty()) {
+        return .None
+    }
+    let ed_json = try {
+        let ed_raw = d.field("eventData")?.raw()?
+        std.text.from_utf8_slice(ed_raw)?
+    } catch {
+        std.json.Bad { .. } => "{}"
+        std.Malformed { .. } => "{}"
+    }
+    .Some(ObsEvent {
+        event_type: etype,
+        event_data_json: ed_json,
+    })
+}
+
+// --- Perceptual Cubic Fader Volume Math & v0.2.1 Migration Helpers ---
+
+pub fn obs_round_half_pct(pct: f64) -> f64 {
+    if (!std.f64.is_finite(pct) || pct <= 0.0) {
+        return 0.0
+    }
+    if (pct >= 100.0) {
+        return 100.0
+    }
+    let rounded = std.f64.round(pct * 2.0) / 2.0
+    if (rounded < 0.0) { 0.0 } else if (rounded > 100.0) { 100.0 } else { rounded }
+}
+
+/// Convert OBS perceptual fader percentage (0..100%) to linear amplitude multiplier (0..1) via cubic curve.
+pub fn obs_fader_pct_to_mul(pct: f64) -> f64 {
+    if (!std.f64.is_finite(pct) || pct <= 0.0) {
+        return 0.0
+    }
+    if (pct >= 100.0) {
+        return 1.0
+    }
+    let d = pct / 100.0
+    d * d * d
+}
+
+/// Convert linear amplitude multiplier (0..1) to perceptual fader percentage rounded to 0.5% steps.
+pub fn obs_mul_to_fader_pct(mul: f64) -> f64 {
+    if (!std.f64.is_finite(mul) || mul <= 0.0) {
+        return 0.0
+    }
+    if (mul >= 1.0) {
+        return 100.0
+    }
+    obs_round_half_pct(std.f64.cbrt(mul) * 100.0)
+}
+
+/// Convert legacy OBS dB volume (-100..0) to fader percentage (reuses `pc_deck.obs_db_to_fader_pct`).
+pub fn obs_db_to_fader_pct(db: f64) -> f64 {
+    pc_deck.obs_db_to_fader_pct(db)
+}
+
+/// Convert legacy OBS dB step delta to fader percentage step delta (reuses `pc_deck.obs_step_db_to_step_pct`).
+pub fn obs_step_db_to_step_pct(step_db: f64) -> f64 {
+    pc_deck.obs_step_db_to_step_pct(step_db)
+}
+
+/// Extract volume percentage from OBS `GetInputVolume` / `InputVolumeChanged` response JSON.
+pub fn obs_extract_volume_pct_json(data_json: str) -> Option<f64> {
+    let bytes = std.bytes.of_str(data_json)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let mul_opt: Option<f64> = try { .Some(cur.field("inputVolumeMul")?.as_f64()?) } catch { std.json.Bad { .. } => .None }
+    if mul_opt is .Some(m) {
+        return .Some(obs_mul_to_fader_pct(m))
+    }
+    let db_opt: Option<f64> = try { .Some(cur.field("inputVolumeDb")?.as_f64()?) } catch { std.json.Bad { .. } => .None }
+    if db_opt is .Some(db) {
+        return .Some(obs_db_to_fader_pct(db))
+    }
+    .None
+}
+
+/// Resolve `stepPct` with transparent fallback to legacy `stepDb` (matching Go v0.2.1).
+pub fn obs_resolve_step_pct(settings: Map<str, std.json.Value>) -> f64 {
+    if (settings.contains("stepPct")) {
+        return setting_f64(settings, "stepPct", 5.0)
+    }
+    if (settings.contains("stepDb")) {
+        let db = setting_f64(settings, "stepDb", 2.0)
+        return obs_step_db_to_step_pct(db)
+    }
+    5.0
+}
+
+/// Resolve `targetPct` with transparent fallback to legacy `targetDb` (matching Go v0.2.1).
+pub fn obs_resolve_target_pct(settings: Map<str, std.json.Value>) -> f64 {
+    if (settings.contains("targetPct")) {
+        return obs_round_half_pct(setting_f64(settings, "targetPct", 100.0))
+    }
+    if (settings.contains("targetDb")) {
+        let db = setting_f64(settings, "targetDb", 0.0)
+        return obs_db_to_fader_pct(db)
+    }
+    100.0
+}
+
+/// Normalize legacy `pushAction: "reset_0db"` -> `"reset_100"`.
+pub fn obs_resolve_push_action(settings: Map<str, std.json.Value>) -> str {
+    let raw = setting_str(settings, "pushAction", "toggle_mute")
+    if (raw == "reset_0db") { "reset_100" } else { raw }
+}
+
+/// Format an OBS `f64` safely as JSON (never emits NaN/Inf).
+pub fn obs_json_f64(v: f64) -> str {
+    if (!std.f64.is_finite(v)) { "0" } else { "${v}" }
+}
+
+// --- Live OBS WebSocket v5 Client (pc-tls WsClient) ---
+
+pub struct ObsClient {
+    ws: Option<pc_tls.WsClient>,
+    pub status: ObsClientStatus,
+    pub tracker: ObsRpcTracker,
+    pub reconnect: ObsReconnectState,
+}
+
+pub fn new_obs_client() -> ObsClient {
+    ObsClient {
+        ws: .None,
+        status: obs_status_disconnected(),
+        tracker: new_obs_rpc_tracker(),
+        reconnect: new_obs_reconnect_state(false),
+    }
+}
+
+pub fn obs_client_is_connected(c: ObsClient) -> bool {
+    c.ws.is_some() && c.status.state == .Connected
+}
+
+/// Dial an OBS WebSocket v5 server, handle Hello (op=0), SHA-256 auth challenge-response,
+/// send Identify (op=1), verify Identified (op=2), and optionally query GetVersion.
+pub fn obs_client_connect(
+    mut c: ObsClient,
+    host: str,
+    port: i64,
+    password: str,
+    timeout_ms: i32,
+) needs { pc_tls.TlsSys, std.sys.Net, std.sys.Dns, std.sys.Clock } fails { BuiltinError } {
+    obs_client_disconnect(mut c)
+    let h = if (host.trim().is_empty()) { OBS_DEFAULT_HOST } else { host.trim() }
+    let p = if (port <= 0 || port > 65535) { OBS_DEFAULT_PORT } else { port }
+    let addr = if (h.contains(":")) { "[${h}]:${p}" } else { "${h}:${p}" }
+    let url = "ws://${addr}"
+    c.status = ObsClientStatus {
+        state: .Connecting,
+        address: addr.clone(),
+        obs_version: "",
+        websocket_version: "",
+        last_error: "",
+    }
+    let eff_tmo = if (timeout_ms <= 0) { 5000 } else { timeout_ms }
+    let ws = match pc_tls.WsClient.connect(url, [], eff_tmo) {
+        .Ok(w) => w,
+        .Err(e) => {
+            c.status = ObsClientStatus {
+                state: .Error,
+                address: addr,
+                obs_version: "",
+                websocket_version: "",
+                last_error: e.clone(),
+            }
+            fail builtin_err("connect OBS ${url}: ${e}")
+        },
+    }
+
+    // 1. Wait for op=0 Hello.
+    let hello_opt: Option<ObsHelloInfo> = .None
+    for _ in 0..8 {
+        match ws.recv(eff_tmo) {
+            .Text(txt) => {
+                if obs_parse_hello(txt) is .Some(info) {
+                    hello_opt = .Some(info)
+                    break
+                }
+            },
+            .Closed(msg) => {
+                pc_tls.WsClient.close(move ws)
+                c.status = ObsClientStatus { state: .Error, address: addr, obs_version: "", websocket_version: "", last_error: msg.clone() }
+                fail builtin_err("OBS closed before Hello: ${msg}")
+            },
+            .Error(msg) => {
+                pc_tls.WsClient.close(move ws)
+                c.status = ObsClientStatus { state: .Error, address: addr, obs_version: "", websocket_version: "", last_error: msg.clone() }
+                fail builtin_err("OBS read error waiting for Hello: ${msg}")
+            },
+            .Timeout => break,
+            _ => (),
+        }
+    }
+    let .Some(hello) = hello_opt else {
+        pc_tls.WsClient.close(move ws)
+        let msg = "expected OBS Hello (op 0)"
+        c.status = ObsClientStatus { state: .Error, address: addr, obs_version: "", websocket_version: "", last_error: msg.clone() }
+        fail builtin_err(msg)
+    }
+
+    // 2. Send op=1 Identify (with SHA-256 auth challenge-response if required).
+    let auth_opt: Option<str> = if (!hello.auth_salt.is_empty() && !hello.auth_challenge.is_empty()) {
+        .Some(obs_compute_auth(password, hello.auth_salt, hello.auth_challenge))
+    } else {
+        .None
+    }
+    let identify_json = obs_build_identify_json(hello.rpc_version, auth_opt, OBS_DEFAULT_EVENT_SUBSCRIPTIONS)
+    if (!ws.send_text(identify_json)) {
+        pc_tls.WsClient.close(move ws)
+        let msg = "failed to send OBS Identify"
+        c.status = ObsClientStatus { state: .Error, address: addr, obs_version: "", websocket_version: "", last_error: msg.clone() }
+        fail builtin_err(msg)
+    }
+
+    // 3. Verify op=2 Identified.
+    let identified = false
+    for _ in 0..10 {
+        match ws.recv(eff_tmo) {
+            .Text(txt) => {
+                if (obs_parse_op(txt) == OBS_OP_IDENTIFIED) {
+                    identified = true
+                    break
+                }
+            },
+            .Closed(msg) => {
+                pc_tls.WsClient.close(move ws)
+                let emsg = "OBS authentication failed: ${msg}"
+                c.status = ObsClientStatus { state: .Error, address: addr, obs_version: "", websocket_version: "", last_error: emsg.clone() }
+                fail builtin_err(emsg)
+            },
+            .Error(msg) => {
+                pc_tls.WsClient.close(move ws)
+                c.status = ObsClientStatus { state: .Error, address: addr, obs_version: "", websocket_version: "", last_error: msg.clone() }
+                fail builtin_err("OBS auth read error: ${msg}")
+            },
+            .Timeout => break,
+            _ => (),
+        }
+    }
+    if (!identified) {
+        pc_tls.WsClient.close(move ws)
+        let msg = "OBS did not confirm Identified (op 2)"
+        c.status = ObsClientStatus { state: .Error, address: addr, obs_version: "", websocket_version: "", last_error: msg.clone() }
+        fail builtin_err(msg)
+    }
+
+    let old_ws = std.mem.replace(mut c.ws, .Some(move ws))
+    match move old_ws {
+        .Some(stale) => pc_tls.WsClient.close(move stale),
+        .None => (),
+    }
+    obs_reconnect_on_success(mut c.reconnect)
+    c.status = ObsClientStatus {
+        state: .Connected,
+        address: addr,
+        obs_version: "",
+        websocket_version: hello.obs_ws_version,
+        last_error: "",
+    }
+}
+
+/// Disconnect and fail all pending correlated RPC requests.
+pub fn obs_client_disconnect(mut c: ObsClient) needs { pc_tls.TlsSys, std.sys.Net } {
+    if std.mem.take(mut c.ws) is .Some(ws) {
+        pc_tls.WsClient.close(move ws)
+    }
+    let _ = obs_rpc_fail_all(mut c.tracker, "OBS disconnected")
+    c.status = obs_status_disconnected()
+}
+
+/// Consume and cleanly close an `ObsClient`, releasing any active WebSocket handle.
+pub fn obs_client_close(move c: ObsClient) needs { pc_tls.TlsSys, std.sys.Net } {
+    if move c.ws is .Some(ws) {
+        pc_tls.WsClient.close(move ws)
+    }
+}
+
+/// Send a correlated OBS WebSocket v5 request and wait for its matching op=7 RequestResponse.
+/// Any interleaved op=5 events received while waiting are returned in the second tuple element.
+pub fn obs_client_call(
+    mut c: ObsClient,
+    request_type: str,
+    data_json: str,
+    timeout_ms: i32,
+) -> (ObsRpcResponse, Vec<ObsEvent>) needs { pc_tls.TlsSys, std.sys.Net, std.sys.Clock } fails { BuiltinError } {
+    let events: Vec<ObsEvent> = []
+    let .Some(ws) = std.mem.take(mut c.ws) else {
+        fail builtin_err("OBS is not connected")
+    }
+    let eff_tmo = if (timeout_ms <= 0) { 5000 } else { timeout_ms }
+    let now_ms = (std.sys.Clock.now() / 1_000_000).to_i64()
+    let rid = obs_rpc_register(mut c.tracker, request_type, now_ms, eff_tmo.to_i64())
+    let payload = obs_build_request_json(request_type, rid, data_json)
+    if (!ws.send_text(payload)) {
+        let old = std.mem.replace(mut c.ws, .Some(move ws))
+        match move old {
+            .Some(stale) => pc_tls.WsClient.close(move stale),
+            .None => (),
+        }
+        let _ = c.tracker.pending.remove(rid)
+        let addr = c.status.address.clone()
+        c.status = ObsClientStatus {
+            state: .Error,
+            address: addr,
+            obs_version: "",
+            websocket_version: "",
+            last_error: "send failed for ${request_type}",
+        }
+        fail builtin_err("send OBS request ${request_type} failed")
+    }
+
+    let got_resp: Option<ObsRpcResponse> = .None
+    let call_err: Option<str> = .None
+    let ws_closed = false
+    for _ in 0..32 {
+        match ws.recv(eff_tmo) {
+            .Text(txt) => {
+                if obs_parse_event(txt) is .Some(ev) {
+                    events.push(ev)
+                    continue
+                }
+                if obs_parse_rpc_response(txt) is .Some(resp) {
+                    let _ = obs_rpc_complete(mut c.tracker, resp)
+                    if (resp.request_id == rid) {
+                        got_resp = .Some(resp)
+                        break
+                    }
+                }
+            },
+            .Closed(msg) => {
+                ws_closed = true
+                let _ = obs_rpc_fail_all(mut c.tracker, msg)
+                c.status = ObsClientStatus {
+                    state: .Error,
+                    address: c.status.address.clone(),
+                    obs_version: "",
+                    websocket_version: "",
+                    last_error: msg.clone(),
+                }
+                call_err = .Some("OBS connection closed: ${msg}")
+                break
+            },
+            .Error(msg) => {
+                let _ = c.tracker.pending.remove(rid)
+                call_err = .Some("OBS read error: ${msg}")
+                break
+            },
+            .Timeout => {
+                let _ = c.tracker.pending.remove(rid)
+                call_err = .Some("OBS request ${request_type} timed out")
+                break
+            },
+            _ => (),
+        }
+    }
+    if (ws_closed) {
+        pc_tls.WsClient.close(move ws)
+    } else {
+        let old = std.mem.replace(mut c.ws, .Some(move ws))
+        match move old {
+            .Some(stale) => pc_tls.WsClient.close(move stale),
+            .None => (),
+        }
+    }
+    if call_err is .Some(msg) {
+        fail builtin_err(msg)
+    }
+    let .Some(resp) = got_resp else {
+        let _ = c.tracker.pending.remove(rid)
+        fail builtin_err("OBS request ${request_type} exceeded receive frame limit")
+    }
+    if (!resp.ok) {
+        let comment = if (resp.comment.is_empty()) { "request failed" } else { resp.comment.clone() }
+        fail builtin_err("OBS request ${request_type} error (${resp.status_code}): ${comment}")
+    }
+    (resp, events)
+}

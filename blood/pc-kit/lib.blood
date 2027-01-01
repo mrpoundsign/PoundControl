@@ -1,0 +1,12 @@
+namespace pc_kit
+
+// PoundControl Obsidian Slate UI kit:
+// - tokens.blood: colors, contrast/hex helpers, spacing/radii, typography, Style builders
+// - icons.blood: crisp pure-Blood vector icons (ui.canvas)
+// - qr.blood: pure-Blood QR encoder (Versions 1-6, Byte mode, ECC L) + banded renderer
+// - widgets.blood: Studio buttons, tabs, inputs, dropdowns, deck key tile (standard & borderless
+//   full_bleed_art), rotary dial tile, collapsible action catalog group, modals, confirms, toasts
+
+pub fn version() -> str {
+    "0.3.0"
+}

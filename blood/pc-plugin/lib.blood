@@ -1,0 +1,8 @@
+namespace pc_plugin
+
+// Unified Plugin, Provider, Action, ActionSchema, Runtime, and Registry abstractions
+// shared across built-in Blood plugins, Elgato .sdPlugin hosts, and wazero/wasmtime WASM plugins.
+
+pub fn version() -> str {
+    "0.3.0"
+}

@@ -1,0 +1,305 @@
+namespace pc_pluginmgr
+
+// GitHub Releases application update checker (offline-testable JSON parser,
+// SemVer comparison, OS/arch asset selection, and SHA256SUMS.txt parser).
+
+pub const DEFAULT_GITHUB_API_BASE: str = "https://api.github.com"
+
+/// One downloadable asset attached to a GitHub Release.
+@derive(std.Eq, std.Show, std.Json)
+pub struct ReleaseAsset {
+    pub name: str = "",
+    @std.Json(rename: "browser_download_url")
+    pub browser_download_url: str = "",
+    pub size: u64 = 0,
+    @std.Json(rename: "content_type", omit_empty)
+    pub content_type: str = "",
+    @std.Json(omit_empty)
+    pub digest: str = "",
+}
+
+/// Deep-clone a `ReleaseAsset`.
+pub fn clone_release_asset(a: ReleaseAsset) -> ReleaseAsset {
+    ReleaseAsset {
+        name: a.name.clone(),
+        browser_download_url: a.browser_download_url.clone(),
+        size: a.size,
+        content_type: a.content_type.clone(),
+        digest: a.digest.clone(),
+    }
+}
+
+/// Parsed GitHub `/releases/latest` response.
+@derive(std.Eq, std.Show, std.Json)
+pub struct ReleaseInfo {
+    @std.Json(rename: "tag_name")
+    pub tag_name: str = "",
+    pub version: str = "",
+    pub name: str = "",
+    pub body: str = "",
+    @std.Json(rename: "html_url", omit_empty)
+    pub html_url: str = "",
+    pub draft: bool = false,
+    pub prerelease: bool = false,
+    @std.Json(rename: "published_at", omit_empty)
+    pub published_at: str = "",
+    pub assets: Vec<ReleaseAsset> = [],
+}
+
+/// Result of comparing the current app version against a GitHub Release.
+@derive(std.Eq, std.Show)
+pub enum AppUpdateStatus {
+    UpToDate { current: str, latest: str }
+    UpdateAvailable {
+        current: str,
+        latest: str,
+        release_name: str,
+        release_notes: str,
+        html_url: str,
+        asset: Option<ReleaseAsset>,
+        expected_sha256: str,
+    }
+    Skipped { reason: str }
+    Error { message: str }
+}
+
+/// Build the GitHub REST API URL for a repository's latest release.
+pub fn latest_release_api_url(api_base: str, owner: str, repo: str) -> str {
+    let base = api_base.trim()
+    if (base.is_empty()) {
+        base = DEFAULT_GITHUB_API_BASE
+    }
+    while (base.ends_with("/")) {
+        base = base[0..(base.len() - 1)].clone()
+    }
+    "$base/repos/$owner/$repo/releases/latest"
+}
+
+/// Parse a GitHub Releases API JSON payload into `ReleaseInfo`.
+/// Normalizes `version` from `tag_name` and strips any `"sha256:"` prefix from asset digests.
+pub fn parse_github_release_json(raw_json: str) -> ReleaseInfo fails { PluginMgrError } {
+    if (raw_json.trim().is_empty()) {
+        fail .InvalidJson { detail: "empty GitHub release JSON" }
+    }
+    let rel: ReleaseInfo = std.json.decode(raw_json) catch {
+        e => fail .InvalidJson { detail: "parse GitHub release JSON: ${e.format()}" }
+    }
+    rel.tag_name = rel.tag_name.trim()
+    if (rel.version.trim().is_empty()) {
+        rel.version = normalize_version(rel.tag_name)
+    } else {
+        rel.version = normalize_version(rel.version)
+    }
+    rel.name = rel.name.trim()
+    rel.body = rel.body.trim()
+    rel.html_url = rel.html_url.trim()
+    for i in 0..rel.assets.len() {
+        rel.assets[i].name = rel.assets[i].name.trim()
+        rel.assets[i].browser_download_url = rel.assets[i].browser_download_url.trim()
+        let d = rel.assets[i].digest.trim()
+        if (ascii_lower(d).starts_with("sha256:")) {
+            d = d[7..d.len()].trim()
+        }
+        rel.assets[i].digest = ascii_lower(d)
+    }
+    rel
+}
+
+/// Parse a standard `SHA256SUMS.txt` file into `Map<filename, lowercase_hex_sha256>`.
+pub fn parse_sha256_sums(checksums_text: str) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    let lines = checksums_text.lines()
+    for i in 0..lines.len() {
+        let line = lines[i].trim()
+        if (line.is_empty() || line.starts_with("#")) {
+            continue
+        }
+        let sp = line.find(" ") catch { NotFound => continue }
+        let hash = ascii_lower(line[0..sp].trim())
+        if (hash.len() != 64) {
+            continue
+        }
+        let rest = line[(sp + 1)..line.len()].trim()
+        if (rest.starts_with("*")) {
+            rest = rest[1..rest.len()].trim()
+        }
+        if (rest.starts_with("./")) {
+            rest = rest[2..rest.len()].trim()
+        }
+        if (!rest.is_empty()) {
+            out.insert(rest, hash)
+        }
+    }
+    out
+}
+
+priv fn is_metadata_asset(lower_name: str) -> bool {
+    lower_name.ends_with(".sha256")
+        || lower_name.ends_with(".sha256sum")
+        || lower_name.ends_with(".sha512")
+        || lower_name.ends_with(".txt")
+        || lower_name.ends_with(".sig")
+        || lower_name.ends_with(".asc")
+        || lower_name.ends_with(".json")
+}
+
+priv fn asset_matches_arch(lower_name: str, arch_name: str) -> bool {
+    let arch = ascii_lower(arch_name)
+    let is_amd64 = arch == "amd64" || arch == "x86_64" || arch == "x64"
+    let is_arm64 = arch == "arm64" || arch == "aarch64"
+
+    let mentions_amd64 = lower_name.contains("amd64") || lower_name.contains("x86_64") || lower_name.contains("x64")
+    let mentions_arm64 = lower_name.contains("arm64") || lower_name.contains("aarch64")
+
+    if (is_amd64) {
+        return mentions_amd64 || !mentions_arm64
+    }
+    if (is_arm64) {
+        return mentions_arm64
+    }
+    true
+}
+
+priv fn asset_matches_os(lower_name: str, os_name: str) -> bool {
+    let os = ascii_lower(os_name)
+    if (os == "windows") {
+        return lower_name.contains("windows") || lower_name.contains("win64") || lower_name.contains("-win-") || lower_name.contains("_win_") || lower_name.ends_with(".exe") || lower_name.ends_with(".msi")
+    }
+    if (os == "linux") {
+        return lower_name.contains("linux") || lower_name.ends_with(".appimage") || lower_name.ends_with(".deb") || lower_name.ends_with(".rpm")
+    }
+    if (os == "darwin" || os == "macos") {
+        return lower_name.contains("darwin") || lower_name.contains("macos") || lower_name.contains("mac-") || lower_name.ends_with(".dmg")
+    }
+    false
+}
+
+priv fn score_asset(lower_name: str, os_name: str, arch_name: str) -> i64 {
+    let os = ascii_lower(os_name)
+    let score: i64 = 0
+    if (asset_matches_os(lower_name, os)) {
+        score += 10
+    }
+    if (asset_matches_arch(lower_name, arch_name)) {
+        let arch = ascii_lower(arch_name)
+        if ((arch == "amd64" || arch == "x86_64") && (lower_name.contains("amd64") || lower_name.contains("x86_64") || lower_name.contains("x64"))) {
+            score += 6
+        } else if ((arch == "arm64" || arch == "aarch64") && (lower_name.contains("arm64") || lower_name.contains("aarch64"))) {
+            score += 6
+        } else {
+            score += 2
+        }
+    }
+    if (os == "windows") {
+        if (lower_name.contains("setup") || lower_name.contains("installer")) {
+            score += 5
+        }
+        if (lower_name.ends_with(".exe")) {
+            score += 4
+        } else if (lower_name.ends_with(".msi")) {
+            score += 3
+        } else if (lower_name.ends_with(".zip")) {
+            score += 2
+        }
+    } else if (os == "linux") {
+        if (lower_name.ends_with(".appimage")) {
+            score += 5
+        } else if (lower_name.ends_with(".tar.gz") || lower_name.ends_with(".tgz")) {
+            score += 4
+        } else if (lower_name.ends_with(".deb")) {
+            score += 3
+        }
+    } else if (os == "darwin" || os == "macos") {
+        if (lower_name.ends_with(".dmg")) {
+            score += 5
+        } else if (lower_name.ends_with(".zip")) {
+            score += 4
+        } else if (lower_name.ends_with(".tar.gz") || lower_name.ends_with(".tgz")) {
+            score += 3
+        }
+    }
+    score
+}
+
+/// Select the best downloadable release asset for `(os_name, arch_name)`,
+/// skipping checksum/signature/metadata files.
+pub fn select_platform_asset(
+    assets: [ReleaseAsset],
+    os_name: str,
+    arch_name: str,
+) -> Option<ReleaseAsset> {
+    let best_idx: Option<u64> = .None
+    let best_score: i64 = 0
+
+    for i in 0..assets.len() {
+        let a = assets[i]
+        let lower_name = ascii_lower(a.name.trim())
+        if (lower_name.is_empty() || a.browser_download_url.trim().is_empty()) {
+            continue
+        }
+        if (is_metadata_asset(lower_name)) {
+            continue
+        }
+        if (!asset_matches_os(lower_name, os_name) || !asset_matches_arch(lower_name, arch_name)) {
+            continue
+        }
+        let sc = score_asset(lower_name, os_name, arch_name)
+        if (best_idx.is_none() || sc > best_score) {
+            best_idx = .Some(i)
+            best_score = sc
+        }
+    }
+
+    match best_idx {
+        .Some(idx) => .Some(clone_release_asset(assets[idx])),
+        .None => .None,
+    }
+}
+
+/// Check for an app update offline from GitHub Release JSON and optional `SHA256SUMS.txt`.
+pub fn check_app_update_from_json(
+    current_version: str,
+    release_json: str,
+    checksums_text: str,
+    os_name: str,
+    arch_name: str,
+) -> AppUpdateStatus {
+    let rel = parse_github_release_json(release_json) catch {
+        e => return .Error { message: pluginmgr_error_message(e) }
+    }
+    if (rel.draft) {
+        return .Skipped { reason: "release is a draft" }
+    }
+    if (rel.prerelease) {
+        return .Skipped { reason: "release is a prerelease" }
+    }
+    let cur = normalize_version(current_version)
+    let latest = normalize_version(rel.version)
+    if (latest.is_empty()) {
+        return .Error { message: "release missing version/tag_name" }
+    }
+    if (!is_newer_version(latest, cur)) {
+        return .UpToDate { current: cur, latest }
+    }
+
+    let asset = select_platform_asset(rel.assets.view_of(), os_name, arch_name)
+    let sums = parse_sha256_sums(checksums_text)
+    let expected_sha = ""
+    if (asset is .Some(a)) {
+        if (sums.lookup(a.name) is .Some(h)) {
+            expected_sha = h
+        } else if (!a.digest.is_empty()) {
+            expected_sha = a.digest.clone()
+        }
+    }
+
+    .UpdateAvailable {
+        current: cur,
+        latest,
+        release_name: rel.name,
+        release_notes: rel.body,
+        html_url: rel.html_url,
+        asset,
+        expected_sha256: expected_sha,
+    }
+}

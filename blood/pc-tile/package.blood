@@ -1,0 +1,12 @@
+Package {
+    name: "pc_tile"
+    version: "0.3.0"
+    deps: [
+        Dep { name: "pc-deck", source: .Path { path: "../pc-deck" } }
+        Dep { name: "pc-plugin", source: .Path { path: "../pc-plugin" } }
+        Dep { name: "image", source: .Blood }
+        Dep { name: "svg", source: .Blood }
+        Dep { name: "zip", source: .Blood }
+        Dep { name: "crypto", source: .Blood }
+    ]
+}

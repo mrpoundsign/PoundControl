@@ -1,0 +1,168 @@
+namespace pc_deck
+
+// Core domain types for PoundControl surfaces, grids, slots, and controllers.
+
+/// Current persisted configuration schema version.
+pub const CURRENT_SCHEMA_VERSION: i64 = 1
+
+/// Maximum supported grid columns or rows.
+pub const MAX_GRID_DIM: i64 = 16
+
+/// Maximum supported rotary encoder dials per profile.
+pub const MAX_DIALS: i64 = 16
+
+/// Domain error returned by deck validation, parsing, and persistence operations.
+@derive(std.Eq, std.Show)
+pub struct DeckError {
+    pub message: str
+}
+
+/// Construct a DeckError with a descriptive message.
+pub fn deck_err(message: str) -> DeckError {
+    DeckError { message: message.clone() }
+}
+
+/// Physical or virtual input control kind for an action slot.
+@derive(std.Eq, Copy, std.Show, std.Json)
+pub enum ControllerType {
+    @std.Json(rename: "Keypad")
+    Keypad,
+    @std.Json(rename: "Encoder")
+    Encoder,
+}
+
+impl std.Default for ControllerType {
+    fn default() -> ControllerType {
+        .Keypad
+    }
+}
+
+/// Return the canonical wire string ("Keypad" or "Encoder").
+pub fn controller_type_str(c: ControllerType) -> str {
+    match c {
+        .Keypad => "Keypad",
+        .Encoder => "Encoder",
+    }
+}
+
+/// Parse a controller type from its wire string.
+pub fn parse_controller_type(raw: str) -> ControllerType fails { DeckError } {
+    let s = raw.trim()
+    if (s == "Keypad") {
+        return .Keypad
+    }
+    if (s == "Encoder") {
+        return .Encoder
+    }
+    fail deck_err("unknown controller type '$raw'")
+}
+
+/// Identifies where a deck UI or hardware surface is rendered.
+@derive(std.Eq, Copy, std.Show, std.Json)
+pub enum SurfaceKind {
+    @std.Json(rename: "virtual_desktop")
+    VirtualDesktop,
+    @std.Json(rename: "web_remote")
+    WebRemote,
+    @std.Json(rename: "hardware")
+    Hardware,
+}
+
+/// Return the canonical wire string for a SurfaceKind.
+pub fn surface_kind_str(k: SurfaceKind) -> str {
+    match k {
+        .VirtualDesktop => "virtual_desktop",
+        .WebRemote => "web_remote",
+        .Hardware => "hardware",
+    }
+}
+
+/// Rectangular button matrix dimensions of a deck page.
+@derive(std.Eq, Copy, std.Show, std.Json)
+pub struct GridSize {
+    pub cols: i64,
+    pub rows: i64,
+}
+
+/// Standard 5x3 (15-key) deck layout.
+pub fn default_grid() -> GridSize {
+    GridSize { cols: 5, rows: 3 }
+}
+
+/// Verify grid dimensions are positive and within [1, 16].
+pub fn validate_grid(g: GridSize) fails { DeckError } {
+    if (g.cols <= 0 || g.rows <= 0) {
+        fail deck_err("grid columns and rows must both be positive")
+    }
+    if (g.cols > MAX_GRID_DIM || g.rows > MAX_GRID_DIM) {
+        fail deck_err("grid dimensions ${g.cols}x${g.rows} exceed maximum supported size (16x16)")
+    }
+}
+
+/// Total number of keypad slots in the grid, or 0 if invalid.
+pub fn grid_total_slots(g: GridSize) -> i64 {
+    if (g.cols <= 0 || g.rows <= 0) {
+        return 0
+    }
+    g.cols * g.rows
+}
+
+/// Report whether coordinates fall inside grid bounds.
+pub fn grid_contains(g: GridSize, c: Coordinates) -> bool {
+    c.row >= 0 && c.col >= 0 && c.row < g.rows && c.col < g.cols
+}
+
+/// Zero-indexed keypad coordinate on a deck grid.
+@derive(std.Eq, Copy, std.Show, std.Json)
+pub struct Coordinates {
+    pub row: i64,
+    pub col: i64,
+}
+
+/// Canonical string key ("row,col") for indexing slot maps.
+pub fn slot_key(c: Coordinates) -> str {
+    "${c.row},${c.col}"
+}
+
+/// Parse a canonical "row,col" slot key into Coordinates.
+pub fn parse_slot_key(key: str) -> Coordinates fails { DeckError } {
+    let trimmed = key.trim()
+    let parts = trimmed.split(",")
+    if (parts.len() != 2) {
+        fail deck_err("invalid slot key '$key'")
+    }
+    let row = std.num.parse_i64(parts[0].trim()) catch {
+        _ => fail deck_err("invalid row in slot key '$key'")
+    }
+    let col = std.num.parse_i64(parts[1].trim()) catch {
+        _ => fail deck_err("invalid col in slot key '$key'")
+    }
+    Coordinates { row, col }
+}
+
+/// Canonical string key ("0", "1", ...) for indexing dial maps (matches Go map[int]*SlotConfig JSON).
+pub fn dial_key(index: i64) -> str {
+    "$index"
+}
+
+/// Parse a decimal dial index key and reject negative values.
+pub fn parse_dial_key(key: str) -> i64 fails { DeckError } {
+    let trimmed = key.trim()
+    let idx = std.num.parse_i64(trimmed) catch {
+        _ => fail deck_err("invalid dial key '$key'")
+    }
+    if (idx < 0) {
+        fail deck_err("negative dial index $idx")
+    }
+    idx
+}
+
+/// Describes an active deck surface attached to the engine.
+@derive(std.Eq, std.Show, std.Json)
+pub struct SurfaceInfo {
+    pub id: str,
+    pub name: str,
+    pub kind: SurfaceKind,
+    pub grid: GridSize,
+    pub dials: i64,
+}

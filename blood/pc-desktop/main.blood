@@ -1,0 +1,474 @@
+namespace pc_desktop
+
+// PoundControl Native Desktop Studio & Virtual Deck (Blood v0.0.26 + pkg/ui).
+// CLI Modes:
+//   (none)               -> Launch native Obsidian Slate desktop GUI window (1280x860)
+//   --screenshot <dir>   -> Render all 10 deterministic offline docshots as PNG files
+//   --smoke              -> Headless offline E2E verification across all Blood subsystems
+
+pub fn any_dropdown_open(s: DesktopState) -> bool {
+    !(s.open_dropdown is .None) || !s.open_plugin_select_key.is_empty()
+}
+
+pub fn draw_desktop(s: DesktopState, mut v: ui.View<DesktopMsg>) {
+    let root_st = v.style(ui.Style { bg: .Some(pc_kit.bg()) })
+    v.key(.Escape, ui.Mods {}, .HandleEscape)
+    v.key(.F { n: 12 }, ui.Mods {}, .Tick)
+
+    v.stack("root", ui.Box.fill().with_style(root_st)) { mut v =>
+        // Mount dropdown backdrop FIRST inside root v.stack so overlay:true z-orders
+        // ABOVE main content and BELOW open dropdown menus!
+        pc_kit.dropdown_backdrop(mut v, "dd_backdrop", any_dropdown_open(s), .CloseDropdowns)
+
+        if (s.popout_mode) {
+            draw_popout_pad_view(s, mut v)
+        } else {
+            v.col("shell", ui.Box.fill()) { mut v =>
+                draw_header_and_nav(s, mut v)
+                v.col("body", ui.Box.fill()) { mut v =>
+                    match (s.active_tab) {
+                        .Control => draw_studio_deck_view(s, mut v)
+                        .Plugins => draw_plugins_overview(s, mut v)
+                        .Settings => draw_settings_view(s, mut v)
+                    }
+                }
+                draw_status_bar(s, mut v)
+            }
+        }
+
+        draw_active_modal(s, mut v)
+
+        if (!s.toast_msg.is_empty()) {
+            pc_kit.toast(mut v, "toast", s.toast_msg, s.toast_is_err, .DismissToast)
+        }
+    }
+}
+
+fn out_line(msg: str) needs { std.sys.Stdio } {
+    let _ = try {
+        std.sys.Stdio.write_out(std.bytes.of_str("${msg}\n").view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+fn save_shot_png(
+    mut s: DesktopState,
+    out_dir: str,
+    name: str,
+    width: u64,
+    height: u64,
+) -> bool needs { ui.WindowHost, std.sys.Fs, std.sys.Stdio, pc_platform.PlatformDriverSys } {
+    let sh = ui.Window.open(
+        width.to_f32(),
+        height.to_f32(),
+        "PoundControl-shot",
+        ui.tokens.Theme.Dark,
+        ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x },
+    )
+    if (!sh.is_open()) {
+        out_line("SCREENSHOT_OPEN_FAIL: ${name}")
+        return false
+    }
+    defer sh.close()
+
+    let w = ui.Scene.open<DesktopMsg>(4096, width.to_f32(), height.to_f32())
+    defer w.close()
+    sync_icon_textures(mut sh, mut s, "")
+    let _ = w.step_host_with(s, mut sh, draw_desktop)
+    let us = sh.flush_sync(w.slab.v.decl.bytes.view_of(), .Rebuild(.Msg), false)
+    let nbytes = width * height * 4u64
+    let px: buf<u8> = std.buf.filled<u8>(nbytes, 0u8)
+    let got = {
+        let dst: [u8] = std.buf.slice_mut<u8>(mut px, 0u64, nbytes)
+        sh.read_pixels(mut dst)
+    }
+    if (got != nbytes) {
+        out_line("SCREENSHOT_READ_FAIL: ${name} got=${got} expected=${nbytes}")
+        return false
+    }
+    let rgba: Vec<u8> = Vec.with_capacity(nbytes)
+    let total_px = width * height
+    for i: u64 in 0..total_px {
+        let off = i * 4u64
+        rgba.push(px[off + 2u64])
+        rgba.push(px[off + 1u64])
+        rgba.push(px[off + 0u64])
+        rgba.push(255u8)
+    }
+    let img = image.Image { w: width.to_u32(), h: height.to_u32(), pixels: rgba }
+    let png_res: Result<Vec<u8>, image.Error> = try {
+        .Ok(image.png_encode(img)?)
+    } catch { err => .Err(err) }
+    match (move png_res) {
+        .Ok(png_bytes) => {
+            let path = "${out_dir}/${name}.png"
+            let wr: Result<(), std.sys.IoError> = try {
+                std.sys.Fs.write(path, png_bytes)?
+                .Ok(())
+            } catch { err => .Err(err) }
+            match (wr) {
+                .Ok(()) => {
+                    out_line("SCREENSHOT_OK: ${path} (${width}x${height}, us=${us})")
+                    true
+                }
+                .Err(_) => {
+                    out_line("SCREENSHOT_WRITE_FAIL: ${path}")
+                    false
+                }
+            }
+        }
+        .Err(_) => {
+            out_line("SCREENSHOT_PNG_ENCODE_FAIL: ${name}")
+            false
+        }
+    }
+}
+
+pub fn run_screenshots(out_dir: str) -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Stdio, pc_platform.PlatformDriverSys } {
+    let _ = try { std.sys.Fs.make_dir_all(out_dir)?; true } catch {
+        std.sys.IoError { .. } => false
+    }
+    let ok = true
+    let w: u64 = 1280u64
+    let h: u64 = 860u64
+
+    let s1 = docshots_fixture()
+    ok = save_shot_png(mut s1, out_dir, "studio-deck", w, h) && ok
+
+    let s2 = docshots_fixture()
+    s2.popout_mode = true
+    s2.compact_window = true
+    ok = save_shot_png(mut s2, out_dir, "popout-pad", 820u64, 680u64) && ok
+
+    let s3 = docshots_fixture()
+    s3.active_modal = .MultiAction
+    ok = save_shot_png(mut s3, out_dir, "multi-action-editor", w, h) && ok
+
+    let s4 = docshots_fixture()
+    s4.active_tab = .Settings
+    s4.settings_tab = .General
+    ok = save_shot_png(mut s4, out_dir, "settings-general", w, h) && ok
+
+    let s5 = docshots_fixture()
+    s5.active_tab = .Settings
+    s5.settings_tab = .Obs
+    ok = save_shot_png(mut s5, out_dir, "settings-obs", w, h) && ok
+
+    let s6 = docshots_fixture()
+    s6.active_tab = .Settings
+    s6.settings_tab = .WebDeck
+    ok = save_shot_png(mut s6, out_dir, "settings-webdeck", w, h) && ok
+
+    let s7 = docshots_fixture()
+    s7.active_tab = .Settings
+    s7.settings_tab = .IconPacks
+    ok = save_shot_png(mut s7, out_dir, "settings-icon-packs", w, h) && ok
+
+    let s8 = docshots_fixture()
+    s8.active_tab = .Plugins
+    ok = save_shot_png(mut s8, out_dir, "plugins-overview", w, h) && ok
+
+    let s9 = docshots_fixture()
+    s9.active_tab = .Plugins
+    s9.active_modal = .CuratedPlugins
+    ok = save_shot_png(mut s9, out_dir, "curated-plugins-dialog", w, h) && ok
+
+    let s10 = docshots_fixture()
+    s10.active_modal = .IconPicker
+    ok = save_shot_png(mut s10, out_dir, "icon-picker-dialog", w, h) && ok
+
+    let s11 = docshots_fixture()
+    s11.active_tab = .Settings
+    s11.settings_tab = .PluginConfig
+    s11.selected_plugin_cfg_uuid = "com.github.mrpoundsign.towncrier.wasm"
+    ok = save_shot_png(mut s11, out_dir, "settings-plugin-config", w, h) && ok
+
+    if (ok) { 0u8 } else { 1u8 }
+}
+
+pub fn main() -> u8 {
+    provide {
+        ui.WindowHost,
+        std.sys.Host,
+        pc_tls.TlsSys,
+        pc_secrets.SecretsSys,
+        pc_audio.WinAudioSys,
+        pc_audio.PulseAudioSys,
+        pc_audio.AudioCodecSys,
+        pc_platform.HotkeySys,
+        pc_platform.ScreenLockSys,
+        pc_platform.SingleInstanceSys,
+        pc_platform.PlatformDriverSys,
+        pc_platform.TraySys,
+        pc_platform.WebView2Sys,
+        pc_wasm.WasmSys,
+    } {
+        let args = std.os.args()
+        let start_minimized_cli = false
+        let i: u64 = 0u64
+        while (i < args.len()) {
+            let arg = args[i]
+            if (arg == "--screenshot") {
+                let out_dir = if (i + 1u64 < args.len()) { args[i + 1u64].clone() } else { "screenshots" }
+                return run_screenshots(out_dir)
+            }
+            if (arg == "--smoke") {
+                return run_smoke()
+            }
+            if (arg == "--minimized") {
+                start_minimized_cli = true
+            }
+            i += 1u64
+        }
+
+        // Single-instance guard (no-op on unsupported platforms)
+        let _ = pc_app.single_instance_try_lock("PoundControl_Blood_SingleInstance")
+
+        let host_os = match std.path.host_flavor() {
+            .Windows => "windows"
+            .Posix => "linux"
+        }
+        let ctrl_res: Result<pc_app.AppController, pc_app.AppError> = try {
+            .Ok(pc_app.new_app_controller_from_dir("", "PoundControl", host_os, false)?)
+        } catch {
+            err => .Err(err)
+        }
+        let ctrl = match (move ctrl_res) {
+            .Ok(c) => c
+            .Err(pc_app.AppError { message }) => {
+                out_line("WARN: file config load failed ($message); falling back to in-memory")
+                pc_app.new_app_controller_memory(.None, "PoundControl", .None) catch {
+                    pc_app.AppError { message: m2 } => {
+                        out_line("ERROR: failed to init controller: $m2")
+                        pc_app.single_instance_unlock()
+                        return 2u8
+                    }
+                }
+            }
+        }
+
+        if (!ctrl.paths.config_dir.is_empty()) {
+            let flavor = std.path.host_flavor()
+            let logs_dir = std.path.join_in(flavor, ctrl.paths.config_dir, "logs")
+            let _ = try { std.sys.Fs.make_dir_all(logs_dir)?; true } catch {
+                std.sys.IoError { .. } => false
+            }
+            let err_log = std.path.join_in(flavor, logs_dir, "poundcontrol-blood-stderr.log")
+            let _ = pc_platform.redirect_gui_stderr_to(err_log)
+        }
+
+        ctrl.startup_discover()
+        let s = docshots_fixture()
+        let init_now_ms = std.sys.Clock.now() / 1_000_000u64
+        sync_state_from_controller(mut s, ctrl, init_now_ms)
+        hydrate_plugin_config_secrets(mut s, mut ctrl)
+        sync_inspector_from_selection(mut s)
+
+        let sh = ui.Window.open(1280.0, 860.0, "PoundControl (Blood)", ui.tokens.Theme.Dark, ui.SurfaceMode.Standard {})
+        if (!sh.is_open()) {
+            out_line("ERROR: failed to open desktop window")
+            pc_app.controller_close(move ctrl)
+            pc_app.single_instance_unlock()
+            return 2u8
+        }
+        let _ = pc_platform.tray_start("PoundControl (Blood)")
+        let _ = pc_platform.attach_window_tray("PoundControl (Blood)", s.keep_in_tray_on_close, start_minimized_cli || s.start_minimized_to_tray)
+        sync_icon_textures(mut sh, mut s, ctrl.paths.config_dir)
+
+        let scene = ui.Scene.open<DesktopMsg>(4096, 1280.0, 860.0)
+        let empty_ev = ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 }
+        let host_evs: buf<ui.engine.HostEvent> = std.buf.filled<ui.engine.HostEvent>(32u64, empty_ev)
+        let pad_evs: buf<ui.engine.HostEvent> = std.buf.filled<ui.engine.HostEvent>(32u64, empty_ev)
+        let outline_text = ui.OutlineText {}
+        let loop_alive = true
+
+        let pad_win: Option<ui.Window> = .None
+        let pad_scene: Option<ui.Scene<DesktopMsg>> = .None
+        let pad_state = docshots_fixture()
+        pad_state.popout_mode = true
+        pad_state.compact_window = true
+        pad_state.icon_textures = Map.new()
+        pad_state.icon_failed = Set.new()
+
+        while (loop_alive && sh.is_open() && !s.want_quit) {
+            let want_open_pad = false
+            let want_toggle_pad = false
+
+            match pc_platform.tray_poll_event() {
+                .ShowWindow => {
+                    let _ = pc_platform.show_main_window()
+                    scene.invalidate()
+                }
+                .OpenPopoutPad => {
+                    want_open_pad = true
+                }
+                .Quit => {
+                    s.want_quit = true
+                }
+                .None => ()
+            }
+
+            let ticked = ctrl.tick()
+            if (ticked) {
+                let tick_now_ms = std.sys.Clock.now() / 1_000_000u64
+                sync_state_from_controller(mut s, ctrl, tick_now_ms)
+                sync_icon_textures(mut sh, mut s, ctrl.paths.config_dir)
+                scene.invalidate()
+                if (pad_win.is_some() && pad_scene.is_some()) {
+                    let prev_pw = std.mem.replace(mut pad_win, .None)
+                    let prev_psc = std.mem.replace(mut pad_scene, .None)
+                    if (prev_pw is .Some(pw) && prev_psc is .Some(psc)) {
+                        sync_state_from_controller(mut pad_state, ctrl, tick_now_ms)
+                        pad_state.popout_mode = true
+                        pad_state.compact_window = true
+                        sync_icon_textures(mut pw, mut pad_state, ctrl.paths.config_dir)
+                        psc.invalidate()
+                        pad_win = .Some(move pw)
+                        pad_scene = .Some(move psc)
+                    }
+                }
+            }
+
+            ui.engine.sync_field_clipboard_out(mut scene, sh.host_handle())
+            let fk = scene.step_host_with(s, mut sh, draw_desktop)
+            let active = scene.wants_frame()
+            if (!(fk is ui.engine.FrameKind.Idle) || sh.has_pending_submit() || active) {
+                let _ = sh.present(mut scene, fk, active)
+            }
+            let ev_slice: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut host_evs, 0u64, 32u64)
+            loop_alive = ui.Window.poll_inputs_with(mut sh, 16u64, mut ev_slice, mut scene, mut s, outline_text, draw_desktop) { mut state, move msg, move cmds =>
+                let is_tick = msg is .Tick
+                let is_quit = msg is .QuitApp
+                apply_msg(mut state, move msg)
+                if (is_quit) {
+                    cmds.quit()
+                } else if (is_tick) {
+                    cmds.after(std.time.millis(100), .Tick)
+                }
+                move cmds
+            }
+            if (!s.pending_cmds.is_empty()) {
+                let kept_cmds: Vec<PendingCmd> = []
+                for ci in 0..s.pending_cmds.len() {
+                    if (s.pending_cmds[ci] is .TogglePopoutWindow) {
+                        want_toggle_pad = true
+                    } else {
+                        kept_cmds.push(s.pending_cmds[ci].clone())
+                    }
+                }
+                s.pending_cmds = kept_cmds
+                if (!s.pending_cmds.is_empty()) {
+                    process_pending_cmds(mut s, mut ctrl)
+                    sync_icon_textures(mut sh, mut s, ctrl.paths.config_dir)
+                    scene.invalidate()
+                    if (pad_win.is_some() && pad_scene.is_some()) {
+                        let prev_pw = std.mem.replace(mut pad_win, .None)
+                        let prev_psc = std.mem.replace(mut pad_scene, .None)
+                        if (prev_pw is .Some(pw) && prev_psc is .Some(psc)) {
+                            let pnow = std.sys.Clock.now() / 1_000_000u64
+                            sync_state_from_controller(mut pad_state, ctrl, pnow)
+                            pad_state.popout_mode = true
+                            pad_state.compact_window = true
+                            sync_icon_textures(mut pw, mut pad_state, ctrl.paths.config_dir)
+                            psc.invalidate()
+                            pad_win = .Some(move pw)
+                            pad_scene = .Some(move psc)
+                        }
+                    }
+                }
+            }
+
+            // Handle floating Pop-Out Pad open/toggle requests
+            if (want_toggle_pad && pad_win.is_some()) {
+                let old_psc = std.mem.replace(mut pad_scene, .None)
+                let old_pw = std.mem.replace(mut pad_win, .None)
+                match (old_psc) { .Some(psc) => psc.close(), .None => () }
+                match (old_pw) { .Some(pw) => pw.close(), .None => () }
+                s.popout_window_open = false
+                scene.invalidate()
+            } else if ((want_toggle_pad || want_open_pad) && pad_win.is_none()) {
+                let pad_w: f32 = if (s.grid_cols >= 6) { 920.0 } else { 760.0 }
+                let pad_h: f32 = if (s.grid_rows >= 4) { 580.0 } else { 660.0 }
+                let pw = ui.Window.open(pad_w, pad_h, "PoundControl Pad", ui.tokens.Theme.Dark, ui.SurfaceMode.Standard {})
+                if (pw.is_open()) {
+                    let _ = pc_platform.set_window_icon("PoundControl Pad")
+                    let pnow = std.sys.Clock.now() / 1_000_000u64
+                    pad_state.icon_textures = Map.new()
+                    pad_state.icon_failed = Set.new()
+                    pad_state.want_quit = false
+                    pad_state.popout_mode = true
+                    pad_state.compact_window = true
+                    sync_state_from_controller(mut pad_state, ctrl, pnow)
+                    pad_state.popout_mode = true
+                    pad_state.compact_window = true
+                    sync_icon_textures(mut pw, mut pad_state, ctrl.paths.config_dir)
+                    let psc = ui.Scene.open<DesktopMsg>(4096, pad_w, pad_h)
+                    pad_win = .Some(move pw)
+                    pad_scene = .Some(move psc)
+                    s.popout_window_open = true
+                    scene.invalidate()
+                } else {
+                    pw.close()
+                }
+            }
+
+            // Pump floating Pop-Out Pad OS window if open
+            if (pad_win.is_some() && pad_scene.is_some()) {
+                let prev_pw = std.mem.replace(mut pad_win, .None)
+                let prev_psc = std.mem.replace(mut pad_scene, .None)
+                if (prev_pw is .Some(pw) && prev_psc is .Some(psc)) {
+                    let pfk = psc.step_host_with(pad_state, mut pw, draw_desktop)
+                    let pactive = psc.wants_frame()
+                    if (!(pfk is ui.engine.FrameKind.Idle) || pw.has_pending_submit() || pactive) {
+                        let _ = pw.present(mut psc, pfk, pactive)
+                    }
+                    let pev_slice: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut pad_evs, 0u64, 32u64)
+                    let pad_alive = ui.Window.poll_inputs_with(mut pw, 0u64, mut pev_slice, mut psc, mut pad_state, outline_text, draw_desktop) { mut pstate, move pmsg, move pcmds =>
+                        apply_msg(mut pstate, move pmsg)
+                        move pcmds
+                    }
+                    if (!pad_state.pending_cmds.is_empty()) {
+                        process_pending_cmds(mut pad_state, mut ctrl)
+                        pad_state.popout_mode = true
+                        pad_state.compact_window = true
+                        let pnow = std.sys.Clock.now() / 1_000_000u64
+                        sync_state_from_controller(mut s, ctrl, pnow)
+                        sync_icon_textures(mut sh, mut s, ctrl.paths.config_dir)
+                        sync_icon_textures(mut pw, mut pad_state, ctrl.paths.config_dir)
+                        scene.invalidate()
+                        psc.invalidate()
+                    }
+                    if (!pad_alive || !pw.is_open() || !pad_state.popout_mode || pad_state.want_quit) {
+                        psc.close()
+                        pw.close()
+                        s.popout_window_open = false
+                        scene.invalidate()
+                    } else {
+                        pad_win = .Some(move pw)
+                        pad_scene = .Some(move psc)
+                    }
+                }
+            }
+        }
+
+        match (pad_scene) { .Some(psc) => psc.close(), .None => () }
+        match (pad_win) { .Some(pw) => pw.close(), .None => () }
+        pc_platform.set_keep_in_tray(false)
+        pc_platform.tray_stop()
+        scene.close()
+        sh.close()
+        if (ctrl.dirty) {
+            let _ = try { ctrl.save_config_fast()?; true } catch {
+                pc_app.AppError { message } => {
+                    out_line("WARN: shutdown save failed: $message")
+                    false
+                }
+            }
+        }
+        pc_app.controller_close(move ctrl)
+        pc_app.single_instance_unlock()
+        0u8
+    }
+}

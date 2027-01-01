@@ -1,0 +1,715 @@
+namespace pc_wasm
+
+// WebAssembly plugin ABI constants, JSON wire structs, URI sanitization,
+// and network host allowlist validation matching pkg/wasmplugin/abi.go.
+
+pub const HOST_PLUGIN_UUID: str = "com.github.mrpoundsign.poundcontrol.wasm"
+pub const HOST_MODULE_NAME: str = "poundcontrol"
+
+pub const MAX_MEMORY_PAGES: u32 = 512u32 // 32 MiB linear memory cap per plugin module
+pub const MAX_MEMORY_MB: u32 = 32u32
+pub const DEFAULT_CALL_TIMEOUT_MS: u32 = 20000u32
+pub const MAX_HTTP_RESPONSE_BYTES: u64 = 262144u64 // 256 KiB
+pub const MAX_HTTP_TIMEOUT_MS: i32 = 15000
+pub const DEFAULT_HTTP_TIMEOUT_MS: i32 = 10000
+pub const MIN_TIMER_INTERVAL_MS: u32 = 250u32
+pub const MAX_TIMERS_PER_PLUGIN: u64 = 16u64
+pub const MAX_GUEST_PAYLOAD_BYTES: u64 = 4194304u64 // 4 MiB
+pub const DEFAULT_HEALTHY_RESTART_RESET_MS: i64 = 60000i64
+
+pub const MAX_WS_CONNS_PER_PLUGIN: u64 = 4u64
+pub const MAX_WS_MESSAGE_BYTES: u64 = 1048576u64 // 1 MiB
+pub const DEFAULT_WS_DIAL_TIMEOUT_MS: i32 = 10000
+pub const MAX_WS_DIAL_TIMEOUT_MS: i32 = 15000
+pub const WS_WRITE_TIMEOUT_MS: i32 = 5000
+pub const MAX_DYNAMIC_OPTION_KEYS: u64 = 32u64
+pub const MAX_DYNAMIC_OPTIONS_PER_KEY: u64 = 2000u64
+pub const MAX_LOG_RING_ENTRIES: u64 = 200u64
+
+pub const DEFAULT_FUEL_LIMIT: u64 = 10000000000u64
+
+/// Default exponential restart backoff schedule in milliseconds: 2s / 5s / 15s / 30s.
+pub fn default_restart_backoffs_ms() -> Vec<i64> {
+    [2000i64, 5000i64, 15000i64, 30000i64]
+}
+
+/// Lifecycle state of a loaded `.wasm` module.
+@derive(std.Eq, Copy, std.Show, std.Json)
+pub enum PluginRunState {
+    @std.Json(rename: "running")
+    Running,
+    @std.Json(rename: "error")
+    Error,
+    @std.Json(rename: "stopped")
+    Stopped,
+}
+
+/// Canonical wire string for PluginRunState.
+pub fn plugin_run_state_str(s: PluginRunState) -> str {
+    match s {
+        .Running => "running",
+        .Error => "error",
+        .Stopped => "stopped",
+    }
+}
+
+/// Summarizes one discovered WebAssembly plugin for Studio status cards.
+@derive(std.Eq, std.Show, std.Json)
+pub struct PluginStatus {
+    pub uuid: str,
+    pub name: str,
+    pub version: str,
+    @std.Json(omit_empty)
+    pub author: str,
+    pub path: str,
+    @std.Json(rename: "allowedHosts", omit_empty)
+    pub allowed_hosts: Vec<str>,
+    @std.Json(rename: "userAllowedHosts", omit_empty)
+    pub user_allowed_hosts: Vec<str>,
+    @std.Json(rename: "actionCount")
+    pub action_count: i64,
+    @std.Json(rename: "hasGlobalSettings", default)
+    pub has_global_settings: bool,
+    pub state: PluginRunState,
+    @std.Json(omit_empty)
+    pub error: str,
+}
+
+/// Persisted user-configured WebAssembly search paths and per-plugin extra allowed hosts.
+@derive(std.Eq, std.Show, std.Json)
+pub struct HostConfig {
+    @std.Json(rename: "extraPaths", omit_empty)
+    pub extra_paths: Vec<str>,
+    @std.Json(rename: "extraPluginHosts", omit_empty)
+    pub extra_plugin_hosts: Map<str, Vec<str>>,
+}
+
+/// Construct an empty HostConfig.
+pub fn empty_host_config() -> HostConfig {
+    HostConfig {
+        extra_paths: [],
+        extra_plugin_hosts: Map.new(),
+    }
+}
+
+/// Explicit sandbox capabilities declared by a Wasm plugin manifest.
+@derive(std.Eq, std.Show, std.Default, std.Json)
+pub struct GuestPermissions {
+    @std.Json(rename: "allowedHosts", omit_empty)
+    pub allowed_hosts: Vec<str>,
+}
+
+/// Construct empty GuestPermissions.
+pub fn empty_guest_permissions() -> GuestPermissions {
+    GuestPermissions { allowed_hosts: [] }
+}
+
+/// Action descriptor exposed by a Wasm plugin manifest or `pc_register_actions`.
+@derive(std.Eq, std.Show, std.Json)
+pub struct GuestAction {
+    pub uuid: str,
+    pub name: str,
+    @std.Json(omit_empty)
+    pub category: str,
+    @std.Json(omit_empty)
+    pub tooltip: str,
+    @std.Json(omit_empty)
+    pub icon: str,
+    @std.Json(rename: "defaultTitle", omit_empty)
+    pub default_title: str,
+    @std.Json(rename: "defaultColor", omit_empty)
+    pub default_color: str,
+    @std.Json(rename: "defaultImage", omit_empty)
+    pub default_image: str,
+    @std.Json(rename: "hideTitle", default)
+    pub hide_title: bool,
+    @std.Json(default)
+    pub hidden: bool,
+    @std.Json(omit_empty)
+    pub controllers: Vec<pc_deck.ControllerType>,
+    @std.Json(rename: "settingsSchema", omit_empty)
+    pub settings_schema: Vec<pc_plugin.SettingField>,
+}
+
+/// JSON manifest returned by a Wasm plugin's `pc_manifest` export.
+@derive(std.Eq, std.Show, std.Json)
+pub struct GuestManifest {
+    pub uuid: str,
+    pub name: str,
+    pub version: str,
+    @std.Json(omit_empty)
+    pub author: str,
+    @std.Json(omit_empty)
+    pub description: str,
+    @std.Json(omit_empty)
+    pub icon: str,
+    @std.Json(rename: "categoryIcon", omit_empty)
+    pub category_icon: str,
+    @std.Json(default)
+    pub permissions: GuestPermissions,
+    @std.Json(rename: "globalSettingsSchema", omit_empty)
+    pub global_settings_schema: Vec<pc_plugin.SettingField>,
+    pub actions: Vec<GuestAction>,
+}
+
+/// JSON request passed from a Wasm plugin to `pc_http_request`.
+@derive(std.Eq, std.Show, std.Json)
+pub struct GuestHTTPRequest {
+    @std.Json(omit_empty)
+    pub method: str,
+    pub url: str,
+    @std.Json(omit_empty)
+    pub headers: Map<str, str>,
+    @std.Json(omit_empty)
+    pub body: str,
+    @std.Json(rename: "timeoutMs", default)
+    pub timeout_ms: i64,
+}
+
+/// JSON response returned from `pc_http_request` into guest linear memory.
+@derive(std.Eq, std.Show, std.Json)
+pub struct GuestHTTPResponse {
+    pub status: i64,
+    @std.Json(omit_empty)
+    pub headers: Map<str, str>,
+    @std.Json(omit_empty)
+    pub body: str,
+    @std.Json(omit_empty)
+    pub error: str,
+}
+
+/// JSON request passed from a Wasm plugin to `pc_ws_connect`.
+@derive(std.Eq, std.Show, std.Json)
+pub struct GuestWSConnectRequest {
+    @std.Json(rename: "connId")
+    pub conn_id: str,
+    pub url: str,
+    @std.Json(omit_empty)
+    pub headers: Map<str, str>,
+    @std.Json(rename: "timeoutMs", default)
+    pub timeout_ms: i64,
+}
+
+/// JSON event dispatched to a Wasm plugin's `pc_on_ws_event` export.
+@derive(std.Eq, std.Show, std.Json)
+pub struct GuestWSEvent {
+    @std.Json(rename: "connId")
+    pub conn_id: str,
+    pub event: str,
+    @std.Json(omit_empty)
+    pub data: str,
+    @std.Json(omit_empty)
+    pub error: str,
+}
+
+/// JSON event dispatched to a Wasm plugin's `pc_on_timer` export.
+@derive(std.Eq, std.Show, std.Json)
+pub struct GuestTimerEvent {
+    @std.Json(rename: "timerId")
+    pub timer_id: str,
+    pub context: str,
+}
+
+/// JSON navigation command passed from a Wasm plugin to `pc_deck_nav`.
+@derive(std.Eq, std.Show, std.Json)
+pub struct GuestNavCommand {
+    pub action: str,
+    @std.Json(default)
+    pub page: i64,
+    @std.Json(rename: "folderId", omit_empty)
+    pub folder_id: str,
+    @std.Json(rename: "folderName", omit_empty)
+    pub folder_name: str,
+    @std.Json(rename: "profileRef", omit_empty)
+    pub profile_ref: str,
+}
+
+/// JSON payload dispatched to a Wasm plugin's `pc_on_config_action` export.
+@derive(std.Eq, std.Show, std.Json)
+pub struct GuestConfigActionEvent {
+    pub action: str,
+    @std.Json(omit_empty)
+    pub settings: Map<str, std.json.Value>,
+}
+
+/// Entry stored in the bounded 200-entry plugin log ring buffer.
+@derive(std.Eq, std.Show, std.Json)
+pub struct LogEntry {
+    @std.Json(rename: "pluginUuid")
+    pub plugin_uuid: str,
+    pub message: str,
+}
+
+/// Provenance record persisted in `DefaultPluginsDir/.installed.json`.
+@derive(std.Eq, std.Show, std.Json)
+pub struct InstallRecord {
+    pub uuid: str,
+    pub filename: str,
+    pub source: str,
+    @std.Json(omit_empty)
+    pub repository: str,
+    @std.Json(rename: "assetName", omit_empty)
+    pub asset_name: str,
+    @std.Json(rename: "installedVersion", omit_empty)
+    pub installed_version: str,
+    @std.Json(rename: "installedAt", omit_empty)
+    pub installed_at: str,
+}
+
+// Note: deck ActionEvent is `pc_plugin.ActionEvent` (use it directly across packages).
+
+fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if (b >= 'A' && b <= 'Z') {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => s.clone() }
+}
+
+fn contains_whitespace_or_slash(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if (b == ' ' || b == '\t' || b == '\r' || b == '\n' || b == '/' || b == '\\') {
+            return true
+        }
+    }
+    false
+}
+
+/// Normalize backslashes to forward slashes and collapse `.` / `..` segments safely.
+pub fn normalize_slashes(p: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(p.len())
+    for i in 0..p.len() {
+        let b = p.byte(i)
+        if (b == '\\') {
+            out.push_byte('/')
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => p.clone() }
+}
+
+/// Return true if `path` exists, treating `IoError` as `false`.
+pub fn fs_exists(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+}
+
+/// Return the trailing filename component of a slash or backslash separated path.
+pub fn path_base(p: str) -> str {
+    let norm = normalize_slashes(p.trim())
+    let end = norm.len()
+    while (end > 1u64 && norm.byte(end - 1u64) == '/') {
+        end -= 1u64
+    }
+    let last_slash = end
+    let found = false
+    for i in 0..end {
+        if (norm.byte(i) == '/') {
+            last_slash = i
+            found = true
+        }
+    }
+    if (!found) {
+        return norm[0..end].clone()
+    }
+    norm[(last_slash + 1u64)..end].clone()
+}
+
+/// Split a normalized host:port token into `(host, port)` if it contains a valid `:port`.
+fn split_host_port(pat: str) -> Option<(str, str)> {
+    if (pat.starts_with("[")) {
+        let close = pat.find("]") catch { NotFound => return .None }
+        let host = pat[0..(close + 1u64)].clone()
+        if (close + 1u64 >= pat.len()) {
+            return .None
+        }
+        if (pat.byte(close + 1u64) != ':') {
+            return .None
+        }
+        let port = pat[(close + 2u64)..pat.len()].clone()
+        if (port.is_empty()) {
+            return .None
+        }
+        return .Some((host, port))
+    }
+    let first_colon = pat.find(":") catch { NotFound => return .None }
+    // More than one colon without brackets is an IPv6 literal, not host:port.
+    let rest = pat[(first_colon + 1u64)..pat.len()].clone()
+    if (rest.contains(":")) {
+        return .None
+    }
+    let host = pat[0..first_colon].clone()
+    if (host.is_empty() || rest.is_empty()) {
+        return .None
+    }
+    .Some((host, rest))
+}
+
+fn is_valid_port_str(port: str) -> bool {
+    if (port.is_empty() || port.len() > 5u64) {
+        return false
+    }
+    for i in 0..port.len() {
+        let b = port.byte(i)
+        if (b < '0' || b > '9') {
+            return false
+        }
+    }
+    let p = std.num.parse_u64(port) ?? 0u64
+    p >= 1u64 && p <= 65535u64
+}
+
+fn is_ipv4_or_ipv6_literal(s: str) -> bool {
+    if (s.contains(":")) {
+        // Basic IPv6 syntax check: hex digits, colons, optional dots (v4-mapped).
+        let colons: u64 = 0u64
+        for i in 0..s.len() {
+            let b = s.byte(i)
+            let is_hex = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+            if (b == ':') {
+                colons += 1u64
+            } else if (!is_hex && b != '.') {
+                return false
+            }
+        }
+        return colons >= 2u64
+    }
+    false
+}
+
+fn parse_url_authority(raw_url: str, scheme_a: str, scheme_b: str) -> Option<(str, str)> {
+    let trimmed = raw_url.trim()
+    let lower = ascii_lower(trimmed)
+    let prefix_len: u64 = if (lower.starts_with("${scheme_a}://")) {
+        scheme_a.len() + 3u64
+    } else if (lower.starts_with("${scheme_b}://")) {
+        scheme_b.len() + 3u64
+    } else {
+        return .None
+    }
+    let rest = trimmed[prefix_len..trimmed.len()].clone()
+    let end = rest.len()
+    for i in 0..rest.len() {
+        let b = rest.byte(i)
+        if (b == '/' || b == '?' || b == '#') {
+            end = i
+            break
+        }
+    }
+    let auth = rest[0..end].clone()
+    // Reject embedded userinfo (user:pass@host).
+    if (auth.is_empty() || auth.contains("@")) {
+        return .None
+    }
+    if (auth.starts_with("[")) {
+        let close = auth.find("]") catch { NotFound => return .None }
+        let host = ascii_lower(auth[1..close].clone())
+        if (host.is_empty()) {
+            return .None
+        }
+        let port = if (close + 1u64 < auth.len()) {
+            if (auth.byte(close + 1u64) != ':') {
+                return .None
+            }
+            let p = auth[(close + 2u64)..auth.len()].clone()
+            if (!is_valid_port_str(p)) {
+                return .None
+            }
+            p
+        } else {
+            ""
+        }
+        return .Some((host, port))
+    }
+    if (split_host_port(auth) is .Some((h, p))) {
+        if (!is_valid_port_str(p)) {
+            return .None
+        }
+        return .Some((ascii_lower(h), p))
+    }
+    if (auth.contains(":")) {
+        return .None
+    }
+    .Some((ascii_lower(auth), ""))
+}
+
+fn strip_brackets(s: str) -> str {
+    if (s.starts_with("[") && s.ends_with("]") && s.len() >= 2u64) {
+        return s[1..(s.len() - 1u64)].clone()
+    }
+    s.clone()
+}
+
+fn is_url_host_allowed(raw_url: str, allowed_hosts: [str], scheme_a: str, scheme_b: str) -> bool {
+    if (allowed_hosts.is_empty()) {
+        return false
+    }
+    let .Some((hostname, url_port)) = parse_url_authority(raw_url, scheme_a, scheme_b) else {
+        return false
+    }
+    for raw_pat in allowed_hosts {
+        let pat = ascii_lower(raw_pat.trim())
+        if (pat.is_empty()) {
+            continue
+        }
+        if (pat.starts_with("*.")) {
+            let suffix = pat[1..pat.len()].clone() // ".example.com"
+            if (hostname.len() > suffix.len() && hostname.ends_with(suffix)) {
+                return true
+            }
+            continue
+        }
+        if (split_host_port(pat) is .Some((pat_host, pat_port))) {
+            let clean_ph = strip_brackets(pat_host)
+            if (hostname == clean_ph && url_port == pat_port) {
+                return true
+            }
+            continue
+        }
+        let clean_pat = strip_brackets(pat)
+        if (!clean_pat.is_empty() && hostname == clean_pat) {
+            return true
+        }
+    }
+    false
+}
+
+/// Verify `raw_url` uses `http`/`https` (no userinfo) and matches `allowed_hosts`.
+pub fn is_host_allowed(raw_url: str, allowed_hosts: [str]) -> bool {
+    is_url_host_allowed(raw_url, allowed_hosts, "http", "https")
+}
+
+/// Verify `raw_url` uses `ws`/`wss` (no userinfo) and matches `allowed_hosts`.
+pub fn is_ws_host_allowed(raw_url: str, allowed_hosts: [str]) -> bool {
+    is_url_host_allowed(raw_url, allowed_hosts, "ws", "wss")
+}
+
+/// Validate and normalize a user-supplied host or `host:port` pattern.
+pub fn validate_host_pattern(raw: str) -> Result<str, str> {
+    let pat = ascii_lower(raw.trim())
+    if (pat.is_empty()) {
+        return .Err("host pattern cannot be empty")
+    }
+    if (pat.contains("://")) {
+        return .Err("omit URL scheme (enter host or host:port, e.g. 192.168.1.50:8080)")
+    }
+    if (contains_whitespace_or_slash(pat)) {
+        return .Err("host pattern cannot contain whitespace or paths")
+    }
+    if (pat.contains("@")) {
+        return .Err("host pattern cannot contain userinfo")
+    }
+    if (pat.starts_with("*.")) {
+        let rest = pat[2..pat.len()].clone()
+        if (rest.is_empty() || rest.contains("*") || rest.contains(":") || rest.starts_with(".") || rest.ends_with(".") || !rest.contains(".")) {
+            return .Err("invalid wildcard subdomain pattern (example: *.example.com)")
+        }
+        return .Ok(pat)
+    }
+    if (pat.contains("*")) {
+        return .Err("wildcards are only supported as a leading *.subdomain prefix")
+    }
+    if (split_host_port(pat) is .Some((host, port))) {
+        if (host.is_empty()) {
+            return .Err("host cannot be empty")
+        }
+        if (!is_valid_port_str(port)) {
+            return .Err("port must be between 1 and 65535")
+        }
+        return .Ok(pat)
+    }
+    if (pat.starts_with("[") || pat.ends_with("]")) {
+        let inner = strip_brackets(pat)
+        if (!is_ipv4_or_ipv6_literal(inner)) {
+            return .Err("invalid IPv6 host address")
+        }
+        return .Ok("[${inner}]")
+    }
+    if (pat.contains(":")) {
+        if (!is_ipv4_or_ipv6_literal(pat)) {
+            return .Err("invalid host:port (for IPv6 with port, wrap host in brackets like [::1]:8080)")
+        }
+        return .Ok(pat)
+    }
+    if (pat.starts_with(".") || pat.ends_with(".")) {
+        return .Err("host cannot start or end with a dot")
+    }
+    .Ok(pat)
+}
+
+/// Restrict Wasm image URIs to inline `data:image/*` URIs or safe relative paths inside `plugin_dir`.
+pub fn sanitize_wasm_image_uri(raw: str, plugin_dir: str) -> str {
+    let trimmed = raw.trim()
+    if (trimmed.is_empty()) {
+        return ""
+    }
+    let lower = ascii_lower(trimmed)
+    if (lower.starts_with("data:image/")) {
+        return trimmed
+    }
+    // Reject URL schemes, Windows drive letters, UNC paths, absolute paths, and NUL bytes.
+    if (trimmed.contains(":") || trimmed.starts_with("/") || trimmed.starts_with("\\")) {
+        return ""
+    }
+    for i in 0..trimmed.len() {
+        if (trimmed.byte(i) == 0u8) {
+            return ""
+        }
+    }
+    let dir_trimmed = plugin_dir.trim()
+    if (dir_trimmed.is_empty()) {
+        return ""
+    }
+    let rel = normalize_slashes(trimmed)
+    let segs = rel.split("/")
+    let clean_segs: Vec<str> = []
+    for seg in segs {
+        if (seg.is_empty() || seg == ".") {
+            continue
+        }
+        if (seg == "..") {
+            if (clean_segs.is_empty()) {
+                return ""
+            }
+            let _popped = clean_segs.pop() catch {
+                NotFound => return "",
+            }
+            continue
+        }
+        clean_segs.push(seg.clone())
+    }
+    if (clean_segs.is_empty()) {
+        return ""
+    }
+    let joined_rel = std.text.join(clean_segs, "/")
+    std.path.join(dir_trimmed, joined_rel)
+}
+
+/// Clean and deduplicate host pattern entries (lowercased).
+pub fn clean_host_list(raw: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for s in raw {
+        let t = ascii_lower(s.trim())
+        if (t.is_empty() || seen.contains(t)) {
+            continue
+        }
+        let _ = seen.insert(t.clone())
+        out.push(t)
+    }
+    out
+}
+
+/// Clean and deduplicate filesystem path entries.
+pub fn clean_path_list(raw: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for s in raw {
+        let t = s.trim()
+        if (t.is_empty() || seen.contains(t)) {
+            continue
+        }
+        let _ = seen.insert(t.clone())
+        out.push(t)
+    }
+    out
+}
+
+/// Clean and deduplicate a plugin UUID -> extra allowed hosts map.
+pub fn clean_extra_hosts_map(raw: Map<str, Vec<str>>) -> Map<str, Vec<str>> {
+    let out: Map<str, Vec<str>> = Map.new()
+    raw.for_each { k, hosts =>
+        let pid = k.trim()
+        if (!pid.is_empty()) {
+            let cleaned = clean_host_list(hosts.view_of())
+            if (!cleaned.is_empty()) {
+                out.insert(pid, cleaned)
+            }
+        }
+    }
+    out
+}
+
+/// Deep-clone a plugin UUID -> extra allowed hosts map.
+pub fn clone_extra_hosts_map(raw: Map<str, Vec<str>>) -> Map<str, Vec<str>> {
+    let out: Map<str, Vec<str>> = Map.new()
+    raw.for_each { k, hosts =>
+        let cp: Vec<str> = []
+        for h in hosts {
+            cp.push(h.clone())
+        }
+        out.insert(k.clone(), cp)
+    }
+    out
+}
+
+/// Convert a GuestAction into a unified `pc_plugin.ActionDescriptor`.
+pub fn guest_action_to_plugin_action(
+    ga: GuestAction,
+    plugin_uuid: str,
+    default_category: str,
+    plugin_dir: str,
+) -> pc_plugin.ActionDescriptor {
+    let ctrls: Vec<pc_deck.ControllerType> = []
+    for c in ga.controllers {
+        ctrls.push(c)
+    }
+    if (ctrls.is_empty()) {
+        ctrls.push(.Keypad)
+    }
+    let schema: Vec<pc_plugin.SettingField> = []
+    for f in ga.settings_schema {
+        schema.push(pc_plugin.clone_setting_field(f))
+    }
+    let cat = ga.category.trim()
+    if (cat.is_empty()) {
+        cat = default_category.clone()
+    }
+    pc_plugin.ActionDescriptor {
+        uuid: ga.uuid.trim(),
+        plugin_uuid: plugin_uuid.trim(),
+        name: ga.name.trim(),
+        category: cat,
+        tooltip: ga.tooltip.trim(),
+        icon: sanitize_wasm_image_uri(ga.icon, plugin_dir),
+        default_title: ga.default_title.trim(),
+        default_color: ga.default_color.trim(),
+        default_image: sanitize_wasm_image_uri(ga.default_image, plugin_dir),
+        hide_title: ga.hide_title,
+        hidden: ga.hidden,
+        controllers: ctrls,
+        settings_schema: schema,
+        provider: .Wasm,
+    }
+}
+
+/// Convert a GuestManifest into a unified `pc_plugin.Manifest`.
+pub fn guest_manifest_to_plugin_manifest(gm: GuestManifest, plugin_dir: str) -> pc_plugin.Manifest {
+    let actions: Vec<pc_plugin.ActionDescriptor> = []
+    for ga in gm.actions {
+        actions.push(guest_action_to_plugin_action(ga, gm.uuid, gm.name, plugin_dir))
+    }
+    let gs: Vec<pc_plugin.SettingField> = []
+    for f in gm.global_settings_schema {
+        gs.push(pc_plugin.clone_setting_field(f))
+    }
+    pc_plugin.Manifest {
+        uuid: gm.uuid.trim(),
+        name: gm.name.trim(),
+        version: gm.version.trim(),
+        author: gm.author.trim(),
+        description: gm.description.trim(),
+        icon: sanitize_wasm_image_uri(gm.icon, plugin_dir),
+        category_icon: sanitize_wasm_image_uri(gm.category_icon, plugin_dir),
+        provider: .Wasm,
+        required: false,
+        global_settings_schema: gs,
+        actions: actions,
+    }
+}

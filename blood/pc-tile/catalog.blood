@@ -1,0 +1,270 @@
+namespace pc_tile
+
+// Signed icon pack catalog parser, validator, SHA-256 verifier, Ed25519 verifier, and search filter.
+// Ported from pkg/iconpack/catalog.go.
+//
+// NOTE on crypto.ed25519: Blood's locked `crypto` package provides `crypto.ed25519.PublicKey.verify`
+// under the `crypto.Crypto` service (implemented by `crypto.Unaudited` in pre-alpha Blood v0.0.26).
+// Callers in production/tests provide `crypto.Unaudited` until a hardened/audited backend lands.
+
+pub const DEFAULT_CURATED_CATALOG_URL: str = "https://github.com/mrpoundsign/PoundControl-Plugins/releases/latest/download/iconpacks.json"
+pub const DEFAULT_CATALOG_PUBLIC_KEY: str = "UVmkZ7BWpHzUwW0ZRYHDoRN8CRG7Vawu9EdCkDRSxnc"
+
+pub const MAX_CATALOG_BYTES: u64 = 4 * 1024 * 1024
+pub const MAX_ICON_BYTES: u64 = 2 * 1024 * 1024
+pub const MAX_DOWNLOAD_BYTES: u64 = 64 * 1024 * 1024
+
+@derive(std.Json)
+struct SignedCatalogEnvelope {
+    pub payload: str = "",
+    pub signature: str = "",
+}
+
+@derive(std.Json)
+struct CatalogDocument {
+    pub version: i64 = 0,
+    pub packs: Vec<CatalogEntry> = [],
+}
+
+/// Computes lowercase SHA-256 hex digest of `data`.
+pub fn sha256_hex(data: [u8]) -> str {
+    std.enc.hex_32(std.crypto.sha256(data))
+}
+
+/// Verifies `data` against an expected 64-char hex SHA-256 digest (case-insensitive).
+pub fn verify_sha256_hex(data: [u8], expected_hex: str) -> bool {
+    let want = str_lower(expected_hex.trim())
+    if want.len() != 64 || !std.enc.is_lower_hex(want) {
+        return false
+    }
+    let got = sha256_hex(data)
+    // Constant-length byte comparison
+    let diff: u8 = 0
+    for i in 0..64 {
+        diff = diff | (got.byte(i) ^ want.byte(i))
+    }
+    diff == 0
+}
+
+/// Verifies a raw 64-byte Ed25519 signature using a 32-byte Ed25519 public key.
+/// Uses `crypto.ed25519.PublicKey.verify` (requires `crypto.Crypto` service).
+pub fn verify_ed25519_raw(pub_key: [u8], message: [u8], signature: [u8]) -> bool needs { crypto.Crypto } {
+    if pub_key.len() != 32 || signature.len() != 64 {
+        return false
+    }
+    let pk = crypto.ed25519.PublicKey.from_bytes(pub_key) catch {
+        crypto.Error.AuthFailed => return false,
+        crypto.Error.InputTooLong => return false,
+        crypto.Error.InvalidKeyLength => return false,
+        crypto.Error.InvalidNonceLength => return false,
+        crypto.Error.InvalidSignatureLength => return false,
+        crypto.Error.InvalidOutputLength => return false,
+        crypto.Error.InvalidParams => return false,
+        crypto.Error.Unsupported => return false,
+        crypto.Error.Backend => return false,
+    }
+    let sig = crypto.ed25519.Signature.from_bytes(signature) catch {
+        crypto.Error.AuthFailed => return false,
+        crypto.Error.InputTooLong => return false,
+        crypto.Error.InvalidKeyLength => return false,
+        crypto.Error.InvalidNonceLength => return false,
+        crypto.Error.InvalidSignatureLength => return false,
+        crypto.Error.InvalidOutputLength => return false,
+        crypto.Error.InvalidParams => return false,
+        crypto.Error.Unsupported => return false,
+        crypto.Error.Backend => return false,
+    }
+    crypto.ed25519.PublicKey.verify(pk, message, sig)
+}
+
+/// Decodes a raw URL-safe base64 string (no padding), matching Go's `base64.RawURLEncoding`.
+fn decode_base64_raw_url(raw: str) -> Vec<u8> fails { TileError } {
+    let cleaned = raw.trim()
+    let data = std.bytes.of_str(cleaned)
+    std.enc.base64_decode_vec_with(data.view_of(), .UrlNoPad, .Lenient) catch {
+        std.Malformed => fail .InvalidSignature { reason: "invalid base64url public key" }
+    }
+}
+
+/// Verifies a signed `iconpacks.json` envelope (`{"payload":"<b64>","signature":"<b64>"}`)
+/// against a raw-URL-base64-encoded 32-byte Ed25519 public key.
+/// Returns the verified raw catalog JSON payload bytes.
+pub fn verify_signed_catalog(raw_json: [u8], pub_key_b64url: str) -> Vec<u8> needs { crypto.Crypto } fails { TileError } {
+    if raw_json.len() == 0 {
+        fail .InvalidSignature { reason: "empty catalog envelope" }
+    }
+    if raw_json.len() > MAX_CATALOG_BYTES {
+        fail .PayloadTooLarge { size: raw_json.len(), limit: MAX_CATALOG_BYTES }
+    }
+    let env: SignedCatalogEnvelope = std.json.decode_bytes(raw_json) catch {
+        _ => fail .InvalidSignature { reason: "invalid catalog envelope JSON" }
+    }
+    let key_bytes = decode_base64_raw_url(pub_key_b64url)?
+    if key_bytes.len() != 32 {
+        fail .InvalidSignature { reason: "invalid Ed25519 public key length" }
+    }
+    let payload_bytes = base64_decode(env.payload) catch {
+        _ => fail .InvalidSignature { reason: "invalid base64 payload" }
+    }
+    let sig_bytes = base64_decode(env.signature) catch {
+        _ => fail .InvalidSignature { reason: "invalid base64 signature" }
+    }
+    if payload_bytes.is_empty() || sig_bytes.len() != 64 {
+        fail .InvalidSignature { reason: "empty payload or invalid signature length" }
+    }
+    if !verify_ed25519_raw(key_bytes.view_of(), payload_bytes.view_of(), sig_bytes.view_of()) {
+        fail .InvalidSignature { reason: "Ed25519 signature verification failed" }
+    }
+    payload_bytes
+}
+
+/// Parses and validates an `iconpacks.json` payload (deduplicates by ID case-insensitively,
+/// trims fields, lowercases SHA-256, sorts featured first then case-insensitive name then ID).
+pub fn parse_catalog_json(payload: [u8]) -> Vec<CatalogEntry> fails { TileError } {
+    if payload.len() == 0 {
+        fail .InvalidJson { detail: "empty catalog JSON" }
+    }
+    if payload.len() > MAX_CATALOG_BYTES {
+        fail .PayloadTooLarge { size: payload.len(), limit: MAX_CATALOG_BYTES }
+    }
+    let doc: CatalogDocument = std.json.decode_bytes(payload) catch {
+        e => fail .InvalidJson { detail: e.format() }
+    }
+    let seen: Set<str> = Set.new()
+    let out: Vec<CatalogEntry> = Vec.with_capacity<CatalogEntry>(doc.packs.len())
+    for i in 0..doc.packs.len() {
+        let e = doc.packs[i]
+        let id = e.id.trim()
+        if id.is_empty() {
+            continue
+        }
+        let key = str_lower(id)
+        if seen.contains(key) {
+            continue
+        }
+        seen.insert(key)
+        let name = e.name.trim()
+        out.push(CatalogEntry {
+            id: id.clone(),
+            name: if name.is_empty() { id } else { name },
+            version: e.version.trim(),
+            author: e.author.trim(),
+            license: e.license.trim(),
+            attribution: e.attribution.trim(),
+            category: e.category.trim(),
+            description: e.description.trim(),
+            homepage: e.homepage.trim(),
+            icon_url: e.icon_url.trim(),
+            tintable: e.tintable,
+            featured: e.featured,
+            icon_count: e.icon_count,
+            size_bytes: e.size_bytes,
+            download_url: e.download_url.trim(),
+            sha256: str_lower(e.sha256.trim()),
+        })
+    }
+    out.sort_by { a, b =>
+        if a.featured != b.featured {
+            if a.featured { .Less } else { .Greater }
+        } else {
+            let an = str_lower(a.name)
+            let bn = str_lower(b.name)
+            if an < bn {
+                .Less
+            } else if an > bn {
+                .Greater
+            } else if a.id < b.id {
+                .Less
+            } else if a.id > b.id {
+                .Greater
+            } else {
+                .Equal
+            }
+        }
+    }
+    out
+}
+
+/// Validates a catalog / download URL: requires `https://` unless `allow_insecure_localhost`
+/// is true and the host is `127.0.0.1`, `localhost`, or `[::1]`.
+pub fn validate_catalog_url(raw: str, allow_insecure_localhost: bool) -> () fails { TileError } {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        fail .InsecureUrl { url: raw.clone() }
+    }
+    let sep = trimmed.find("://") catch {
+        NotFound => fail .InsecureUrl { url: raw.clone() }
+    }
+    let scheme = str_lower(trimmed[0..sep].clone())
+    let rest = trimmed[(sep + 3)..trimmed.len()].clone()
+    if scheme == "https" {
+        if rest.is_empty() {
+            fail .InsecureUrl { url: raw.clone() }
+        }
+        return ()
+    }
+    if scheme == "http" && allow_insecure_localhost {
+        let host = extract_url_host(rest)
+        if host == "127.0.0.1" || host == "localhost" || host == "::1" {
+            return ()
+        }
+    }
+    fail .InsecureUrl { url: raw.clone() }
+}
+
+fn extract_url_host(after_scheme: str) -> str {
+    let end = after_scheme.len()
+    for i in 0..after_scheme.len() {
+        let b = after_scheme.byte(i)
+        if b == 47 || b == 63 || b == 35 {
+            end = i
+            break
+        }
+    }
+    let authority = after_scheme[0..end].clone()
+    // IPv6 literal [::1]:port
+    if authority.starts_with("[") {
+        let close = authority.find("]") catch { NotFound => return "" }
+        return str_lower(authority[1..close].clone())
+    }
+    let colon = authority.find(":") catch { NotFound => return str_lower(authority) }
+    str_lower(authority[0..colon].clone())
+}
+
+/// Validates a catalog entry's download URL and SHA-256 format.
+pub fn validate_catalog_entry(entry: CatalogEntry, allow_insecure_localhost: bool) -> () fails { TileError } {
+    if entry.id.trim().is_empty() {
+        fail .InvalidManifest { detail: "catalog entry missing id" }
+    }
+    validate_catalog_url(entry.download_url, allow_insecure_localhost)?
+    let sha = str_lower(entry.sha256.trim())
+    if sha.len() != 64 || !std.enc.is_lower_hex(sha) {
+        fail .InvalidManifest { detail: "catalog entry '${entry.id}' missing valid 64-char sha256" }
+    }
+    ()
+}
+
+/// Filters catalog entries by case-insensitive substring match across
+/// `name`, `id`, `author`, `category`, `description`, and `license`.
+pub fn filter_catalog(entries: [CatalogEntry], query: str) -> Vec<CatalogEntry> {
+    let q = str_lower(query.trim())
+    let out: Vec<CatalogEntry> = Vec.with_capacity<CatalogEntry>(entries.len())
+    if q.is_empty() {
+        for i in 0..entries.len() {
+            out.push(entries[i].clone())
+        }
+        return out
+    }
+    for i in 0..entries.len() {
+        let e = entries[i]
+        if str_lower(e.name).contains(q) ||
+            str_lower(e.id).contains(q) ||
+            str_lower(e.author).contains(q) ||
+            str_lower(e.category).contains(q) ||
+            str_lower(e.description).contains(q) ||
+            str_lower(e.license).contains(q) {
+            out.push(e.clone())
+        }
+    }
+    out
+}

@@ -1,0 +1,28 @@
+Package {
+    name: "pc_tls"
+    version: "0.3.0"
+    ffi: Ffi {
+        symbols: [
+            "pc_tls_connect"
+            "pc_tls_connect_ex"
+            "pc_tls_write"
+            "pc_tls_read"
+            "pc_tls_close"
+            "pc_tls_last_error"
+        ]
+        linux: Link {
+            c_sources: ["tls_bridge.c"]
+            libs: ["dl"]
+            c_flags: ["-O2", "-Wall"]
+        }
+        macos: Link {
+            c_sources: ["tls_bridge.c"]
+            c_flags: ["-O2", "-Wall"]
+        }
+        windows: Link {
+            c_sources: ["tls_bridge.c"]
+            libs: ["ws2_32", "secur32", "crypt32"]
+            c_flags: ["-O2", "-Wall", "-DSECURITY_WIN32"]
+        }
+    }
+}
