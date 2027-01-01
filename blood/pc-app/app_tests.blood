@@ -1008,3 +1008,155 @@ test "live visual color overrides slot color and hide_title clears title" {
         close_test_ctrl(move ctrl)
     }
 }
+
+test "webdeck pins empty or stale profile_id and captures host viewport on setFollowHost(false)" {
+    provide { pc_tls.TlsSys, pc_platform.WebView2Sys, pc_platform.HotkeySys, pc_wasm.WasmSys, std.sys.Host } {
+        let ctrl = make_mem_ctrl() catch {
+            AppError { message } => {
+                dbg(message)
+                assert false
+                return
+            }
+        }
+        let default_id = ctrl.deck.viewport.profile_id.clone()
+        let tablet_id = ctrl.create_profile("Tablet", pc_deck.GridSize { cols: 4, rows: 3 }, 0) catch { _ => { assert false; return } }
+        ctrl.select_profile(tablet_id) catch { _ => assert false }
+        let _ = ctrl.add_page("Page 2")
+        ctrl.select_profile(default_id) catch { _ => assert false }
+
+        // 1. Freshly paired device (empty profile_id, follow_host=false) pins on first snapshot.
+        ctrl.webdeck.cfg.devices.push(pc_webdeck.PairedDevice {
+            id: "dev-fresh",
+            name: "Fresh Android",
+            public_key: "",
+            fingerprint: "",
+            paired_at: "2026-12-30T00:00:00Z",
+            last_seen: "",
+            profile_id: "",
+            page_index: 0,
+            folder_stack: [],
+            follow_host: false,
+        })
+        let s1 = ctrl.build_webdeck_snapshot_for_device("dev-fresh")
+        assert s1.active_profile_id == default_id
+        assert !s1.follow_host
+        let .Some(fresh_dev) = ctrl.webdeck.lookup_device("dev-fresh") else { assert false; return }
+        assert fresh_dev.profile_id == default_id
+
+        // Studio switches to Tablet -> Fresh Android must stay pinned to Default.
+        ctrl.select_profile(tablet_id) catch { _ => assert false }
+        let s2 = ctrl.build_webdeck_snapshot_for_device("dev-fresh")
+        assert s2.active_profile_id == default_id
+        assert !s2.follow_host
+
+        // 2. Toggle Follow Studio ON -> follows Tablet page 1 -> toggle OFF -> stays on Tablet page 1.
+        ctrl.webdeck_dispatch_client_command_pure("dev-fresh", pc_webdeck.ClientCommand {
+            r#type: "setFollowHost",
+            row: 0, col: 0, dial: 0, ticks: 0,
+            profile_id: "",
+            follow_host: true, ephemeral: false,
+        }) catch { _ => assert false }
+        let _ = ctrl.next_page(true)
+        assert ctrl.deck.viewport.page_index == 1
+        let s_follow = ctrl.build_webdeck_snapshot_for_device("dev-fresh")
+        assert s_follow.active_profile_id == tablet_id
+        assert s_follow.page_index == 1
+        assert s_follow.follow_host
+
+        ctrl.webdeck_dispatch_client_command_pure("dev-fresh", pc_webdeck.ClientCommand {
+            r#type: "setFollowHost",
+            row: 0, col: 0, dial: 0, ticks: 0,
+            profile_id: "",
+            follow_host: false, ephemeral: false,
+        }) catch { _ => assert false }
+        ctrl.select_profile(default_id) catch { _ => assert false }
+        let s_unfollow = ctrl.build_webdeck_snapshot_for_device("dev-fresh")
+        assert s_unfollow.active_profile_id == tablet_id
+        assert s_unfollow.page_index == 1
+        assert !s_unfollow.follow_host
+
+        // 3. Stale/deleted profile_id with follow_host=false pins once to Studio's active profile.
+        ctrl.webdeck.cfg.devices.push(pc_webdeck.PairedDevice {
+            id: "dev-stale",
+            name: "Stale Phone",
+            public_key: "",
+            fingerprint: "",
+            paired_at: "2026-12-30T00:00:00Z",
+            last_seen: "",
+            profile_id: "deleted-profile-uuid",
+            page_index: 2,
+            folder_stack: ["old-folder"],
+            follow_host: false,
+        })
+        let s_stale1 = ctrl.build_webdeck_snapshot_for_device("dev-stale")
+        assert s_stale1.active_profile_id == default_id
+        assert !s_stale1.follow_host
+        ctrl.select_profile(tablet_id) catch { _ => assert false }
+        let s_stale2 = ctrl.build_webdeck_snapshot_for_device("dev-stale")
+        assert s_stale2.active_profile_id == default_id
+        assert !s_stale2.follow_host
+
+        close_test_ctrl(move ctrl)
+    }
+}
+
+test "closeFolder via handle_signed_client_frame and dispatch pops only one level" {
+    provide { pc_tls.TlsSys, pc_platform.WebView2Sys, pc_platform.HotkeySys, pc_wasm.WasmSys, std.sys.Host } {
+        let ctrl = make_mem_ctrl() catch {
+            AppError { message } => {
+                dbg(message)
+                assert false
+                return
+            }
+        }
+        let default_id = ctrl.deck.viewport.profile_id.clone()
+        let dev_seed = pc_webdeck.generate_ed25519_seed() catch { _ => { assert false; return } }
+        let dev_pub = pc_webdeck.ed25519_public(dev_seed)
+        ctrl.webdeck.cfg.devices.push(pc_webdeck.PairedDevice {
+            id: "dev-folder",
+            name: "Folder Phone",
+            public_key: pc_webdeck.base64_std_encode(dev_pub),
+            fingerprint: pc_webdeck.public_key_fingerprint(dev_pub),
+            paired_at: "2026-12-30T00:00:00Z",
+            last_seen: "",
+            profile_id: default_id.clone(),
+            page_index: 0,
+            folder_stack: ["f1", "f2"],
+            follow_host: false,
+        })
+        let (_, nonce) = ctrl.webdeck.create_ws_auth_hello() catch { _ => { assert false; return } }
+        let c_nonce = pc_webdeck.generate_random_bytes(32u64) catch { _ => { assert false; return } }
+        let c_eph = pc_webdeck.generate_x25519_keypair() catch { _ => { assert false; return } }
+        let t1 = pc_webdeck.build_ws_transcript1(ctrl.webdeck.cfg.host_id, "dev-folder", ctrl.webdeck.host_pub, dev_pub, nonce, c_nonce.view_of(), c_eph.pub_key)
+        let sig = pc_webdeck.ed25519_sign(dev_seed, t1.view_of())
+        let auth_resp = std.json.encode(pc_webdeck.WSAuthResponse {
+            r#type: "auth_response",
+            device_id: "dev-folder",
+            client_nonce: pc_webdeck.base64_std_encode(c_nonce.view_of()),
+            client_eph_pub: pc_webdeck.base64_std_encode(c_eph.pub_key),
+            client_sig: pc_webdeck.base64_std_encode(sig),
+        })
+        let (_, sid) = match ctrl.webdeck.complete_ws_auth(nonce, auth_resp, default_id, "2026-12-30T01:00:00Z") {
+            .Ok(p) => p,
+            .Err(_) => { assert false; return },
+        }
+        let .Some(sess) = ctrl.webdeck.sessions.get_view(sid) else { assert false; return }
+        let ckey = sess.client_mac_key
+        let close_cmd = std.json.encode(pc_webdeck.ClientCommand {
+            r#type: "closeFolder",
+            row: 0, col: 0, dial: 0, ticks: 0,
+            profile_id: "",
+            follow_host: false, ephemeral: false,
+        })
+        let mac = pc_webdeck.compute_frame_mac(ckey, "c2s", 1u64, close_cmd)
+        let frame = std.json.encode(pc_webdeck.WSSignedFrame { seq: 1u64, payload: close_cmd, mac: pc_webdeck.base64_std_encode(mac) })
+        let outcome = ctrl.webdeck.handle_signed_client_frame(sid, frame)
+        let .DispatchAction(cmd) = outcome else { assert false; return }
+        ctrl.webdeck_dispatch_client_command_pure("dev-folder", cmd) catch { _ => assert false }
+
+        let .Some(after) = ctrl.webdeck.lookup_device("dev-folder") else { assert false; return }
+        assert after.folder_stack.len() == 1u64
+        assert after.folder_stack[0] == "f1"
+        close_test_ctrl(move ctrl)
+    }
+}

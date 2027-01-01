@@ -728,3 +728,71 @@ test "HEAD requests return 200 with Content-Length and empty body" {
         }
     }
 }
+
+test "complete_ws_auth pins empty initial profile_id on freshly paired device" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs } {
+        let host_seed = generate_ed25519_seed()?
+        let dev_seed = generate_ed25519_seed()?
+        let dev_pub = ed25519_public(dev_seed)
+        let cfg = Config {
+            enabled: true,
+            port: 9120,
+            bind_mode: .Lan,
+            preferred_host: "",
+            host_id: "host-pin",
+            host_public_key: "",
+            devices: [
+                PairedDevice {
+                    id: "phone-fresh",
+                    name: "Fresh Phone",
+                    public_key: base64_std_encode(dev_pub),
+                    fingerprint: public_key_fingerprint(dev_pub),
+                    paired_at: "2026-12-30T00:00:00Z",
+                    last_seen: "",
+                    profile_id: "",
+                    page_index: 0,
+                    folder_stack: [],
+                    follow_host: false,
+                },
+            ],
+        }
+        let srv = new_webdeck_server(cfg, "Studio", "static", .Some(host_seed))?
+        let (_, nonce) = srv.create_ws_auth_hello()?
+        let c_nonce = generate_random_bytes(32u64)?
+        let c_eph = generate_x25519_keypair()?
+        let t1 = build_ws_transcript1(srv.cfg.host_id, "phone-fresh", srv.host_pub, dev_pub, nonce, c_nonce.view_of(), c_eph.pub_key)
+        let sig = ed25519_sign(dev_seed, t1.view_of())
+        let auth_resp = std.json.encode(WSAuthResponse {
+            r#type: "auth_response",
+            device_id: "phone-fresh",
+            client_nonce: base64_std_encode(c_nonce.view_of()),
+            client_eph_pub: base64_std_encode(c_eph.pub_key),
+            client_sig: base64_std_encode(sig),
+        })
+        let (_, sid) = match srv.complete_ws_auth(nonce, auth_resp, "profile-initial", "2026-12-30T01:00:00Z") {
+            .Ok(p) => p,
+            .Err(_) => { assert false; return },
+        }
+        let .Some(dev) = srv.lookup_device("phone-fresh") else { assert false; return }
+        assert dev.profile_id == "profile-initial"
+        assert !dev.follow_host
+        let vp_later = srv.restore_viewport_for_device("phone-fresh", "profile-other")
+        assert vp_later.profile_id == "profile-initial"
+        assert !vp_later.follow_host
+
+        // Also confirm handle_signed_client_frame leaves setFollowHost/closeFolder state for controller.
+        let .Some(sess) = srv.sessions.get_view(sid) else { assert false; return }
+        let ckey = sess.client_mac_key
+        let follow_on = std.json.encode(ClientCommand {
+            r#type: "setFollowHost",
+            row: 0, col: 0, dial: 0, ticks: 0,
+            profile_id: "",
+            follow_host: true, ephemeral: false,
+        })
+        let mac_on = compute_frame_mac(ckey, "c2s", 1u64, follow_on)
+        let frame_on = std.json.encode(WSSignedFrame { seq: 1u64, payload: follow_on, mac: base64_std_encode(mac_on) })
+        assert srv.handle_signed_client_frame(sid, frame_on) is .DispatchAction(_)
+        let .Some(dev_after) = srv.lookup_device("phone-fresh") else { assert false; return }
+        assert !dev_after.follow_host
+    }
+}

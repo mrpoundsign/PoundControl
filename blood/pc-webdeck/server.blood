@@ -666,6 +666,14 @@ pub fn WebDeckServer.save_device_viewport(
     changed
 }
 
+/// Sync a live WebSocket session's cached viewport after controller dispatch.
+pub fn WebDeckServer.sync_session_viewport(mut s: WebDeckServer, session_id: str, vp: DeviceViewport) {
+    if s.sessions.remove(session_id) is .Some(sess) {
+        sess.viewport = clone_device_viewport(vp)
+        s.sessions.insert(session_id.clone(), sess)
+    }
+}
+
 /// Enroll or update a paired device from an approved pairing attempt.
 priv fn enroll_attempt(mut s: WebDeckServer, move att: PendingPairAttempt, now_iso: str) -> str needs { std.sys.Random } fails { AuthError } {
     let pub_b64 = base64_std_encode(att.client_pub)
@@ -1432,11 +1440,15 @@ pub fn WebDeckServer.complete_ws_auth(
         AuthError { message } => return .Err(message)
     }
 
-    // Restore independent per-device viewport across reconnects.
+    // Restore independent per-device viewport across reconnects and pin empty initial profile.
     let restored_vp = s.restore_viewport_for_device(dev.id, host_default_profile_id)
+    let pin_initial = !restored_vp.follow_host && dev.profile_id.trim().is_empty() && !restored_vp.profile_id.is_empty()
     for i in 0..s.cfg.devices.len() {
         if (s.cfg.devices[i].id == dev.id) {
             s.cfg.devices[i].last_seen = now_iso.clone()
+            if (pin_initial) {
+                s.cfg.devices[i].profile_id = restored_vp.profile_id.clone()
+            }
             break
         }
     }
@@ -1557,25 +1569,11 @@ pub fn WebDeckServer.handle_signed_client_frame(
             sess.viewport.page_index = 0
             sess.viewport.folder_stack = []
         }
-        if (!sess.ephemeral) {
-            let _ = s.save_device_viewport(sess.device_id, clone_device_viewport(sess.viewport))
-        }
         s.sessions.insert(session_id.clone(), sess)
         return .DispatchAction(cmd)
     }
 
     if (cmd.r#type == "closeFolder") {
-        if (!sess.viewport.folder_stack.is_empty()) {
-            let popped = try {
-                let _ = sess.viewport.folder_stack.pop()?
-                true
-            } catch {
-                NotFound { .. } => false
-            }
-            if (popped && !sess.ephemeral) {
-                let _ = s.save_device_viewport(sess.device_id, clone_device_viewport(sess.viewport))
-            }
-        }
         s.sessions.insert(session_id.clone(), sess)
         return .DispatchAction(cmd)
     }

@@ -1995,11 +1995,32 @@ priv fn resolve_device_app_viewport(ctrl: AppController, dev_vp: pc_webdeck.Devi
     }
 }
 
+priv fn pin_device_viewport_if_needed(mut ctrl: AppController, device_id: str) -> bool {
+    let .Some(dev) = ctrl.webdeck.lookup_device(device_id) else {
+        return false
+    }
+    if (!dev.follow_host) {
+        let needs_pin = dev.profile_id.trim().is_empty()
+            || pc_deck.find_profile_index(ctrl.deck.config, dev.profile_id).is_none()
+        if (needs_pin) {
+            let vp = pc_webdeck.DeviceViewport {
+                profile_id: ctrl.deck.viewport.profile_id.clone(),
+                page_index: 0,
+                folder_stack: [],
+                follow_host: false,
+            }
+            return ctrl.webdeck.save_device_viewport(device_id, vp)
+        }
+    }
+    false
+}
+
 /// Build a sanitized `pc_webdeck.ClientSnapshot` honoring a paired device's independent viewport.
 pub fn AppController.build_webdeck_snapshot_for_device(
     mut ctrl: AppController,
     device_id: str,
 ) -> pc_webdeck.ClientSnapshot {
+    let _ = pin_device_viewport_if_needed(mut ctrl, device_id)
     let dev_vp = ctrl.webdeck.restore_viewport_for_device(device_id, ctrl.deck.viewport.profile_id)
     if (dev_vp.follow_host) {
         let snap = ctrl.snapshot()
@@ -2339,6 +2360,8 @@ pub fn AppController.poll_webdeck_live(
                                             .None => "",
                                         }
                                         if (!dev_id.is_empty()) {
+                                            let _ = pin_device_viewport_if_needed(mut ctrl, dev_id)
+                                            let _ = try { ctrl.save_webdeck_config()?; true } catch { AppError { .. } => false }
                                             let dev_vp = ctrl.webdeck.restore_viewport_for_device(dev_id, ctrl.deck.viewport.profile_id)
                                             let app_vp = resolve_device_app_viewport(ctrl, dev_vp)
                                             ctrl.wasm_notify_viewport_slots(app_vp)
@@ -2401,6 +2424,10 @@ pub fn AppController.poll_webdeck_live(
                                             break
                                         },
                                     }
+                                    let before_vp: Option<pc_webdeck.DeviceViewport> = match ctrl.webdeck.lookup_device(dev_owned) {
+                                        .Some(d) => .Some(pc_webdeck.device_viewport(d)),
+                                        .None => .None,
+                                    }
                                     match ctrl.webdeck.handle_signed_client_frame(sid_owned, txt) {
                                         .ReplyJson(reply) => {
                                             match ctrl.webdeck.encode_signed_frame(sid_owned, reply) {
@@ -2425,6 +2452,16 @@ pub fn AppController.poll_webdeck_live(
                                                     let _ = ctrl.log(.Warn, "webdeck", message, 0)
                                                     false
                                                 },
+                                            }
+                                            let after_vp: Option<pc_webdeck.DeviceViewport> = match ctrl.webdeck.lookup_device(dev_owned) {
+                                                .Some(d) => .Some(pc_webdeck.device_viewport(d)),
+                                                .None => .None,
+                                            }
+                                            if after_vp is .Some(avp) {
+                                                ctrl.webdeck.sync_session_viewport(sid_owned, pc_webdeck.clone_device_viewport(avp))
+                                            }
+                                            if (before_vp != after_vp) {
+                                                let _ = try { ctrl.save_webdeck_config()?; true } catch { AppError { .. } => false }
                                             }
                                             if (is_nav) {
                                                 let dev_vp = ctrl.webdeck.restore_viewport_for_device(dev_owned, ctrl.deck.viewport.profile_id)
@@ -3946,10 +3983,21 @@ pub fn AppController.webdeck_dispatch_client_command_pure(
         return
     }
     if (cmd.r#type == "setFollowHost") {
-        vp.follow_host = cmd.follow_host
         if (cmd.follow_host) {
+            vp.follow_host = true
             vp.page_index = 0
             vp.folder_stack = []
+        } else {
+            if (vp.follow_host || vp.profile_id.trim().is_empty() || pc_deck.find_profile_index(ctrl.deck.config, vp.profile_id).is_none()) {
+                let next_stack: Vec<str> = []
+                for fr in ctrl.deck.viewport.folder_stack {
+                    next_stack.push(fr.folder_id.clone())
+                }
+                vp.profile_id = ctrl.deck.viewport.profile_id.clone()
+                vp.page_index = ctrl.deck.viewport.page_index
+                vp.folder_stack = next_stack
+            }
+            vp.follow_host = false
         }
         let _ = ctrl.webdeck.save_device_viewport(device_id, vp)
         return
